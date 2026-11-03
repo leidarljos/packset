@@ -473,8 +473,10 @@ enum OriginWrite {
 /// # Errors
 ///
 /// Returns [`AtomError`] for an unknown kind or level, missing text or
-/// workspace, text past the soft cap, a bad set name, or an entity that opens like an accession and is not one.
-/// Prose past the one-claim rules, and text a reader cannot see, are stored with a label.
+/// workspace, text past the soft cap, a bad set name, or an entity that opens
+/// like an accession and is not one.
+/// Prose past the one-claim rules is kept, with the reason in `prose.warning`.
+/// Text a reader cannot see, or that is credential-shaped, is stored with a label.
 pub fn validate(atom: &mut Map<String, Value>) -> Result<(), AtomError> {
     let kind = atom.get("kind").and_then(Value::as_str).unwrap_or("");
     if !KINDS.contains(&kind) {
@@ -593,8 +595,8 @@ pub fn validate(atom: &mut Map<String, Value>) -> Result<(), AtomError> {
         }
         atom.insert("prose".into(), prose);
     } else {
-        // The words are stored as written.
-        // The answer carries the reason the prose check gave, so the client can say it once.
+        // Whoever wrote it, the claim is kept as written. The answer
+        // carries the reason the gate gave, so the client can say it once.
         match prose::refuse(&text, prose::Role::Atom) {
             Ok(report) => {
                 atom.insert("prose".into(), prose_value(&report));
@@ -1773,9 +1775,10 @@ mod tests {
         assert!(MAIL_KINDS.iter().all(|k| UNREVIEWED_KINDS.contains(k)));
     }
 
-    /// Hard prose is stored as written, with the reason the prose check gave, whichever origin wrote it.
+    /// Hard prose is stored as written with the reason the prose gate gave,
+    /// whether a person, an agent or a hook wrote it.
     #[test]
-    fn hard_prose_is_kept_with_a_warning() {
+    fn hard_prose_is_kept_with_a_warning_from_every_writer() {
         let hard = [
             "The payments service retries webhooks three times with exponential backoff starting at 2 seconds",
             "Payment webhooks are retried three times. The backoff starts at 2 seconds. It doubles each time.",
@@ -1785,18 +1788,19 @@ mod tests {
             assert!(validate(&mut person).is_ok(), "{text}");
             let warning = person["prose"]["warning"].as_str().unwrap_or("");
             assert!(!warning.is_empty(), "{text}: {:?}", person["prose"]);
-            let mut declared = atom(json!({"kind": "preference", "text": text,
-                "workspace": "seat", "origin": "user-declared"}));
-            assert!(validate(&mut declared).is_ok(), "{text}");
-            assert_eq!(declared["prose"]["warning"], json!(warning), "{text}");
-            let mut derived = atom(json!({"kind": "lesson", "text": text,
-                "workspace": "seat", "origin": "agent-derived"}));
-            assert!(validate(&mut derived).is_ok(), "{text}");
-            assert_eq!(derived["prose"]["warning"], json!(warning), "{text}");
-            let mut hook = atom(json!({"kind": "lesson", "text": text,
-                "workspace": "seat", "hook": true}));
-            assert!(validate(&mut hook).is_ok(), "{text}");
-            assert_eq!(hook["prose"]["warning"], json!(warning), "{text}");
+            for writer in [
+                json!({"kind": "preference", "origin": "user-declared"}),
+                json!({"kind": "lesson", "origin": "agent-derived"}),
+                json!({"kind": "lesson", "hook": true}),
+            ] {
+                let mut fields = writer.clone();
+                fields["text"] = json!(text);
+                fields["workspace"] = json!("seat");
+                let mut kept = atom(fields);
+                validate(&mut kept).unwrap_or_else(|e| panic!("{writer}: {text}: {e}"));
+                assert_eq!(kept["text"], json!(text), "{writer}");
+                assert_eq!(kept["prose"]["warning"], json!(warning), "{writer}: {text}");
+            }
         }
         let mut plain =
             atom(json!({"kind": "lesson", "text": "Use pnpm for installs.", "workspace": "seat"}));
@@ -1836,12 +1840,11 @@ The build failed. Look at the log. It is the writer.";
             "workspace": "seat",
             "origin": "agent-derived",
         }));
-        assert!(validate(&mut lesson).is_ok());
+        validate(&mut lesson).unwrap();
         assert!(
             lesson["prose"]["warning"]
                 .as_str()
-                .unwrap_or("")
-                .contains("sentences"),
+                .is_some_and(|w| w.contains("sentences")),
             "a claim past two sentences is stored with the prose label: {lesson:?}"
         );
         let long = "x".repeat(TEXT_SOFT_CAP + 1);
@@ -1853,8 +1856,8 @@ The build failed. Look at the log. It is the writer.";
     }
 
     /// A logbook note keeps three sentences and a long one, and names its
-    /// issue.
-    /// The same text as a summary or a lesson is stored with the prose label.
+    /// issue. The same text as a summary or a lesson is stored with the
+    /// prose label, and an agent's write is kept with the reason the gate gave.
     #[test]
     fn a_note_keeps_logbook_text_and_needs_its_issue() {
         let three =
@@ -1879,10 +1882,11 @@ The build failed. Look at the log. It is the writer.";
             let kept = write(NOTE_KIND, text, Some("ljos-ensq")).unwrap();
             assert!(kept["prose"].is_object(), "{kept:?}");
             for kind in ["summary", "lesson"] {
-                let kept = write(kind, text, Some("ljos-ensq")).unwrap();
+                let claim = write(kind, text, Some("ljos-ensq")).unwrap();
                 assert!(
-                    !kept["prose"]["warning"].as_str().unwrap_or("").is_empty(),
-                    "{kind}: {text}: {kept:?}"
+                    !claim["prose"]["warning"].as_str().unwrap_or("").is_empty(),
+                    "{kind}: {text}: {:?}",
+                    claim["prose"]
                 );
             }
         }
