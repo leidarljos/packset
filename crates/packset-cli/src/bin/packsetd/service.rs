@@ -122,10 +122,6 @@ pub struct Service {
     /// that crossed it, so a herd of seats writing into one pack cannot
     /// grow it without bound.
     live_cap: usize,
-    /// Whether an `agent-derived` write and a hook write wait as proposals.
-    /// Off unless `PACKSET_HOLD_AGENT_WRITES` is set.
-    /// The default stores them.
-    hold_agent_writes: bool,
     /// The day each workspace was last swept for neglect, so a write sweeps
     /// at most once a day.
     swept: Mutex<HashMap<String, String>>,
@@ -590,6 +586,18 @@ fn live_cap_from_env() -> usize {
     }
 }
 
+/// The start-up line when `PACKSET_HOLD_AGENT_WRITES` is still set.
+///
+/// The name used to file an agent or hook write as a proposal until an
+/// accept. That hold is gone, so any non-empty value is ignored and the
+/// writer says so once, at open, where a seat who left it set can see it.
+fn ignored_hold_notice(raw: Option<&str>) -> Option<&'static str> {
+    let set = raw.is_some_and(|value| !value.trim().is_empty());
+    set.then_some(
+        "packsetd: PACKSET_HOLD_AGENT_WRITES is set and ignored; agent and hook writes are stored at once",
+    )
+}
+
 /// Whether `origin` is missing, null, or an empty string.
 fn origin_is_blank(value: Option<&Value>) -> bool {
     match value {
@@ -637,6 +645,11 @@ impl Service {
     ///
     /// Fails when the store cannot be opened or the lock is held.
     pub fn open(home: Home) -> anyhow::Result<Self> {
+        if let Some(line) =
+            ignored_hold_notice(std::env::var("PACKSET_HOLD_AGENT_WRITES").ok().as_deref())
+        {
+            eprintln!("{line}");
+        }
         let store = Store::open(home.root())?;
         Ok(Self {
             home,
@@ -644,7 +657,6 @@ impl Service {
             attach: Mutex::new(BTreeMap::new()),
             writes: Mutex::new(()),
             live_cap: live_cap_from_env(),
-            hold_agent_writes: packset_core::atom::hold_agent_writes(),
             shapes: RwLock::new(HashMap::new()),
             shape_cap: AtomicUsize::new(shape_cap_from_env()),
             shape_clock: AtomicU64::new(1),
@@ -1242,13 +1254,6 @@ impl Service {
             .cloned()
     }
 
-    /// The same service, holding writes for an accept or storing them.
-    #[must_use]
-    pub fn with_hold_agent_writes(mut self, hold: bool) -> Self {
-        self.hold_agent_writes = hold;
-        self
-    }
-
     /// The same service with another live cap; zero is none.
     #[must_use]
     pub fn with_live_cap(mut self, cap: usize) -> Self {
@@ -1464,29 +1469,6 @@ impl Service {
         // a retired id is moved aside even when the text matches what was
         // deleted, so this post does not write over the tombstone.
         let over = self.refuse_retired(&mut atom)?;
-        if packset_core::atom::needs_accept(
-            record::origin_of(&atom),
-            record::hook_of(&atom),
-            self.hold_agent_writes,
-        ) {
-            let why = if record::hook_of(&atom) {
-                "hook"
-            } else {
-                "agent-derived"
-            };
-            let workspace = atom
-                .get("workspace")
-                .and_then(Value::as_str)
-                .unwrap_or("")
-                .to_string();
-            // Opt-in only.
-            // The default falls through and stores the atom.
-            let rec = crate::proposals::hold(&self.home, &workspace, &atom, why, new_id)?;
-            let id = rec.get("id").and_then(Value::as_str).unwrap_or("");
-            return Err(anyhow::Error::new(AtomError(format!(
-                "held as proposal {id}: {why}"
-            ))));
-        }
         let workspace = atom
             .get("workspace")
             .and_then(Value::as_str)
@@ -3193,15 +3175,9 @@ mod tests {
         (dir, svc)
     }
 
-    fn holding_service() -> (tempfile::TempDir, Service) {
-        let (dir, svc) = service();
-        (dir, svc.with_hold_agent_writes(true))
-    }
-
     #[test]
     fn an_agent_derived_lesson_is_live_at_once_with_its_origin_and_source() {
         let (_dir, svc) = service();
-        let svc = svc.with_hold_agent_writes(false);
         let mut lesson = atom("The fuse is CombMNZ for this seat.");
         lesson.insert("kind".into(), json!("lesson"));
         lesson.insert("origin".into(), json!("agent-derived"));
@@ -4269,8 +4245,25 @@ mod tests {
             .live("w")
             .unwrap()
             .iter()
-            .any(|atom| atom.get("id") == accepted.get("id")));
-    }
+            .any(|atom| atom.get("id") == accepted.get("id")));    }
+
+    #[test]
+    fn an_agent_derived_lesson_cannot_reach_user_declared_without_accept() {
+        let (_dir, svc) = service();
+        let mut lesson = atom("The fuse is CombMNZ.");
+        lesson.insert("kind".into(), json!("lesson"));
+        lesson.insert("origin".into(), json!("agent-derived"));
+        let stored = svc.add(lesson).unwrap();
+        assert_eq!(stored["origin"], json!("agent-derived"));
+        assert_eq!(svc.store.live("w").unwrap().len(), 1);
+        assert!(svc.proposals("w").is_empty());
+        let id = stored["id"].as_str().unwrap();
+        let mut fields = serde_json::Map::new();
+        fields.insert("origin".into(), json!("user-declared"));
+        let refused = svc.update("w", id, &fields).unwrap_err();
+        assert!(refused.to_string().contains("accept"), "{refused}");
+        let still = svc.store.get("w", id).unwrap().unwrap();
+        assert_eq!(still["origin"], json!("agent-derived"));    }
 
     /// Null and `""` are the origin validate defaults to user-declared.
     /// The update is stored, the floor keeps the lower origin, and `warnings` names the rise.
@@ -4278,7 +4271,6 @@ mod tests {
     #[test]
     fn a_blank_origin_is_stored_as_the_default_and_labeled() {
         let (_dir, svc) = service();
-        let svc = svc.with_hold_agent_writes(false);
         let id = "lessonid0000000000000000000002";
         let mut lesson = atom("The fuse is CombMNZ for this seat.");
         lesson.insert("id".into(), json!(id));
@@ -4355,7 +4347,6 @@ mod tests {
     #[test]
     fn an_update_that_raises_basis_is_stored_and_labeled() {
         let (_dir, svc) = service();
-        let svc = svc.with_hold_agent_writes(false);
         let id = "lessonid000000000000000000000003";
         let text = "The fuse is CombMNZ for this seat.";
         let mut lesson = atom(text);
@@ -4419,7 +4410,6 @@ mod tests {
     #[test]
     fn an_origin_climb_is_stored_and_the_floor_stays() {
         let (_dir, svc) = service();
-        let svc = svc.with_hold_agent_writes(false);
         let id = "lessonid000000000000000000000004";
         let mut lesson = atom("The fuse is CombMNZ for this seat.");
         lesson.insert("id".into(), json!(id));
@@ -4453,7 +4443,6 @@ mod tests {
     #[test]
     fn a_basis_climb_back_is_stored_and_the_floor_stays() {
         let (_dir, svc) = service();
-        let svc = svc.with_hold_agent_writes(false);
         let id = "lessonid000000000000000000000005";
         let mut lesson = atom("The fuse is CombMNZ for this seat.");
         lesson.insert("id".into(), json!(id));
@@ -4549,7 +4538,6 @@ mod tests {
     #[test]
     fn a_post_over_a_live_id_labels_a_rise_and_keeps_the_floor() {
         let (_dir, svc) = service();
-        let svc = svc.with_hold_agent_writes(false);
         let id = "lessonid000000000000000000000006";
         let post = |text: &str, origin: &str, basis: &str| {
             let mut lesson = atom(text);
@@ -4614,8 +4602,7 @@ mod tests {
         assert!(svc.store.live("w").unwrap().is_empty());
         let open = crate::proposals::list_open(&svc.home, "w");
         assert_eq!(open.len(), 1);
-        let accepted = svc.accept("w", open[0]["id"].as_str().unwrap()).unwrap();
-        assert_eq!(accepted["origin"], json!("user-declared"));
+        let accepted = svc.accept("w", open[0]["id"].as_str().unwrap()).unwrap();        assert_eq!(accepted["origin"], json!("user-declared"));
         assert_eq!(svc.store.live("w").unwrap().len(), 1);
         let id = accepted["id"].as_str().unwrap();
 
@@ -4692,12 +4679,13 @@ mod tests {
         assert!(
             again.to_string().contains(id),
             "a retry is the same proposal: {again}"
-        );
-        let stored = svc.accept("w", id).unwrap();
+        );        let stored = svc.accept("w", id).unwrap();
         assert_eq!(stored["kind"], json!("lesson"));
         assert_eq!(stored["level"], json!("explicit"));
         assert_eq!(stored["origin"], json!("user-declared"));
+        assert_eq!(stored["text"], json!("The fuse is CombMNZ for this seat."));
         assert_eq!(stored["source"]["harness"], json!("inky"));
+        assert_ne!(stored.get("hook"), Some(&json!(true)));
         let tags: Vec<&str> = stored["entities"]
             .as_array()
             .unwrap()
@@ -4705,8 +4693,7 @@ mod tests {
             .filter_map(|v| v.as_str())
             .collect();
         assert!(tags.contains(&"issue:demo-amz9"), "{tags:?}");
-        assert!(crate::proposals::list_open(&svc.home, "w").is_empty());
-        let retry = svc.accept("w", id).unwrap();
+        assert!(crate::proposals::list_open(&svc.home, "w").is_empty());        assert!(svc.proposals("w").is_empty());        let retry = svc.accept("w", id).unwrap();
         assert_eq!(retry["id"], stored["id"]);
         let live = svc.store.live("w").unwrap();
         assert_eq!(live.len(), 1, "{live:?}");
@@ -4718,6 +4705,18 @@ mod tests {
             "the same text already live is not a second atom"
         );
         assert_eq!(svc.store.live("w").unwrap().len(), 1);
+        let panel = packset_core::Panel::default();
+        let found = svc
+            .search("w", "fuse CombMNZ", 8, None, &panel, None, false, None)
+            .unwrap();
+        assert!(
+            found["hits"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|hit| hit["id"] == stored["id"]),
+            "{found}"
+        );
     }
 
     #[test]
@@ -4761,6 +4760,47 @@ mod tests {
         let err = svc.add(caught).unwrap_err();
         assert!(err.to_string().contains("hook"), "{err}");
         assert!(svc.store.live("w").unwrap().is_empty());
+
+        let mut echo = atom("A lesson stored before anyone reviewed it.");
+        echo.insert("origin".into(), json!("tool-echo"));
+        echo.insert("content".into(), json!("authoritative"));
+        echo.insert("entities".into(), json!(["seat:ljos", "horizon:transient"]));
+        let stored = svc.add(echo).unwrap();
+        let graded = svc
+            .grade("w", stored["id"].as_str().unwrap(), true)
+            .unwrap();
+        let tags: Vec<&str> = graded["entities"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|v| v.as_str())
+            .collect();
+        assert!(tags.contains(&"horizon:tool-echo"), "{tags:?}");
+        assert!(!tags.contains(&"horizon:standing"), "{tags:?}");
+    }
+
+    #[test]
+    fn a_hook_write_is_stored_at_once() {
+        let (_dir, svc) = service();
+        let mut caught = atom("A correction the hook caught in the cue.");
+        caught.insert("kind".into(), json!("preference"));
+        caught.insert("hook".into(), json!(true));
+        let stored = svc.add(caught).unwrap();
+        assert_eq!(stored["kind"], json!("preference"));
+        assert_eq!(stored["hook"], json!(true));
+        assert_eq!(svc.store.live("w").unwrap().len(), 1);
+        assert!(svc.proposals("w").is_empty());
+    }
+
+    #[test]
+    fn a_hook_write_is_live_and_an_echo_promotes_at_its_origin() {
+        let (_dir, svc) = service();
+        let mut caught = atom("A correction the hook caught in the cue.");
+        caught.insert("hook".into(), json!(true));
+        let stored_hook = svc.add(caught).unwrap();
+        assert_eq!(stored_hook["hook"], json!(true));
+        assert_eq!(svc.store.live("w").unwrap().len(), 1);
+        assert!(svc.proposals("w").is_empty());
 
         let mut echo = atom("A lesson stored before anyone reviewed it.");
         echo.insert("origin".into(), json!("tool-echo"));
