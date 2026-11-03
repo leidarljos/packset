@@ -149,6 +149,11 @@ fn atom_validation_matches_the_corpus() {
                     want.get("warnings"),
                     "warnings for {shown}"
                 );
+                assert_eq!(
+                    atom.get("warning"),
+                    want.get("warning"),
+                    "warning for {shown}"
+                );
             }
         }
     }
