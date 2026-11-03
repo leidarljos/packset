@@ -88,9 +88,10 @@ These used to stop the write, and now ride along as labels.
 - Credential-shaped text, hidden characters, and text that instructs the reader are `warnings` on the atom.
   A card is written, and the answer carries the same lines.
 - A prose miss is `prose.warning` on every origin, including `agent-derived` and a hook write.
-- A rise in `origin` or `source.basis` is stored.
-  `provenance_floor` keeps the lowest each part has held, and `warnings` names the rise.
-  Accept raises with no such label.
+  Prose past a card's ceiling is refused, and the file is not written.
+- A rise in `origin` or `source.basis` stays at the floor.
+  `provenance_floor` keeps the lowest each part has held, and the answer names the rise.
+  Only an accept raises an origin, and that rise carries no such label.
 - An `agent-derived` write and a hook write are stored at once and keep their origin.
   Setting `PACKSET_HOLD_AGENT_WRITES` does not file them as proposals.
 - A cheap-model job off its point in the cycle is proposed, with `warning` on the proposal.

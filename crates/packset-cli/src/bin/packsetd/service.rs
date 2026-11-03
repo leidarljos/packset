@@ -625,6 +625,22 @@ fn ignored_hold_notice(raw: Option<&str>) -> Option<&'static str> {
     )
 }
 
+/// The provenance line rides on the answer beside a warning the record
+/// already carries, such as an unknown origin. The stored record keeps
+/// its own line.
+fn with_provenance_warning(atom: &mut Record, line: Option<String>) {
+    let Some(line) = line else {
+        return;
+    };
+    let joined = atom
+        .get("warning")
+        .and_then(Value::as_str)
+        .filter(|prev| !prev.is_empty() && !prev.contains(line.as_str()))
+        .map(|prev| format!("{prev} {line}"))
+        .unwrap_or(line);
+    atom.insert("warning".into(), Value::String(joined));
+}
+
 /// Whether `origin` is missing, null, or an empty string.
 fn origin_is_blank(value: Option<&Value>) -> bool {
     match value {
@@ -1544,7 +1560,7 @@ impl Service {
         };
         if let Some(existing) = same_text {
             if accepted {
-                let mut raised = existing.clone();
+                let mut raised = Record::clone(&existing);
                 if let Some(origin) = atom.get("origin").cloned() {
                     raised.insert("origin".into(), origin);
                 }
@@ -1568,10 +1584,11 @@ impl Service {
             }
             return Ok(Record::clone(&existing));
         }
-        if let Some(stored) = over.as_ref().filter(|_| !accepted) {
-            record::hold_provenance(stored, &mut atom, "a post over an existing id");
-        }
-
+        let provenance_warning = if let Some(stored) = over.as_ref().filter(|_| !accepted) {
+            record::hold_provenance(stored, &mut atom, "a post over an existing id")
+        } else {
+            None
+        };
         trace.mark("dedup");
         let now = clock::utcnow();
         let mut closed: Vec<String> = Vec::new();
@@ -1654,6 +1671,9 @@ impl Service {
         if forgot > 0 {
             atom.insert("forgot".into(), json!(forgot));
         }
+        // The provenance line is the answer's. A warning already on the
+        // record, such as an unknown origin, stays stored and shares the line.
+        with_provenance_warning(&mut atom, provenance_warning);
         trace.finish(
             atom.get("id").and_then(Value::as_str).unwrap_or(""),
             snapshot_len,
@@ -1764,6 +1784,16 @@ impl Service {
             .iter()
             .find(|a| a.get("id").and_then(Value::as_str) == Some(id))
             .ok_or_else(|| anyhow::Error::new(AtomError(format!("no current atom {id}"))))?;
+        // Null and "" are what validate defaults to user-declared, which
+        // is a rise from any other origin.
+        if fields
+            .get("origin")
+            .is_some_and(|raw| origin_is_blank(Some(raw)))
+        {
+            return Err(anyhow::Error::new(AtomError(
+                "unknown atom origin: None".into(),
+            )));
+        }
         // An update that does not name origin must not gain the default.
         // Validate writes user-declared for a missing field, which is right
         // for a new post and wrong for a record that never had one.
@@ -1800,8 +1830,7 @@ impl Service {
                 }
             }
         }
-        record::hold_provenance(stored, &mut updated, "an update");
-
+        let provenance_warning = record::hold_provenance(stored, &mut updated, "an update");
         let now = clock::utcnow();
         let mut batch = Vec::new();
         if record::is_live(&updated, &now) {
@@ -1817,7 +1846,11 @@ impl Service {
         let all = self.store.upsert_many(&all)?;
         self.project_atoms(&all);
         self.patch_live_sets(workspace, &all);
-        Ok(all.into_iter().next().unwrap_or(updated))
+        let mut written = all.into_iter().next().unwrap_or(updated);
+        // The provenance line is the answer's. A warning already on the
+        // record, such as an unknown origin, stays stored and shares the line.
+        with_provenance_warning(&mut written, provenance_warning);
+        Ok(written)
     }
 
     /// Move one atom along the review clock.
@@ -3249,6 +3282,50 @@ mod tests {
             .unwrap_or_default()
     }
 
+    /// An admission proposal, the line a writer that held agent writes appended.
+    fn plant_admission(home: &Home) -> &'static str {
+        let path = crate::proposals::proposals_path(home, "w");
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        let rec = json!({
+            "schema": "inside.proposal/v1",
+            "id": "p-held",
+            "workspace": "w",
+            "text": "The fuse is CombMNZ for this seat.",
+            "origin": "agent-derived",
+            "hook": true,
+            "job": "admission",
+            "when": "onDemand",
+            "status": "open",
+            "ts": "2026-08-20T00:00:00Z",
+            "span": "The fuse is CombMNZ for this seat.",
+            "verdict": "SUPPORTED",
+            "transcript": "",
+            "why": "agent-derived",
+            "atom": {
+                "schema": "inside.atom/v1",
+                "id": "heldatom00000000000000000000001",
+                "workspace": "w",
+                "text": "The fuse is CombMNZ for this seat.",
+                "kind": "lesson",
+                "level": "explicit",
+                "origin": "agent-derived",
+                "about_peer": "rgoswami",
+                "by_peer": "hermes",
+                "entities": ["seat:inky", "issue:demo-amz9", "horizon:transient"],
+                "source": {"via": "ljos", "harness": "inky", "basis": "agent"},
+                "hook": true,
+                "embedding": [0.1, 0.2],
+                "ts": "2026-08-20T00:00:00Z",
+                "valid_from": "2026-08-20T00:00:00Z",
+                "tombstone": false,
+                "trust": 1.0
+            }
+        });
+        let line = serde_json::to_string(&rec).unwrap();
+        std::fs::write(&path, format!("{line}\n")).unwrap();
+        "p-held"
+    }
+
     fn atom(text: &str) -> Record {
         json!({
             "workspace": "w",
@@ -4328,85 +4405,86 @@ mod tests {
         assert_eq!(record::origin_of(&got), "unknown");
     }
 
-    /// The variable is off unless set.
-    /// Off, the lesson is stored and keeps its origin.
-    /// On, it waits as a proposal and search does not see it until accept.
+    /// The line a seat sees when the retired hold variable is set, and the
+    /// values that print nothing.
     #[test]
-    fn hold_is_opt_in_and_the_default_stores() {
-        let lesson = || {
-            let mut lesson = atom("The fuse is CombMNZ.");
-            lesson.insert("kind".into(), json!("lesson"));
-            lesson.insert("origin".into(), json!("agent-derived"));
-            lesson
-        };
-        let (_dir, open) = service();
-        let open = open.with_hold_agent_writes(false);
-        let stored = open.add(lesson()).unwrap();
-        assert_eq!(stored["origin"], json!("agent-derived"));
-        assert_eq!(open.store.live("w").unwrap().len(), 1);
-        assert!(crate::proposals::list_open(&open.home, "w").is_empty());
-
-        let (_dir, held) = holding_service();
-        let err = held.add(lesson()).unwrap_err();
-        assert!(err.to_string().contains("held as proposal"), "{err}");
-        assert!(err.to_string().contains("agent-derived"), "{err}");
-        assert!(held.store.live("w").unwrap().is_empty());
-        let proposals = crate::proposals::list_open(&held.home, "w");
-        assert_eq!(proposals.len(), 1);
-        let id = proposals[0]["id"].as_str().unwrap();
-        assert!(err.to_string().contains(id), "{err}");
-        let accepted = held.accept("w", id).unwrap();
-        assert_eq!(accepted["origin"], json!("user-declared"));
-        assert_eq!(held.store.live("w").unwrap().len(), 1);
+    fn a_set_hold_variable_is_one_ignored_start_line() {
+        let line = ignored_hold_notice(Some("1")).unwrap();
+        assert_eq!(
+            line,
+            "packsetd: PACKSET_HOLD_AGENT_WRITES is set and ignored; agent and hook writes are stored at once"
+        );
+        assert_eq!(ignored_hold_notice(Some(" true ")), Some(line));
+        assert_eq!(ignored_hold_notice(Some("yes")), Some(line));
+        assert_eq!(ignored_hold_notice(Some("0")), Some(line));
+        assert!(ignored_hold_notice(Some("  ")).is_none());
+        assert!(ignored_hold_notice(Some("")).is_none());
+        assert!(ignored_hold_notice(None).is_none());
     }
 
-    /// A holding writer keeps the lesson out of search.
-    /// A row already in the store can still be raised; the floor keeps the lower origin and `warnings` names the rise.
+    /// `POST /v1/atoms` answers 200 with the record `add` returns.
+    /// `GET /v1/proposals` is this list, and the post does not add to it.
+    /// Search is the same read a seat runs after the write.
     #[test]
-    fn a_held_lesson_stays_out_and_a_rise_is_labeled() {
-        let (_dir, svc) = holding_service();
-        let mut lesson = atom("The fuse is CombMNZ.");
+    fn an_agent_write_is_stored_and_found_when_the_old_hold_is_set() {
+        if std::env::var_os("PACKSET_HOLD_CHILD").is_none() {
+            let output = std::process::Command::new(std::env::current_exe().expect("test exe"))
+                .env("PACKSET_HOLD_AGENT_WRITES", "1")
+                .env("PACKSET_HOLD_CHILD", "1")
+                .args([
+                    "--exact",
+                    "service::tests::an_agent_write_is_stored_and_found_when_the_old_hold_is_set",
+                    "--test-threads=1",
+                    "--nocapture",
+                ])
+                .output()
+                .expect("hold child");
+            let out = String::from_utf8_lossy(&output.stdout);
+            let err = String::from_utf8_lossy(&output.stderr);
+            assert!(output.status.success(), "{out}{err}");
+            assert!(out.contains("1 passed"), "{out}{err}");
+            let line = "packsetd: PACKSET_HOLD_AGENT_WRITES is set and ignored; agent and hook writes are stored at once";
+            assert_eq!(err.matches(line).count(), 1, "{err}");
+            return;
+        }
+        let (_dir, svc) = service();
+        assert!(svc.proposals("w").is_empty());
+        let mut lesson = atom("The fuse is CombMNZ for this seat.");
         lesson.insert("kind".into(), json!("lesson"));
         lesson.insert("origin".into(), json!("agent-derived"));
-        let err = svc.add(lesson).unwrap_err();
-        assert!(err.to_string().contains("held as proposal"), "{err}");
-        assert!(svc.store.live("w").unwrap().is_empty());
-        let open = crate::proposals::list_open(&svc.home, "w");
-        assert_eq!(open.len(), 1);
-        assert_eq!(open[0]["origin"], json!("agent-derived"));
+        let stored = svc.add(lesson).unwrap();
+        assert_eq!(stored["origin"], json!("agent-derived"));
+        assert_eq!(stored["text"], json!("The fuse is CombMNZ for this seat."));
+        let mut caught = atom("A correction the hook caught in the cue.");
+        caught.insert("kind".into(), json!("preference"));
+        caught.insert("hook".into(), json!(true));
+        let hooked = svc.add(caught).unwrap();
+        assert_eq!(hooked["hook"], json!(true));
+        assert!(svc.proposals("w").is_empty());
+        let panel = packset_core::Panel::default();
+        let found = svc
+            .search("w", "fuse CombMNZ", 8, None, &panel, None, false, None)
+            .unwrap();
         assert!(
-            err.to_string().contains(open[0]["id"].as_str().unwrap()),
-            "{err}"
+            found["hits"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|hit| hit["id"] == stored["id"]),
+            "{found}"
         );
-
-        let id = "b".repeat(32);
-        let mut raw = atom("The fuse is CombMNZ again.");
-        raw.insert("kind".into(), json!("lesson"));
-        raw.insert("id".into(), json!(id));
-        raw.insert("origin".into(), json!("agent-derived"));
-        raw.insert("tombstone".into(), json!(false));
-        svc.store.upsert(&raw).unwrap();
-        let mut fields = serde_json::Map::new();
-        fields.insert("origin".into(), json!("user-declared"));
-        let raised = svc.update("w", &id, &fields).unwrap();
-        assert_eq!(raised["origin"], json!("user-declared"));
+        let found = svc
+            .search("w", "correction hook", 8, None, &panel, None, false, None)
+            .unwrap();
         assert!(
-            warning_lines(&raised).contains("raised origin"),
-            "{raised:?}"
+            found["hits"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|hit| hit["id"] == hooked["id"]),
+            "{found}"
         );
-        assert_eq!(
-            raised[record::PROVENANCE_FLOOR]["origin"],
-            json!("agent-derived")
-        );
-
-        let accepted = svc.accept("w", open[0]["id"].as_str().unwrap()).unwrap();
-        assert_eq!(accepted["origin"], json!("user-declared"));
-        assert!(svc
-            .store
-            .live("w")
-            .unwrap()
-            .iter()
-            .any(|atom| atom.get("id") == accepted.get("id")));    }
+    }
 
     #[test]
     fn an_agent_derived_lesson_cannot_reach_user_declared_without_accept() {
@@ -4421,16 +4499,25 @@ mod tests {
         let id = stored["id"].as_str().unwrap();
         let mut fields = serde_json::Map::new();
         fields.insert("origin".into(), json!("user-declared"));
-        let refused = svc.update("w", id, &fields).unwrap_err();
-        assert!(refused.to_string().contains("accept"), "{refused}");
+        fields.insert("text".into(), json!("The fuse is CombMNZ again, kept."));
+        let updated = svc.update("w", id, &fields).unwrap();
+        assert_eq!(updated["origin"], json!("agent-derived"));
+        assert_eq!(updated["text"], json!("The fuse is CombMNZ again, kept."));
+        assert!(
+            updated["warning"].as_str().unwrap().contains("accept"),
+            "{updated:?}"
+        );
         let still = svc.store.get("w", id).unwrap().unwrap();
-        assert_eq!(still["origin"], json!("agent-derived"));    }
+        assert_eq!(still["origin"], json!("agent-derived"));
+        assert_eq!(still["text"], json!("The fuse is CombMNZ again, kept."));
+        assert!(still.get("warning").is_none(), "{still:?}");
+    }
 
-    /// Null and `""` are the origin validate defaults to user-declared.
-    /// The update is stored, the floor keeps the lower origin, and `warnings` names the rise.
-    /// A non-string origin is still unknown.
+    /// Null, `""` and a non-string are the origin validate would default.
+    /// That default is user-declared, which an agent lesson reaches only
+    /// through accept. The stored origin and basis stay where they were.
     #[test]
-    fn a_blank_origin_is_stored_as_the_default_and_labeled() {
+    fn a_blank_origin_cannot_launder_an_agent_lesson() {
         let (_dir, svc) = service();
         let id = "lessonid0000000000000000000002";
         let mut lesson = atom("The fuse is CombMNZ for this seat.");
@@ -4440,52 +4527,43 @@ mod tests {
         lesson.insert("source".into(), json!({"basis": "agent", "via": "ljos"}));
         svc.add(lesson).unwrap();
 
-        for origin in [Value::Null, json!("")] {
-            let mut back = Map::new();
-            back.insert("origin".into(), json!("agent-derived"));
-            back.insert("source".into(), json!({"basis": "agent", "via": "ljos"}));
-            svc.update("w", id, &back).unwrap();
+        for origin in [
+            Value::Null,
+            json!(""),
+            json!(1),
+            json!(false),
+            json!({"to": "user-declared"}),
+        ] {
             let mut fields = Map::new();
             fields.insert("origin".into(), origin);
             fields.insert("source".into(), json!({"basis": "person", "via": "ljos"}));
-            let stored = svc.update("w", id, &fields).unwrap();
-            assert_eq!(stored["origin"], json!("user-declared"), "{stored:?}");
-            assert_eq!(stored["source"]["basis"], json!("person"));
-            let lines = warning_lines(&stored);
-            assert!(lines.contains("raised origin"), "{lines}");
-            assert!(lines.contains("raised source.basis"), "{lines}");
-            assert_eq!(
-                stored[record::PROVENANCE_FLOOR]["origin"],
-                json!("agent-derived")
-            );
-            assert_eq!(stored[record::PROVENANCE_FLOOR]["basis"], json!("agent"));
-        }
-
-        for origin in [json!(1), json!(false), json!({"to": "user-declared"})] {
-            let mut back = Map::new();
-            back.insert("origin".into(), json!("agent-derived"));
-            back.insert("source".into(), json!({"basis": "agent", "via": "ljos"}));
-            svc.update("w", id, &back).unwrap();
-            let mut fields = Map::new();
-            fields.insert("origin".into(), origin);
             let err = svc.update("w", id, &fields).unwrap_err();
             assert!(err.to_string().contains("unknown atom origin"), "{err}");
             let got = svc.store.get("w", id).unwrap().unwrap();
             assert_eq!(got["origin"], json!("agent-derived"), "{got:?}");
+            assert_eq!(got["source"]["basis"], json!("agent"), "{got:?}");
         }
 
         let mut fields = Map::new();
         fields.insert("origin".into(), json!("user-declared"));
-        let raised = svc.update("w", id, &fields).unwrap();
-        assert_eq!(raised["origin"], json!("user-declared"));
-        assert!(
-            warning_lines(&raised).contains("raised origin"),
-            "{raised:?}"
+        fields.insert(
+            "text".into(),
+            json!("The fuse is CombMNZ for this seat now."),
         );
+        let updated = svc.update("w", id, &fields).unwrap();
+        assert_eq!(updated["origin"], json!("agent-derived"));
         assert_eq!(
-            raised[record::PROVENANCE_FLOOR]["origin"],
-            json!("agent-derived")
+            updated["text"],
+            json!("The fuse is CombMNZ for this seat now.")
         );
+        assert!(
+            updated["warning"].as_str().unwrap().contains("accept"),
+            "{updated:?}"
+        );
+        let got = svc.store.get("w", id).unwrap().unwrap();
+        assert_eq!(got["origin"], json!("agent-derived"));
+        assert_eq!(got["text"], updated["text"]);
+        assert!(got.get("warning").is_none(), "{got:?}");
 
         let mut fields = Map::new();
         fields.insert("origin".into(), json!("tool-echo"));
@@ -4493,20 +4571,20 @@ mod tests {
         assert_eq!(stored["origin"], json!("tool-echo"));
         let mut fields = Map::new();
         fields.insert("origin".into(), Value::Null);
-        let again = svc.update("w", id, &fields).unwrap();
-        assert_eq!(again["origin"], json!("user-declared"));
-        assert!(warning_lines(&again).contains("raised origin"), "{again:?}");
+        let err = svc.update("w", id, &fields).unwrap_err();
+        assert!(err.to_string().contains("unknown atom origin"), "{err}");
         assert_eq!(
-            again[record::PROVENANCE_FLOOR]["origin"],
-            json!("agent-derived")
+            svc.store.get("w", id).unwrap().unwrap()["origin"],
+            json!("tool-echo")
         );
     }
 
-    /// Basis `person` on top of `agent` is stored.
-    /// The floor keeps the lower basis and `warnings` names the rise.
-    /// A missing basis is not a person's, and a basis that stays below person may change.
+    /// Basis `person` on top of `agent` is the same rise as the origin.
+    /// A missing basis is not a person's either, so a record that never
+    /// had one is not stamped by an update. A basis that stays below
+    /// person may change.
     #[test]
-    fn an_update_that_raises_basis_is_stored_and_labeled() {
+    fn an_update_cannot_raise_basis_to_person() {
         let (_dir, svc) = service();
         let id = "lessonid000000000000000000000003";
         let text = "The fuse is CombMNZ for this seat.";
@@ -4517,18 +4595,23 @@ mod tests {
         lesson.insert("source".into(), json!({"basis": "agent", "via": "ljos"}));
         svc.add(lesson).unwrap();
 
+        let revised = "The fuse is CombMNZ on this seat.";
         let mut fields = Map::new();
         fields.insert("source".into(), json!({"basis": " Person ", "via": "ljos"}));
-        fields.insert("text".into(), json!("The fuse is CombMNZ on this seat."));
-        let got = svc.update("w", id, &fields).unwrap();
-        assert_eq!(got["source"]["basis"], json!(" Person "));
-        assert_eq!(got["text"], json!("The fuse is CombMNZ on this seat."));
-        assert_eq!(got["origin"], json!("user-declared"));
-        assert!(
-            warning_lines(&got).contains("raised source.basis"),
-            "{got:?}"
+        fields.insert("text".into(), json!(revised));
+        let updated = svc.update("w", id, &fields).unwrap();
+        assert_eq!(
+            updated["warning"],
+            json!("an update cannot raise source.basis from agent to person")
         );
-        assert_eq!(got[record::PROVENANCE_FLOOR]["basis"], json!("agent"));
+        assert_eq!(updated["text"], json!(revised));
+        assert_eq!(updated["source"]["basis"], json!("agent"));
+        assert_eq!(updated["source"]["via"], json!("ljos"));
+        let got = svc.store.get("w", id).unwrap().unwrap();
+        assert_eq!(got["source"]["basis"], json!("agent"), "{got:?}");
+        assert_eq!(got["text"], json!(revised));
+        assert_eq!(got["origin"], json!("user-declared"));
+        assert!(got.get("warning").is_none(), "{got:?}");
 
         let mut legacy = atom("Prefer ripgrep when the tree is large.");
         legacy.insert("kind".into(), json!("preference"));
@@ -4550,14 +4633,17 @@ mod tests {
                 "basis": "person"
             }),
         );
-        let kept = svc.update("w", legacy_id, &fields).unwrap();
-        assert_eq!(kept["source"]["basis"], json!("person"), "{kept:?}");
-        assert_eq!(kept["origin"], json!("user-declared"));
-        assert!(
-            warning_lines(&kept).contains("raised source.basis"),
-            "{kept:?}"
+        let updated = svc.update("w", legacy_id, &fields).unwrap();
+        assert_eq!(
+            updated["warning"],
+            json!("an update cannot raise source.basis from none to person")
         );
-        assert!(kept[record::PROVENANCE_FLOOR]["basis"].is_null());
+        assert!(updated["source"].get("basis").is_none(), "{updated:?}");
+        assert_eq!(updated["source"]["seat"], json!("seat"));
+        let kept = svc.store.get("w", legacy_id).unwrap().unwrap();
+        assert!(kept["source"].get("basis").is_none(), "{kept:?}");
+        assert_eq!(kept["origin"], json!("user-declared"));
+        assert!(kept.get("warning").is_none(), "{kept:?}");
 
         let mut down = Map::new();
         down.insert("source".into(), json!({"basis": "agent", "via": "ljos"}));
@@ -4566,10 +4652,10 @@ mod tests {
     }
 
     /// The order, not a list of pairs: user-declared sits above every
-    /// other origin.
-    /// A lesson moved up from another origin is stored, and the floor keeps the lower one.
+    /// other origin. A lesson moved sideways to another origin cannot
+    /// climb from there.
     #[test]
-    fn an_origin_climb_is_stored_and_the_floor_stays() {
+    fn an_origin_cannot_climb_through_another_origin() {
         let (_dir, svc) = service();
         let id = "lessonid000000000000000000000004";
         let mut lesson = atom("The fuse is CombMNZ for this seat.");
@@ -4583,26 +4669,30 @@ mod tests {
             fields.insert("origin".into(), json!(step));
             let moved = svc.update("w", id, &fields).unwrap();
             assert_eq!(moved["origin"], json!(step));
+            assert!(moved.get("warning").is_none(), "{moved:?}");
+            let kept = format!("The origin stayed {step} for this seat.");
             let mut fields = Map::new();
             fields.insert("origin".into(), json!("user-declared"));
-            let raised = svc.update("w", id, &fields).unwrap();
-            assert_eq!(raised["origin"], json!("user-declared"));
+            fields.insert("text".into(), json!(kept));
+            let updated = svc.update("w", id, &fields).unwrap();
+            assert_eq!(updated["origin"], json!(step));
+            assert_eq!(updated["text"], json!(kept));
             assert!(
-                warning_lines(&raised).contains("raised origin"),
-                "{step}: {raised:?}"
+                updated["warning"].as_str().unwrap().contains("accept"),
+                "{updated:?}"
             );
-            assert_ne!(
-                raised[record::PROVENANCE_FLOOR]["origin"],
-                json!("user-declared")
-            );
+            let got = svc.store.get("w", id).unwrap().unwrap();
+            assert_eq!(got["origin"], json!(step), "{got:?}");
+            assert_eq!(got["text"], json!(kept));
+            assert!(got.get("warning").is_none(), "{got:?}");
         }
     }
 
     /// A `source` that hides the basis under another key, or replaces the
-    /// object whole, leaves no person basis.
-    /// The next update may stamp one, and the floor keeps the lower basis.
+    /// object whole, leaves no person basis. The next update is stored,
+    /// and it still cannot stamp one back.
     #[test]
-    fn a_basis_climb_back_is_stored_and_the_floor_stays() {
+    fn a_basis_cannot_climb_back_through_a_nested_or_missing_one() {
         let (_dir, svc) = service();
         let id = "lessonid000000000000000000000005";
         let mut lesson = atom("The fuse is CombMNZ for this seat.");
@@ -4623,13 +4713,17 @@ mod tests {
             svc.update("w", id, &fields).unwrap();
             let mut fields = Map::new();
             fields.insert("source".into(), json!({"basis": "person", "via": "ljos"}));
-            let raised = svc.update("w", id, &fields).unwrap();
-            assert_eq!(raised["source"]["basis"], json!("person"), "{hidden}");
+            let updated = svc.update("w", id, &fields).unwrap();
             assert!(
-                warning_lines(&raised).contains("raised source.basis"),
-                "{hidden}: {raised:?}"
+                updated["warning"].as_str().unwrap().contains("basis"),
+                "{updated:?}"
             );
-            assert_ne!(raised[record::PROVENANCE_FLOOR]["basis"], json!("person"));
+            assert!(updated["source"].get("basis").is_none(), "{updated:?}");
+            assert_eq!(updated["source"]["via"], json!("ljos"));
+            let got = svc.store.get("w", id).unwrap().unwrap();
+            assert!(got["source"].get("basis").is_none(), "{got:?}");
+            assert_eq!(got["source"]["via"], json!("ljos"));
+            assert!(got.get("warning").is_none(), "{got:?}");
         }
     }
 
@@ -4659,29 +4753,40 @@ mod tests {
         let floor = json!({"origin": "agent-derived", "basis": "agent"});
         assert_eq!(lowered[record::PROVENANCE_FLOOR], floor);
 
-        for (key, up) in [
-            ("origin", json!("user-declared")),
-            ("source", json!({"basis": "person", "via": "ljos"})),
+        for (key, up, text) in [
+            (
+                "origin",
+                json!("user-declared"),
+                "Prefer ripgrep when the tree is huge.",
+            ),
+            (
+                "source",
+                json!({"basis": "person", "via": "ljos"}),
+                "Prefer ripgrep when the tree is vast.",
+            ),
         ] {
             let mut fields = Map::new();
             fields.insert(key.into(), up);
+            fields.insert("text".into(), json!(text));
             fields.insert(
                 record::PROVENANCE_FLOOR.into(),
                 json!({"origin": "user-declared", "basis": "person"}),
             );
-            let raised = svc.update("w", id, &fields).unwrap();
-            assert!(warning_lines(&raised).contains(key), "{key}: {raised:?}");
-            assert_eq!(
-                raised[record::PROVENANCE_FLOOR],
-                floor,
-                "a forged floor does not stick"
+            let updated = svc.update("w", id, &fields).unwrap();
+            assert!(
+                updated["warning"].as_str().unwrap().contains(key),
+                "{updated:?}"
             );
-            let mut down = Map::new();
-            down.insert("origin".into(), json!("agent-derived"));
-            down.insert("source".into(), json!({"basis": "agent", "via": "ljos"}));
-            let restored = svc.update("w", id, &down).unwrap();
-            assert_eq!(restored["origin"], json!("agent-derived"));
-            assert_eq!(restored[record::PROVENANCE_FLOOR], floor);
+            assert_eq!(updated["text"], json!(text));
+            assert_eq!(updated["origin"], json!("agent-derived"));
+            assert_eq!(updated["source"]["basis"], json!("agent"));
+            assert_eq!(updated[record::PROVENANCE_FLOOR], floor);
+            let got = svc.store.get("w", id).unwrap().unwrap();
+            assert_eq!(got["text"], json!(text));
+            assert_eq!(got["origin"], json!("agent-derived"));
+            assert_eq!(got["source"]["basis"], json!("agent"));
+            assert_eq!(got[record::PROVENANCE_FLOOR], floor);
+            assert!(got.get("warning").is_none(), "{got:?}");
         }
         let mut clear = Map::new();
         clear.insert(record::PROVENANCE_FLOOR.into(), Value::Null);
@@ -4694,10 +4799,10 @@ mod tests {
         assert_eq!(graded[record::PROVENANCE_FLOOR], floor);
     }
 
-    /// A post that names a live id writes over that record.
-    /// A rise is stored, `warnings` names it, and the floor stays the lowest.
+    /// A post that names a live id writes over that record, so it takes
+    /// the update's rule: down or sideways, never up, and the floor stays.
     #[test]
-    fn a_post_over_a_live_id_labels_a_rise_and_keeps_the_floor() {
+    fn a_post_over_a_live_id_cannot_raise_its_provenance() {
         let (_dir, svc) = service();
         let id = "lessonid000000000000000000000006";
         let post = |text: &str, origin: &str, basis: &str| {
@@ -4726,45 +4831,122 @@ mod tests {
         .unwrap();
         let floor = json!({"origin": "agent-derived", "basis": "agent"});
         assert_eq!(down[record::PROVENANCE_FLOOR], floor);
+        assert!(down.get("warning").is_none(), "{down:?}");
 
-        for (origin, basis, key) in [
-            ("user-declared", "agent", "origin"),
-            ("agent-derived", "person", "basis"),
-        ] {
-            let raised = post("Reviews open with a check.", origin, basis).unwrap();
-            assert_eq!(raised["text"], json!("Reviews open with a check."));
-            assert!(warning_lines(&raised).contains(key), "{raised:?}");
-            assert_eq!(raised[record::PROVENANCE_FLOOR], floor);
-            let back = post(
-                "The fuse is CombMNZ for this seat.",
-                "agent-derived",
+        for (origin, basis, key, text) in [
+            (
+                "user-declared",
                 "agent",
-            )
-            .unwrap();
-            assert_eq!(back[record::PROVENANCE_FLOOR], floor);
+                "origin",
+                "Reviews open with a check.",
+            ),
+            (
+                "agent-derived",
+                "person",
+                "basis",
+                "Reviews close on a green build.",
+            ),
+        ] {
+            let updated = post(text, origin, basis).unwrap();
+            assert_eq!(updated["text"], json!(text));
+            assert_eq!(updated["origin"], json!("agent-derived"));
+            assert_eq!(updated["source"]["basis"], json!("agent"));
+            assert_eq!(updated[record::PROVENANCE_FLOOR], floor);
+            assert!(
+                updated["warning"].as_str().unwrap().contains(key),
+                "{updated:?}"
+            );
+            let got = svc.store.get("w", id).unwrap().unwrap();
+            assert_eq!(got["text"], json!(text));
+            assert_eq!(got["origin"], json!("agent-derived"));
+            assert_eq!(got["source"]["basis"], json!("agent"));
+            assert!(got.get("warning").is_none(), "{got:?}");
         }
         let aside = post("Deploys wait for the green build.", "tool-echo", "agent").unwrap();
         assert_eq!(aside["origin"], json!("tool-echo"));
         assert_eq!(aside[record::PROVENANCE_FLOOR], floor);
     }
 
-    /// A holding writer keeps the lesson out until accept, which stores it as `user-declared`.
-    /// Putting the origin back down sticks, and the next rise is stored with a label.
-    /// The floor keeps the lower origin.
+    /// An update, and a post over a live id, that would raise provenance
+    /// keeps the new text. The origin and basis stay at the floor, and
+    /// the answer carries one warning line. A later read does not.
     #[test]
-    fn an_accepted_lesson_put_back_down_labels_the_next_rise() {
-        let (_dir, svc) = holding_service();
+    fn an_edit_that_would_raise_provenance_is_stored_with_a_warning() {
+        let (_dir, svc) = service();
+        let id = "lessonid000000000000000000000007";
         let mut lesson = atom("The fuse is CombMNZ for this seat.");
+        lesson.insert("id".into(), json!(id));
         lesson.insert("kind".into(), json!("lesson"));
         lesson.insert("origin".into(), json!("agent-derived"));
         lesson.insert("source".into(), json!({"basis": "agent", "via": "ljos"}));
-        let err = svc.add(lesson).unwrap_err();
-        assert!(err.to_string().contains("held as proposal"), "{err}");
-        assert!(svc.store.live("w").unwrap().is_empty());
-        let open = crate::proposals::list_open(&svc.home, "w");
-        assert_eq!(open.len(), 1);
-        let accepted = svc.accept("w", open[0]["id"].as_str().unwrap()).unwrap();        assert_eq!(accepted["origin"], json!("user-declared"));
-        assert_eq!(svc.store.live("w").unwrap().len(), 1);
+        svc.add(lesson).unwrap();
+
+        let mut fields = Map::new();
+        fields.insert("origin".into(), json!("user-declared"));
+        fields.insert("text".into(), json!("The fuse is CombMNZ on this seat."));
+        let updated = svc.update("w", id, &fields).unwrap();
+        assert_eq!(updated["origin"], json!("agent-derived"));
+        assert_eq!(updated["text"], json!("The fuse is CombMNZ on this seat."));
+        assert_eq!(
+            updated["warning"],
+            json!(
+                "an update cannot raise origin from agent-derived to user-declared; only accept raises an origin"
+            )
+        );
+        let got = svc.store.get("w", id).unwrap().unwrap();
+        assert_eq!(got["origin"], json!("agent-derived"));
+        assert_eq!(got["text"], json!("The fuse is CombMNZ on this seat."));
+        assert!(got.get("warning").is_none(), "{got:?}");
+
+        let mut fields = Map::new();
+        fields.insert("source".into(), json!({"basis": "person", "via": "seat"}));
+        fields.insert("text".into(), json!("The fuse is CombMNZ for the seat."));
+        let updated = svc.update("w", id, &fields).unwrap();
+        assert_eq!(updated["origin"], json!("agent-derived"));
+        assert_eq!(updated["source"]["basis"], json!("agent"));
+        assert_eq!(updated["source"]["via"], json!("seat"));
+        assert_eq!(updated["text"], json!("The fuse is CombMNZ for the seat."));
+        assert_eq!(
+            updated["warning"],
+            json!("an update cannot raise source.basis from agent to person")
+        );
+        let got = svc.store.get("w", id).unwrap().unwrap();
+        assert_eq!(got["source"]["basis"], json!("agent"));
+        assert_eq!(got["source"]["via"], json!("seat"));
+        assert_eq!(got["text"], updated["text"]);
+        assert!(got.get("warning").is_none(), "{got:?}");
+
+        let mut post = atom("Reviews open with a check.");
+        post.insert("id".into(), json!(id));
+        post.insert("kind".into(), json!("lesson"));
+        post.insert("origin".into(), json!("user-declared"));
+        post.insert("source".into(), json!({"basis": "person", "via": "ljos"}));
+        let posted = svc.add(post).unwrap();
+        assert_eq!(posted["text"], json!("Reviews open with a check."));
+        assert_eq!(posted["origin"], json!("agent-derived"));
+        assert_eq!(posted["source"]["basis"], json!("agent"));
+        assert_eq!(posted["source"]["via"], json!("ljos"));
+        assert_eq!(
+            posted["warning"],
+            json!(
+                "a post over an existing id cannot raise origin from agent-derived to user-declared; only accept raises an origin; a post over an existing id cannot raise source.basis from agent to person"
+            )
+        );
+        let got = svc.store.get("w", id).unwrap().unwrap();
+        assert_eq!(got["text"], json!("Reviews open with a check."));
+        assert_eq!(got["origin"], json!("agent-derived"));
+        assert_eq!(got["source"]["basis"], json!("agent"));
+        assert!(got.get("warning").is_none(), "{got:?}");
+    }
+
+    /// Accept of an admission proposal already on file stores it as
+    /// user-declared. Putting that origin back to agent-derived stays down.
+    #[test]
+    fn an_accepted_admission_put_back_to_agent_derived_stays_there() {
+        let (_dir, svc) = service();
+        let proposal = plant_admission(&svc.home);
+        let accepted = svc.accept("w", proposal).unwrap();
+        assert_eq!(accepted["origin"], json!("user-declared"));
         let id = accepted["id"].as_str().unwrap();
 
         let mut back = Map::new();
@@ -4773,16 +4955,24 @@ mod tests {
         assert_eq!(relabelled["origin"], json!("agent-derived"));
         let mut up = Map::new();
         up.insert("origin".into(), json!("user-declared"));
-        let raised = svc.update("w", id, &up).unwrap();
-        assert_eq!(raised["origin"], json!("user-declared"));
+        up.insert(
+            "text".into(),
+            json!("The fuse is CombMNZ for this seat, revised."),
+        );
+        let kept = svc.update("w", id, &up).unwrap();
+        assert_eq!(kept["origin"], json!("agent-derived"));
+        assert_eq!(
+            kept["text"],
+            json!("The fuse is CombMNZ for this seat, revised.")
+        );
         assert!(
-            warning_lines(&raised).contains("raised origin"),
-            "{raised:?}"
+            kept["warning"].as_str().unwrap().contains("accept"),
+            "{kept:?}"
         );
-        assert_ne!(
-            raised[record::PROVENANCE_FLOOR]["origin"],
-            json!("user-declared")
-        );
+        let stored = svc.store.get("w", id).unwrap().unwrap();
+        assert_eq!(stored["origin"], json!("agent-derived"));
+        assert_eq!(stored["text"], kept["text"]);
+        assert!(stored.get("warning").is_none(), "{stored:?}");
     }
 
     /// A record written before origin existed stays without the field.
@@ -4806,41 +4996,57 @@ mod tests {
 
         let mut fields = Map::new();
         fields.insert("origin".into(), Value::Null);
-        let blank = svc.update("w", &id, &fields).unwrap();
-        assert_eq!(blank["origin"], json!("user-declared"));
-        assert!(warning_lines(&blank).contains("raised origin"), "{blank:?}");
-        assert_eq!(blank[record::PROVENANCE_FLOOR]["origin"], json!("unknown"));
-
+        let err = svc.update("w", &id, &fields).unwrap_err();
+        assert!(err.to_string().contains("unknown atom origin"), "{err}");
+        assert!(svc
+            .store
+            .get("w", &id)
+            .unwrap()
+            .unwrap()
+            .get("origin")
+            .is_none());
         let mut fields = Map::new();
-        fields.insert("origin".into(), json!("agent-derived"));
-        let named = svc.update("w", &id, &fields).unwrap();
-        assert_eq!(named["origin"], json!("agent-derived"));
-        assert_eq!(named[record::PROVENANCE_FLOOR]["origin"], json!("unknown"));
+        fields.insert("origin".into(), json!(""));
+        let err = svc.update("w", &id, &fields).unwrap_err();
+        assert!(err.to_string().contains("unknown atom origin"), "{err}");
+        assert!(svc
+            .store
+            .get("w", &id)
+            .unwrap()
+            .unwrap()
+            .get("origin")
+            .is_none());
+
+        // No origin is the bottom of the order. Naming one is held down,
+        // and the rest of the update is kept. The field stays unwritten.
+        for (named, text) in [
+            ("user-declared", "Reviews open with one check."),
+            ("agent-derived", "Reviews open with two checks."),
+        ] {
+            let mut fields = Map::new();
+            fields.insert("origin".into(), json!(named));
+            fields.insert("text".into(), json!(text));
+            let updated = svc.update("w", &id, &fields).unwrap();
+            assert!(updated.get("origin").is_none(), "{updated:?}");
+            assert_eq!(updated["text"], json!(text));
+            assert!(
+                updated["warning"].as_str().unwrap().contains("origin"),
+                "{updated:?}"
+            );
+            let got = svc.store.get("w", &id).unwrap().unwrap();
+            assert!(got.get("origin").is_none(), "{got:?}");
+            assert_eq!(got["text"], json!(text));
+            assert!(got.get(record::PROVENANCE_FLOOR).is_none(), "{got:?}");
+            assert!(got.get("warning").is_none(), "{got:?}");
+        }
     }
 
     #[test]
-    fn accepting_a_held_lesson_keeps_its_body_and_a_retry_is_that_atom() {
-        let (_dir, svc) = holding_service();
-        let mut lesson = atom("The fuse is CombMNZ for this seat.");
-        lesson.insert("kind".into(), json!("lesson"));
-        lesson.insert("level".into(), json!("explicit"));
-        lesson.insert("origin".into(), json!("agent-derived"));
-        lesson.insert(
-            "entities".into(),
-            json!(["seat:inky", "issue:demo-amz9", "horizon:transient"]),
-        );
-        lesson.insert("source".into(), json!({"via": "ljos", "harness": "inky"}));
-        let err = svc.add(lesson.clone()).unwrap_err();
-        let again = svc.add(lesson).unwrap_err();
-        assert!(svc.store.live("w").unwrap().is_empty());
-        let open = crate::proposals::list_open(&svc.home, "w");
-        assert_eq!(open.len(), 1);
-        let id = open[0]["id"].as_str().unwrap();
-        assert!(err.to_string().contains(id), "{err}");
-        assert!(
-            again.to_string().contains(id),
-            "a retry is the same proposal: {again}"
-        );        let stored = svc.accept("w", id).unwrap();
+    fn accepting_an_admission_on_file_keeps_its_body_and_a_retry_is_that_atom() {
+        let (_dir, svc) = service();
+        let id = plant_admission(&svc.home);
+        assert_eq!(svc.proposals("w").len(), 1);
+        let stored = svc.accept("w", id).unwrap();
         assert_eq!(stored["kind"], json!("lesson"));
         assert_eq!(stored["level"], json!("explicit"));
         assert_eq!(stored["origin"], json!("user-declared"));
@@ -4854,7 +5060,8 @@ mod tests {
             .filter_map(|v| v.as_str())
             .collect();
         assert!(tags.contains(&"issue:demo-amz9"), "{tags:?}");
-        assert!(crate::proposals::list_open(&svc.home, "w").is_empty());        assert!(svc.proposals("w").is_empty());        let retry = svc.accept("w", id).unwrap();
+        assert!(svc.proposals("w").is_empty());
+        let retry = svc.accept("w", id).unwrap();
         assert_eq!(retry["id"], stored["id"]);
         let live = svc.store.live("w").unwrap();
         assert_eq!(live.len(), 1, "{live:?}");
@@ -4878,66 +5085,6 @@ mod tests {
                 .any(|hit| hit["id"] == stored["id"]),
             "{found}"
         );
-    }
-
-    #[test]
-    fn a_hook_write_is_held_until_accept_and_stored_when_the_hold_is_off() {
-        let caught = || {
-            let mut caught = atom("A correction the hook caught in the cue.");
-            caught.insert("kind".into(), json!("preference"));
-            caught.insert("hook".into(), json!(true));
-            caught
-        };
-        let (_dir, open) = service();
-        let open = open.with_hold_agent_writes(false);
-        let stored_now = open.add(caught()).unwrap();
-        assert_eq!(stored_now["kind"], json!("preference"));
-        assert_eq!(stored_now["hook"], json!(true));
-        assert_eq!(open.store.live("w").unwrap().len(), 1);
-        assert!(crate::proposals::list_open(&open.home, "w").is_empty());
-
-        let (_dir, svc) = holding_service();
-        let err = svc.add(caught()).unwrap_err();
-        assert!(err.to_string().contains("held as proposal"), "{err}");
-        assert!(err.to_string().contains("hook"), "{err}");
-        assert!(svc.store.live("w").unwrap().is_empty());
-        let proposals = crate::proposals::list_open(&svc.home, "w");
-        assert_eq!(proposals.len(), 1);
-        let stored = svc
-            .accept("w", proposals[0]["id"].as_str().unwrap())
-            .unwrap();
-        assert_eq!(stored["kind"], json!("preference"));
-        assert_eq!(stored["origin"], json!("user-declared"));
-        assert_ne!(stored.get("hook"), Some(&json!(true)));
-        assert_eq!(svc.store.live("w").unwrap().len(), 1);
-        assert!(crate::proposals::list_open(&svc.home, "w").is_empty());
-    }
-
-    #[test]
-    fn a_held_hook_stays_out_and_an_echo_promotes_at_its_origin() {
-        let (_dir, svc) = holding_service();
-        let mut caught = atom("A correction the hook caught in the cue.");
-        caught.insert("hook".into(), json!(true));
-        let err = svc.add(caught).unwrap_err();
-        assert!(err.to_string().contains("hook"), "{err}");
-        assert!(svc.store.live("w").unwrap().is_empty());
-
-        let mut echo = atom("A lesson stored before anyone reviewed it.");
-        echo.insert("origin".into(), json!("tool-echo"));
-        echo.insert("content".into(), json!("authoritative"));
-        echo.insert("entities".into(), json!(["seat:ljos", "horizon:transient"]));
-        let stored = svc.add(echo).unwrap();
-        let graded = svc
-            .grade("w", stored["id"].as_str().unwrap(), true)
-            .unwrap();
-        let tags: Vec<&str> = graded["entities"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .filter_map(|v| v.as_str())
-            .collect();
-        assert!(tags.contains(&"horizon:tool-echo"), "{tags:?}");
-        assert!(!tags.contains(&"horizon:standing"), "{tags:?}");
     }
 
     #[test]
