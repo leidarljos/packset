@@ -119,6 +119,7 @@ jobs:
             scripts/workspace_version.py
             scripts/glibc-floor.sh
             scripts/check-glibc-floor.sh
+            .github/scripts/apt-mirror.sh
           sparse-checkout-cone-mode: false
       # The tag's v prefix is not part of the crate version. One runner reads
       # the manifest; the matrix builds that same tag.
@@ -162,6 +163,11 @@ jobs:
           components: rustfmt, clippy
       - name: The target is installed for the pin
         run: rustup target list --installed | grep -qx '${{ matrix.target }}'
+      # The mirror script comes from the workflow's commit, so a dark
+      # archive.ubuntu.com on the runner does not fail an older tag rebuild.
+      - name: Ubuntu apt mirror if the archive is dark
+        if: runner.os == 'Linux'
+        run: sudo bash .release/.github/scripts/apt-mirror.sh
       # GCC 12 is the newest compiler whose libstdc++ symbols Ubuntu 22.04
       # provides. A newer g++ on the image would record a GLIBCXX the floor
       # check rejects. ONNX Runtime 1.28 requires CMake 3.28; jammy ships 3.22.
