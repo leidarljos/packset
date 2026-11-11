@@ -167,7 +167,7 @@ jobs:
       # archive.ubuntu.com on the runner does not fail an older tag rebuild.
       - name: Ubuntu apt mirror if the archive is dark
         if: runner.os == 'Linux'
-        run: sudo bash .release/.github/scripts/apt-mirror.sh
+        run: sudo timeout -k 5 90 bash .release/.github/scripts/apt-mirror.sh
       # GCC 12 is the newest compiler whose libstdc++ symbols Ubuntu 22.04
       # provides. A newer g++ on the image would record a GLIBCXX the floor
       # check rejects. ONNX Runtime 1.28 requires CMake 3.28; jammy ships 3.22.
