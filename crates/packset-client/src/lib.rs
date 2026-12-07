@@ -364,11 +364,7 @@ fn refused(url: &str, e: Box<ureq::Error>) -> Error {
                 let _ = response.into_reader().read_to_end(&mut bytes);
                 decode_http_envelope(&bytes)
                     .ok()
-                    .and_then(|(_, v)| {
-                        v.get("error")
-                            .and_then(|r| r.as_str())
-                            .map(str::to_string)
-                    })
+                    .and_then(|(_, v)| v.get("error").and_then(|r| r.as_str()).map(str::to_string))
                     .unwrap_or_default()
             } else {
                 let text = response.into_string().unwrap_or_default();
@@ -1281,12 +1277,9 @@ mod tests {
             while reader.read_line(&mut line).is_ok_and(|n| n > 2) {
                 line.clear();
             }
-            let reply = encode_http_envelope(
-                400,
-                "/v1/search",
-                &serde_json::json!({"error": "bad rank"}),
-            )
-            .unwrap();
+            let reply =
+                encode_http_envelope(400, "/v1/search", &serde_json::json!({"error": "bad rank"}))
+                    .unwrap();
             let head = format!(
                 "HTTP/1.1 400 Bad Request\r\nContent-Type: {CAPNP_CONTENT_TYPE}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
                 reply.len()
@@ -1328,7 +1321,10 @@ mod tests {
                     );
                     (&stream).write_all(resp.as_bytes()).unwrap();
                 } else {
-                    assert!(content_type.starts_with("application/json"), "{content_type}");
+                    assert!(
+                        content_type.starts_with("application/json"),
+                        "{content_type}"
+                    );
                     let parsed: serde_json::Value = serde_json::from_slice(&body).unwrap();
                     assert_eq!(parsed["set"], "ops");
                     let ok_body = r#"{"workspace":"seat","set":"ops"}"#;

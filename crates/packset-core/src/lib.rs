@@ -27,6 +27,7 @@ pub mod jury;
 pub mod kemeny;
 pub mod mab;
 pub mod mmr;
+#[rustfmt::skip]
 #[allow(
     clippy::all,
     clippy::pedantic,

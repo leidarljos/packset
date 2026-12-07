@@ -128,10 +128,7 @@ pub fn write_capped(path: &Path, text: &str, cap: usize) -> Result<Vec<String>, 
     }
     let pack_card = is_pack_home_card(path);
     let parent = path.parent().unwrap_or_else(|| Path::new("."));
-    let name = path
-        .file_name()
-        .and_then(|n| n.to_str())
-        .unwrap_or("card");
+    let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("card");
     static NONCE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     let tmp = parent.join(format!(
         ".{name}.{}.{}.tmp",

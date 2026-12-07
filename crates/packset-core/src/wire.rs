@@ -7,9 +7,7 @@ use capnp::message::{Builder, ReaderOptions};
 use capnp::serialize;
 use serde_json::{Map, Value};
 
-use crate::packset_capnp::{
-    embed_request, embed_response, hit, http_envelope, http_request_body,
-};
+use crate::packset_capnp::{embed_request, embed_response, hit, http_envelope, http_request_body};
 
 /// Media type used for Cap'n Proto HTTP request and response bodies.
 pub const CAPNP_CONTENT_TYPE: &str = "application/x-capnp";
@@ -164,7 +162,9 @@ fn write_hit(mut dst: hit::Builder<'_>, value: &Value) -> Result<(), String> {
         }
     }
     if !extras.is_empty() {
-        dst.set_extra_json(&serde_json::to_string(&Value::Object(extras)).map_err(|e| e.to_string())?);
+        dst.set_extra_json(
+            &serde_json::to_string(&Value::Object(extras)).map_err(|e| e.to_string())?,
+        );
     }
     Ok(())
 }
@@ -484,9 +484,8 @@ pub fn write_embed_request<W: Write>(mut writer: W, req: &EmbedReq) -> Result<()
     match &req.payload {
         EmbedReqPayload::Single(text) => payload.set_single(text),
         EmbedReqPayload::Batch(texts) => {
-            let mut list = payload.init_batch(
-                u32::try_from(texts.len()).map_err(|_| "batch too large".to_string())?,
-            );
+            let mut list = payload
+                .init_batch(u32::try_from(texts.len()).map_err(|_| "batch too large".to_string())?);
             for (i, t) in texts.iter().enumerate() {
                 list.set(i as u32, t);
             }
@@ -531,11 +530,7 @@ pub fn read_embed_request<R: BufRead>(mut reader: R) -> Result<Option<EmbedReq>,
         .map_err(|e| e.to_string())?
         .to_string();
     let query = root.get_query();
-    let payload = match root
-        .get_payload()
-        .which()
-        .map_err(|e| e.to_string())?
-    {
+    let payload = match root.get_payload().which().map_err(|e| e.to_string())? {
         embed_request::payload::Single(res) => {
             let text = res
                 .map_err(|e| e.to_string())?
@@ -592,9 +587,8 @@ pub fn write_embed_response<W: Write>(mut writer: W, resp: &EmbedResp) -> Result
     let mut payload = root.init_payload();
     match &resp.payload {
         EmbedRespPayload::Vector(v) => {
-            let mut list = payload.init_vector(
-                u32::try_from(v.len()).map_err(|_| "vector too large".to_string())?,
-            );
+            let mut list = payload
+                .init_vector(u32::try_from(v.len()).map_err(|_| "vector too large".to_string())?);
             for (i, &val) in v.iter().enumerate() {
                 list.set(i as u32, val);
             }
@@ -613,16 +607,16 @@ pub fn write_embed_response<W: Write>(mut writer: W, resp: &EmbedResp) -> Result
             }
         }
         EmbedRespPayload::Scores(s) => {
-            let mut list = payload.init_scores(
-                u32::try_from(s.len()).map_err(|_| "scores too large".to_string())?,
-            );
+            let mut list = payload
+                .init_scores(u32::try_from(s.len()).map_err(|_| "scores too large".to_string())?);
             for (i, &val) in s.iter().enumerate() {
                 list.set(i as u32, val);
             }
         }
         EmbedRespPayload::Sparse(pairs) => {
             let mut sp = payload.init_sparse();
-            let n = u32::try_from(pairs.len()).map_err(|_| "sparse vector too large".to_string())?;
+            let n =
+                u32::try_from(pairs.len()).map_err(|_| "sparse vector too large".to_string())?;
             let mut idxs = sp.reborrow().init_indices(n);
             for (i, (idx, _)) in pairs.iter().enumerate() {
                 idxs.set(i as u32, *idx);
@@ -644,7 +638,8 @@ pub fn write_embed_response<W: Write>(mut writer: W, resp: &EmbedResp) -> Result
                 );
                 for (i, row) in tokens.iter().enumerate() {
                     let mut inner = tlist.reborrow().get(i as u32).init_values(
-                        u32::try_from(row.len()).map_err(|_| "token vector too large".to_string())?,
+                        u32::try_from(row.len())
+                            .map_err(|_| "token vector too large".to_string())?,
                     );
                     for (j, &val) in row.iter().enumerate() {
                         inner.set(j as u32, val);
@@ -653,7 +648,8 @@ pub fn write_embed_response<W: Write>(mut writer: W, resp: &EmbedResp) -> Result
             }
             {
                 let mut plist = late.reborrow().init_pooled(
-                    u32::try_from(pooled.len()).map_err(|_| "pooled vector too large".to_string())?,
+                    u32::try_from(pooled.len())
+                        .map_err(|_| "pooled vector too large".to_string())?,
                 );
                 for (i, &val) in pooled.iter().enumerate() {
                     plist.set(i as u32, val);
@@ -661,8 +657,8 @@ pub fn write_embed_response<W: Write>(mut writer: W, resp: &EmbedResp) -> Result
             }
             {
                 let mut sp = late.init_sparse();
-                let n =
-                    u32::try_from(sparse.len()).map_err(|_| "sparse vector too large".to_string())?;
+                let n = u32::try_from(sparse.len())
+                    .map_err(|_| "sparse vector too large".to_string())?;
                 let mut idxs = sp.reborrow().init_indices(n);
                 for (i, (idx, _)) in sparse.iter().enumerate() {
                     idxs.set(i as u32, *idx);
@@ -700,11 +696,7 @@ pub fn read_embed_response<R: BufRead>(mut reader: R) -> Result<Option<EmbedResp
         .to_str()
         .map_err(|e| e.to_string())?
         .to_string();
-    let payload = match root
-        .get_payload()
-        .which()
-        .map_err(|e| e.to_string())?
-    {
+    let payload = match root.get_payload().which().map_err(|e| e.to_string())? {
         embed_response::payload::Vector(res) => {
             let v = res.map_err(|e| e.to_string())?;
             EmbedRespPayload::Vector(v.iter().collect())

@@ -403,14 +403,8 @@ fn id_of(atom: &Record) -> &str {
 /// Score descending, then field, then id: a total order.
 fn sort_hits(hits: &mut [Value]) {
     hits.sort_by(|a, b| {
-        let sa = a["score"]
-            .as_f64()
-            .filter(|v| v.is_finite())
-            .unwrap_or(0.0);
-        let sb = b["score"]
-            .as_f64()
-            .filter(|v| v.is_finite())
-            .unwrap_or(0.0);
+        let sa = a["score"].as_f64().filter(|v| v.is_finite()).unwrap_or(0.0);
+        let sb = b["score"].as_f64().filter(|v| v.is_finite()).unwrap_or(0.0);
         sb.total_cmp(&sa)
             .then_with(|| {
                 a["field"]
@@ -773,7 +767,11 @@ pub fn cosine(left: &[f32], right: &[f32]) -> f64 {
         return 0.0;
     }
     let out = dot / (left_norm.sqrt() * right_norm.sqrt());
-    if out.is_finite() { out } else { 0.0 }
+    if out.is_finite() {
+        out
+    } else {
+        0.0
+    }
 }
 
 /// The vector an atom carries, if it carries one.
@@ -945,21 +943,14 @@ pub fn due_hits<R: Borrow<Record>>(atoms: &[R], set: Option<&str>, now: &str) ->
         })
         .collect();
     hits.sort_by(|a, b| {
-        let sa = a["score"]
-            .as_f64()
-            .filter(|v| v.is_finite())
-            .unwrap_or(0.0);
-        let sb = b["score"]
-            .as_f64()
-            .filter(|v| v.is_finite())
-            .unwrap_or(0.0);
-        sb.total_cmp(&sa)
-            .then_with(|| {
-                a["id"]
-                    .as_str()
-                    .unwrap_or("")
-                    .cmp(b["id"].as_str().unwrap_or(""))
-            })
+        let sa = a["score"].as_f64().filter(|v| v.is_finite()).unwrap_or(0.0);
+        let sb = b["score"].as_f64().filter(|v| v.is_finite()).unwrap_or(0.0);
+        sb.total_cmp(&sa).then_with(|| {
+            a["id"]
+                .as_str()
+                .unwrap_or("")
+                .cmp(b["id"].as_str().unwrap_or(""))
+        })
     });
     hits
 }

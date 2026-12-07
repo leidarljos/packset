@@ -110,7 +110,12 @@ fn run() -> anyhow::Result<()> {
         }
         "start" => start(port),
         "stop" => stop(port),
-        "status" => status(port, args.switch("--all"), args.switch("--capnp"), args.first()),
+        "status" => status(
+            port,
+            args.switch("--all"),
+            args.switch("--capnp"),
+            args.first(),
+        ),
         "port" => {
             println!("{port}");
             Ok(())

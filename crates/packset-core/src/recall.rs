@@ -74,12 +74,32 @@ pub fn sort_atoms(atoms: &[Record], now: &str) -> Vec<Record> {
         let ra = retrievability_of(a, now);
         let rb = retrievability_of(b, now);
         due.then_with(|| {
-            (if tb.is_finite() { tb } else { f64::NEG_INFINITY })
-                .total_cmp(&(if ta.is_finite() { ta } else { f64::NEG_INFINITY }))
+            (if tb.is_finite() {
+                tb
+            } else {
+                f64::NEG_INFINITY
+            })
+            .total_cmp(
+                &(if ta.is_finite() {
+                    ta
+                } else {
+                    f64::NEG_INFINITY
+                }),
+            )
         })
         .then_with(|| {
-            (if rb.is_finite() { rb } else { f64::NEG_INFINITY })
-                .total_cmp(&(if ra.is_finite() { ra } else { f64::NEG_INFINITY }))
+            (if rb.is_finite() {
+                rb
+            } else {
+                f64::NEG_INFINITY
+            })
+            .total_cmp(
+                &(if ra.is_finite() {
+                    ra
+                } else {
+                    f64::NEG_INFINITY
+                }),
+            )
         })
         .then_with(|| ts_of(b).cmp(ts_of(a)))
         .then_with(|| id_of(a).cmp(id_of(b)))

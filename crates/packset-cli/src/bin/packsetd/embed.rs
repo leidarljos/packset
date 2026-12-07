@@ -143,10 +143,57 @@ fn probe_cache() -> &'static Mutex<HashMap<ProbeKey, bool>> {
     CACHE.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
+/// How long `--capnp-probe` is allowed to run before we assume the encoder is
+/// an older binary or wrapper that ignores unknown flags and starts loading.
+const CAPNP_PROBE_TIMEOUT: Duration = Duration::from_millis(500);
+
+fn run_capnp_probe(binary: &Path) -> bool {
+    let mut child = match Command::new(binary)
+        .arg("--capnp-probe")
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+    {
+        Ok(child) => child,
+        Err(_) => return false,
+    };
+    let deadline = std::time::Instant::now() + CAPNP_PROBE_TIMEOUT;
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) => {
+                if !status.success() {
+                    return false;
+                }
+                let mut buf = String::new();
+                if let Some(stdout) = child.stdout.take() {
+                    use std::io::Read as _;
+                    let _ = stdout.take(64).read_to_string(&mut buf);
+                }
+                return buf.trim() == "capnp";
+            }
+            Ok(None) => {
+                if std::time::Instant::now() >= deadline {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return false;
+                }
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            Err(_) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return false;
+            }
+        }
+    }
+}
+
 /// Whether `binary` speaks binary Cap'n Proto framing (`--capnp`).
 ///
 /// Controlled by `PACKSET_EMBED_WIRE=capnp|json`; otherwise probed once per
-/// binary `(path, mtime, len)` via `--capnp-probe` with closed stdin.
+/// binary `(path, mtime, len)` via `--capnp-probe` with closed stdin and a
+/// short deadline so an older or custom wrapper never stalls startup.
 fn supports_capnp(binary: &Path) -> bool {
     if let Ok(raw) = std::env::var("PACKSET_EMBED_WIRE") {
         let mode = raw.trim();
@@ -168,15 +215,7 @@ fn supports_capnp(binary: &Path) -> bool {
             return answer;
         }
     }
-    let supported = Command::new(binary)
-        .arg("--capnp-probe")
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .output()
-        .is_ok_and(|out| {
-            out.status.success() && String::from_utf8_lossy(&out.stdout).trim() == "capnp"
-        });
+    let supported = run_capnp_probe(binary);
     if let Ok(mut cache) = probe_cache().lock() {
         cache.insert(key, supported);
     }
@@ -1748,5 +1787,29 @@ for reply in resps:
             second.payload,
             EmbedReqPayload::Batch(vec!["one".into(), "two".into()])
         );
+    }
+
+    #[test]
+    fn supports_capnp_times_out_on_hung_probe() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let slow = dir.path().join("slow-embed");
+        std::fs::write(&slow, "#!/bin/sh\nsleep 5\necho capnp\n").unwrap();
+        let mut perm = std::fs::metadata(&slow).unwrap().permissions();
+        perm.set_mode(0o755);
+        std::fs::set_permissions(&slow, perm).unwrap();
+
+        let started = std::time::Instant::now();
+        assert!(!supports_capnp(&slow));
+        assert!(
+            started.elapsed() < Duration::from_secs(3),
+            "hung probe was not cut off: {:?}",
+            started.elapsed()
+        );
+        // Cached result returns immediately on the second call.
+        let cached = std::time::Instant::now();
+        assert!(!supports_capnp(&slow));
+        assert!(cached.elapsed() < Duration::from_millis(100));
     }
 }
