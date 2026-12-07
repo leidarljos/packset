@@ -127,14 +127,39 @@ pub fn write_capped(path: &Path, text: &str, cap: usize) -> Result<Vec<String>, 
         fs::create_dir_all(parent)?;
     }
     let pack_card = is_pack_home_card(path);
-    if pack_card {
-        set_mode(path, 0o644);
+    let parent = path.parent().unwrap_or_else(|| Path::new("."));
+    let name = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("card");
+    static NONCE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let tmp = parent.join(format!(
+        ".{name}.{}.{}.tmp",
+        std::process::id(),
+        NONCE.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+    ));
+    let mut file = fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&tmp)?;
+    let write_res = (|| -> io::Result<()> {
+        use std::io::Write;
+        file.write_all(text.as_bytes())?;
+        file.sync_all()?;
+        Ok(())
+    })();
+    drop(file);
+    if let Err(err) = write_res {
+        let _ = fs::remove_file(&tmp);
+        return Err(err.into());
     }
-    let written = fs::write(path, text);
     if pack_card {
-        set_mode(path, 0o444);
+        set_mode(&tmp, 0o444);
     }
-    written?;
+    if let Err(err) = fs::rename(&tmp, path) {
+        let _ = fs::remove_file(&tmp);
+        return Err(err.into());
+    }
     Ok(warnings)
 }
 

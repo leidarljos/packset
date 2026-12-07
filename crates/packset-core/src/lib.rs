@@ -27,6 +27,14 @@ pub mod jury;
 pub mod kemeny;
 pub mod mab;
 pub mod mmr;
+#[allow(
+    clippy::all,
+    clippy::pedantic,
+    dead_code,
+    unused_imports,
+    unused_parens
+)]
+pub mod packset_capnp;
 pub mod panel;
 pub mod paper_a;
 pub mod prose;
@@ -37,6 +45,7 @@ pub mod schulze;
 pub mod search;
 pub mod set_name;
 pub mod tideman;
+pub mod wire;
 
 pub use atom::{entity_jaccard, is_due, is_live, is_live_at, SCHEMA as ATOM_SCHEMA};
 pub use borda::{borda_merge, Ballot};

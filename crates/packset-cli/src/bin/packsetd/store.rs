@@ -1461,7 +1461,11 @@ fn park(record: &Record) -> Parked {
 fn floats_of(items: &[Value]) -> Option<Box<[f32]>> {
     let mut out = Vec::with_capacity(items.len());
     for item in items {
-        out.push(item.as_f64()? as f32);
+        let f = item.as_f64()? as f32;
+        if !f.is_finite() {
+            return None;
+        }
+        out.push(f);
     }
     Some(out.into_boxed_slice())
 }
@@ -1682,12 +1686,16 @@ fn take_lock(path: &Path) -> anyhow::Result<File> {
         .create(true)
         .append(true)
         .open(path)?;
-    // SAFETY: a libc call on a fd this function owns.
-    let taken = unsafe { flock(file.as_raw_fd(), LOCK_EX | LOCK_NB) };
-    if taken != 0 {
-        anyhow::bail!("store home is already open");
+    loop {
+        // SAFETY: a libc call on a fd this function owns.
+        let taken = unsafe { flock(file.as_raw_fd(), LOCK_EX | LOCK_NB) };
+        if taken == 0 {
+            return Ok(file);
+        }
+        if std::io::Error::last_os_error().kind() != std::io::ErrorKind::Interrupted {
+            anyhow::bail!("store home is already open");
+        }
     }
-    Ok(file)
 }
 
 const LOCK_EX: i32 = 2;

@@ -948,9 +948,9 @@ impl Service {
             })
             .collect();
         ranked.sort_by(|a, b| {
-            a.0.partial_cmp(&b.0)
-                .unwrap_or(std::cmp::Ordering::Equal)
-                .then_with(|| a.1.cmp(&b.1))
+            let ra = if a.0.is_finite() { a.0 } else { f64::INFINITY };
+            let rb = if b.0.is_finite() { b.0 } else { f64::INFINITY };
+            ra.total_cmp(&rb).then_with(|| a.1.cmp(&b.1))
         });
         let tombs: Vec<Record> = ranked
             .into_iter()
@@ -2828,7 +2828,7 @@ mod tests {
         lesson.insert("origin".into(), json!("agent-derived"));
         lesson.insert(
             "source".into(),
-            json!({"via": "ljos", "harness": "codex", "seat": "codex", "session": "codex@abc", "at": "2026-10-14T10:00:00Z", "reason": "the user said so"}),
+            json!({"via": "ljos", "harness": "runner", "seat": "seat-a", "session": "seat-a@abc", "at": "2026-10-14T10:00:00Z", "reason": "the user said so"}),
         );
         let stored = svc.add(lesson).unwrap();
         assert_eq!(stored["origin"], json!("agent-derived"));

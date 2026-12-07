@@ -60,6 +60,10 @@ pub struct Request {
     pub target: String,
     /// The `Authorization` header, when the client sent one.
     pub authorization: Option<String>,
+    /// The `Content-Type` header, when the client sent one.
+    pub content_type: Option<String>,
+    /// The `Accept` header, when the client sent one.
+    pub accept: Option<String>,
     pub body: Vec<u8>,
 }
 
@@ -78,6 +82,15 @@ impl Response {
             code,
             content_type: "application/json",
             body: body.into_bytes(),
+        }
+    }
+
+    #[must_use]
+    pub fn capnp(code: u16, body: Vec<u8>) -> Self {
+        Self {
+            code,
+            content_type: packset_core::wire::CAPNP_CONTENT_TYPE,
+            body,
         }
     }
 
@@ -594,6 +607,8 @@ fn read_request(stream: &TcpStream) -> Result<Request, ReadError> {
     let mut chunked = false;
     let mut expect_continue = false;
     let mut authorization = None;
+    let mut content_type = None;
+    let mut accept = None;
     loop {
         line.clear();
         let n = read_line(&mut reader, &mut line, &mut head_len)?;
@@ -634,6 +649,10 @@ fn read_request(stream: &TcpStream) -> Result<Request, ReadError> {
             expect_continue = true;
         } else if name.eq_ignore_ascii_case("authorization") {
             authorization = Some(value.to_string());
+        } else if name.eq_ignore_ascii_case("content-type") {
+            content_type = Some(value.to_string());
+        } else if name.eq_ignore_ascii_case("accept") {
+            accept = Some(value.to_string());
         }
     }
     let wants_body = chunked || length.is_some_and(|n| n > 0);
@@ -660,6 +679,8 @@ fn read_request(stream: &TcpStream) -> Result<Request, ReadError> {
         method: Method::parse(method),
         target: target.to_string(),
         authorization,
+        content_type,
+        accept,
         body,
     })
 }
@@ -706,7 +727,7 @@ fn read_chunked(reader: &mut BufReader<Deadline<'_>>) -> Result<Vec<u8>, ReadErr
         if size == 0 {
             break;
         }
-        if body.len() + size > MAX_BODY {
+        if body.len().saturating_add(size) > MAX_BODY {
             return Err(ReadError::Refuse(
                 413,
                 "the body is larger than packsetd reads",

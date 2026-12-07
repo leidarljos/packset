@@ -11,6 +11,7 @@ rust-version.workspace = true
 description = "Atom schema, named fuse/diversify panel, decay, extract filters"
 
 [dependencies]
+capnp.workspace = true
 rust-stemmers.workspace = true
 serde.workspace = true
 snapper-fmt.workspace = true

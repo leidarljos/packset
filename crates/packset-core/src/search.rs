@@ -327,9 +327,17 @@ impl PartialOrd for Candidate<'_> {
 impl Ord for Candidate<'_> {
     /// Greater is better: higher score, then the id that sorts first.
     fn cmp(&self, other: &Self) -> std::cmp::Ordering {
-        self.score
-            .partial_cmp(&other.score)
-            .unwrap_or(std::cmp::Ordering::Equal)
+        let a = if self.score.is_finite() {
+            self.score
+        } else {
+            f64::NEG_INFINITY
+        };
+        let b = if other.score.is_finite() {
+            other.score
+        } else {
+            f64::NEG_INFINITY
+        };
+        a.total_cmp(&b)
             .then_with(|| other.id.cmp(self.id))
             .then_with(|| other.ordinal.cmp(&self.ordinal))
     }
@@ -395,10 +403,15 @@ fn id_of(atom: &Record) -> &str {
 /// Score descending, then field, then id: a total order.
 fn sort_hits(hits: &mut [Value]) {
     hits.sort_by(|a, b| {
-        let sa = a["score"].as_f64().unwrap_or(0.0);
-        let sb = b["score"].as_f64().unwrap_or(0.0);
-        sb.partial_cmp(&sa)
-            .unwrap_or(std::cmp::Ordering::Equal)
+        let sa = a["score"]
+            .as_f64()
+            .filter(|v| v.is_finite())
+            .unwrap_or(0.0);
+        let sb = b["score"]
+            .as_f64()
+            .filter(|v| v.is_finite())
+            .unwrap_or(0.0);
+        sb.total_cmp(&sa)
             .then_with(|| {
                 a["field"]
                     .as_str()
@@ -738,8 +751,8 @@ pub fn sparse_dot(left: &[(u32, f32)], right: &[(u32, f32)]) -> f64 {
     total
 }
 
-/// Cosine between two vectors, zero when either is empty. Normalised here:
-/// a stored vector is not assumed unit length.
+/// Cosine between two vectors, zero when either is empty or non-finite.
+/// Normalised here: a stored vector is not assumed unit length.
 #[must_use]
 pub fn cosine(left: &[f32], right: &[f32]) -> f64 {
     if left.len() != right.len() || left.is_empty() {
@@ -749,14 +762,18 @@ pub fn cosine(left: &[f32], right: &[f32]) -> f64 {
     let mut left_norm = 0.0f64;
     let mut right_norm = 0.0f64;
     for (a, b) in left.iter().zip(right) {
+        if !a.is_finite() || !b.is_finite() {
+            return 0.0;
+        }
         dot += f64::from(*a) * f64::from(*b);
         left_norm += f64::from(*a) * f64::from(*a);
         right_norm += f64::from(*b) * f64::from(*b);
     }
-    if left_norm <= 0.0 || right_norm <= 0.0 {
+    if !left_norm.is_finite() || !right_norm.is_finite() || left_norm <= 0.0 || right_norm <= 0.0 {
         return 0.0;
     }
-    dot / (left_norm.sqrt() * right_norm.sqrt())
+    let out = dot / (left_norm.sqrt() * right_norm.sqrt());
+    if out.is_finite() { out } else { 0.0 }
 }
 
 /// The vector an atom carries, if it carries one.
@@ -928,10 +945,15 @@ pub fn due_hits<R: Borrow<Record>>(atoms: &[R], set: Option<&str>, now: &str) ->
         })
         .collect();
     hits.sort_by(|a, b| {
-        let sa = a["score"].as_f64().unwrap_or(0.0);
-        let sb = b["score"].as_f64().unwrap_or(0.0);
-        sb.partial_cmp(&sa)
-            .unwrap_or(std::cmp::Ordering::Equal)
+        let sa = a["score"]
+            .as_f64()
+            .filter(|v| v.is_finite())
+            .unwrap_or(0.0);
+        let sb = b["score"]
+            .as_f64()
+            .filter(|v| v.is_finite())
+            .unwrap_or(0.0);
+        sb.total_cmp(&sa)
             .then_with(|| {
                 a["id"]
                     .as_str()

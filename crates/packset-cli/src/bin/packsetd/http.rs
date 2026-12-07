@@ -188,31 +188,46 @@ fn handle(
     if request.method == Method::Get && path == "/health" {
         return wire::Response::text(200, "packsetd ok");
     }
-    if let Some(refusal) = refuse_unauthorized(token, request) {
+    let wants_capnp = packset_core::wire::is_capnp_media(request.accept.as_deref());
+    if let Some(refusal) = refuse_unauthorized(token, request, path, wants_capnp) {
         return refusal;
     }
     let body = if matches!(request.method, Method::Post | Method::Put) {
-        match read_json(&request.body) {
+        let parsed = if packset_core::wire::is_capnp_media(request.content_type.as_deref()) {
+            packset_core::wire::decode_http_request_map(&request.body)
+        } else {
+            read_json(&request.body)
+        };
+        match parsed {
             Ok(map) => map,
-            Err(message) => return encode(&Answer::err(400, message)),
+            Err(message) => return encode(&Answer::err(400, message), path, wants_capnp),
         }
     } else {
         Map::new()
     };
     let answer = route(service, panel, &request.method, path, &query, &body);
-    encode(&answer)
+    encode(&answer, path, wants_capnp)
 }
 
 /// A 401 for a request without the writer's token; `None` lets it through.
-fn refuse_unauthorized(token: Option<&str>, request: &wire::Request) -> Option<wire::Response> {
+fn refuse_unauthorized(
+    token: Option<&str>,
+    request: &wire::Request,
+    path: &str,
+    wants_capnp: bool,
+) -> Option<wire::Response> {
     let token = token?;
     if crate::auth::admits(request.authorization.as_deref(), token) {
         return None;
     }
-    Some(encode(&Answer::err(
-        401,
-        "packsetd answers its owner only: send the token in the pack home's `token` file as `Authorization: Bearer TOKEN`",
-    )))
+    Some(encode(
+        &Answer::err(
+            401,
+            "packsetd answers its owner only: send the token in the pack home's `token` file as `Authorization: Bearer TOKEN`",
+        ),
+        path,
+        wants_capnp,
+    ))
 }
 
 fn route(
@@ -599,7 +614,11 @@ fn route(
         (Method::Put, "/v1/pin") => match required(body, "workspace") {
             Err(a) => a,
             Ok(workspace) => {
-                let name = body.get("set").and_then(Value::as_str).unwrap_or("");
+                let name = body
+                    .get("set")
+                    .or_else(|| body.get("name"))
+                    .and_then(Value::as_str)
+                    .unwrap_or("");
                 match service.set_pin(&workspace, name) {
                     Ok(pinned) => Answer::ok(json!({"workspace": workspace, "set": pinned})),
                     Err(e) => Answer::err(400, e),
@@ -915,7 +934,13 @@ fn percent_decode(raw: &str) -> String {
     String::from_utf8_lossy(&out).into_owned()
 }
 
-fn encode(answer: &Answer) -> wire::Response {
+fn encode(answer: &Answer, path: &str, wants_capnp: bool) -> wire::Response {
+    if wants_capnp {
+        if let Ok(bytes) = packset_core::wire::encode_http_envelope(answer.code, path, &answer.body)
+        {
+            return wire::Response::capnp(answer.code, bytes);
+        }
+    }
     let body = serde_json::to_string(&answer.body).unwrap_or_else(|_| "{}".into());
     wire::Response::json(answer.code, body)
 }

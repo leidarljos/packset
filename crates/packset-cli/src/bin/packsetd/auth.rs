@@ -59,8 +59,12 @@ pub fn ensure_token(root: &Path) -> anyhow::Result<String> {
         }
     }
     let token = fresh()?;
-    let tmp = root.join(format!("{TOKEN_FILE}.tmp"));
-    let _ = fs::remove_file(&tmp);
+    static NONCE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let tmp = root.join(format!(
+        "{TOKEN_FILE}.{}.{}.tmp",
+        std::process::id(),
+        NONCE.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+    ));
     let mut open = fs::OpenOptions::new();
     open.write(true).create_new(true);
     #[cfg(unix)]
@@ -69,9 +73,19 @@ pub fn ensure_token(root: &Path) -> anyhow::Result<String> {
         open.mode(0o600);
     }
     let mut file = open.open(&tmp)?;
-    file.write_all(format!("{token}\n").as_bytes())?;
-    file.sync_all()?;
-    fs::rename(&tmp, &path)?;
+    if let Err(err) = file
+        .write_all(format!("{token}\n").as_bytes())
+        .and_then(|()| file.sync_all())
+    {
+        drop(file);
+        let _ = fs::remove_file(&tmp);
+        return Err(err.into());
+    }
+    drop(file);
+    if let Err(err) = fs::rename(&tmp, &path) {
+        let _ = fs::remove_file(&tmp);
+        return Err(err.into());
+    }
     Ok(token)
 }
 

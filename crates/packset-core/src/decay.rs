@@ -9,8 +9,15 @@ pub fn temporal_decay(source: &str, age_days: f64, half_life_days: Option<f64>) 
     let Some(half) = half_life_days else {
         return 1.0;
     };
-    if half <= 0.0 {
+    if !half.is_finite() || half <= 0.0 {
         return 1.0;
+    }
+    if !age_days.is_finite() {
+        return if age_days.is_infinite() && age_days.is_sign_positive() {
+            0.0
+        } else {
+            1.0
+        };
     }
     let lambda = std::f64::consts::LN_2 / half;
     (-lambda * age_days.max(0.0)).exp()
@@ -22,11 +29,18 @@ pub fn temporal_decay(source: &str, age_days: f64, half_life_days: Option<f64>) 
 /// (doi:10.1145/3534678.3539081). Power-law forgetting after Wixted and
 /// Ebbesen (doi:10.1111/j.1467-9280.1991.tb00175.x).
 pub fn retrievability(elapsed_days: f64, stability_days: f64) -> f64 {
-    let stability = if stability_days > 0.0 {
+    let stability = if stability_days.is_finite() && stability_days > 0.0 {
         stability_days
     } else {
         1.0
     };
+    if !elapsed_days.is_finite() {
+        return if elapsed_days.is_infinite() && elapsed_days.is_sign_positive() {
+            0.0
+        } else {
+            1.0
+        };
+    }
     (1.0 + 19.0 / 81.0 * elapsed_days.max(0.0) / stability).powf(-0.5)
 }
 

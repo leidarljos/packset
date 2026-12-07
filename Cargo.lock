@@ -318,6 +318,15 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "fc652a48c352aef3ea3aed32080501cf3ef6ed5da78602a020c991775b0aff04"
 
 [[package]]
+name = "capnp"
+version = "0.27.3"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "98216f4102645406ce4dbb0d2b3511cae502537885bae5662812ccc1fe6b04e7"
+dependencies = [
+ "embedded-io",
+]
+
+[[package]]
 name = "cast"
 version = "0.3.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -906,6 +915,12 @@ name = "either"
 version = "1.18.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "252afb9ae5eaa683babdc6a068b3f5726eb19e05070c731f9b2a23a7c3e8ed34"
+
+[[package]]
+name = "embedded-io"
+version = "0.7.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "9eb1aa714776b75c7e67e1da744b81a129b3ff919c8712b5e1b32252c1f07cc7"
 
 [[package]]
 name = "encode_unicode"
@@ -2908,6 +2923,7 @@ name = "packset"
 version = "0.17.4"
 dependencies = [
  "anyhow",
+ "capnp",
  "heed 0.20.5",
  "indexmap",
  "libc",
@@ -2926,6 +2942,7 @@ dependencies = [
 name = "packset-client"
 version = "0.17.4"
 dependencies = [
+ "capnp",
  "packset-core",
  "serde",
  "serde_json",
@@ -2937,6 +2954,7 @@ dependencies = [
 name = "packset-core"
 version = "0.17.4"
 dependencies = [
+ "capnp",
  "criterion",
  "rust-stemmers",
  "serde",
@@ -2950,6 +2968,7 @@ name = "packset-daemon"
 version = "0.17.4"
 dependencies = [
  "anyhow",
+ "capnp",
  "heed 0.20.5",
  "indexmap",
  "libc",
@@ -2966,8 +2985,10 @@ name = "packset-embed"
 version = "0.17.4"
 dependencies = [
  "anyhow",
+ "capnp",
  "fastembed",
  "ort",
+ "packset-core",
  "serde",
  "serde_json",
 ]

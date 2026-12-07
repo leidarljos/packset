@@ -36,6 +36,8 @@ load-dynamic = ["fastembed/ort-load-dynamic", "ort/load-dynamic"]
 
 [dependencies]
 anyhow.workspace = true
+capnp.workspace = true
+packset-core.workspace = true
 # The model, its tokenizer and the runtime under it. This is why the crate is
 # separate: the writer must not carry a native inference runtime on a machine
 # that will never hold a model. fastembed's own defaults turn the pyke
