@@ -55,6 +55,9 @@ struct Snapshot {
     generation: u64,
     stored: Vec<Record>,
     shown: Live,
+    by_id: Arc<HashMap<String, usize>>,
+    max_trust: f64,
+    last_used: AtomicU64,
     dangling: HashSet<String>,
     vectors: Arc<HashMap<String, Arc<[f32]>>>,
     /// The JSON numbers the client stored. Answers copy these. The floats
@@ -73,6 +76,8 @@ pub type Live = Arc<Vec<Arc<Record>>>;
 /// it ran. The vectors here are the ones lifted out of these records.
 pub struct LiveSnapshot {
     pub atoms: Live,
+    pub by_id: Arc<HashMap<String, usize>>,
+    pub max_trust: f64,
     pub vectors: Arc<HashMap<String, Arc<[f32]>>>,
     /// JSON numbers for each vector, as stored, for an answer to copy.
     pub originals: Arc<HashMap<String, Arc<[serde_json::Number]>>>,
@@ -476,7 +481,11 @@ impl Store {
     ///
     /// The clock is an argument so a test can place two writes in one
     /// millisecond. The index follows the text either way.
-    fn upsert_many_at(&self, atoms: &[Record], now: &str) -> anyhow::Result<Vec<Record>> {
+    pub(crate) fn upsert_many_at(
+        &self,
+        atoms: &[Record],
+        now: &str,
+    ) -> anyhow::Result<Vec<Record>> {
         let mut written = Vec::with_capacity(atoms.len());
         let mut wtxn = self.env.write_txn()?;
         for atom in atoms {
@@ -506,7 +515,7 @@ impl Store {
             // does not carry the vector. A null or an empty array is a
             // clear. A write that leaves the key off keeps what is stored.
             keep_stored_embedding(&mut payload, stored.as_ref());
-            let blob = serde_json::to_vec(&Value::Object(payload.clone()))?;
+            let blob = serde_json::to_vec(&payload)?;
             self.db.put(&mut wtxn, &key, &blob)?;
             written.push(payload);
         }
@@ -516,6 +525,23 @@ impl Store {
         let generation = self.generation.fetch_add(1, Ordering::AcqRel) + 1;
         self.patch_live(&written, generation);
         Ok(written)
+    }
+
+    /// Current store generation.
+    #[must_use]
+    pub fn generation(&self) -> u64 {
+        self.generation.load(Ordering::Acquire)
+    }
+
+    /// Cached upper bound on `rank_trust` for `workspace`, or `f64::INFINITY`
+    /// when the workspace is not cached.
+    #[must_use]
+    pub fn max_trust_for(&self, workspace: &str) -> f64 {
+        self.live
+            .read()
+            .ok()
+            .and_then(|cache| cache.get(workspace).map(|snap| snap.max_trust))
+            .unwrap_or(f64::INFINITY)
     }
 
     /// Fold a committed write into the cached snapshot instead of dropping it.
@@ -533,10 +559,12 @@ impl Store {
                 continue;
             }
             let mut touched = false;
+            let mut removed_any = false;
             let mut lean_written = Vec::new();
             {
                 let vectors = Arc::make_mut(&mut snap.vectors);
                 let originals = Arc::make_mut(&mut snap.originals);
+                let by_id = Arc::make_mut(&mut snap.by_id);
                 for item in &parked {
                     if item.lean.get("workspace").and_then(Value::as_str)
                         != Some(workspace.as_str())
@@ -571,18 +599,36 @@ impl Store {
                         None => {}
                     }
                     let visible = shown_at(&item.lean, &now);
-                    let at = snap
-                        .stored
-                        .iter()
-                        .position(|a| a.get("id").and_then(Value::as_str) == Some(id));
+                    let at = by_id.get(id).copied();
                     match (at, visible) {
-                        (Some(i), true) => snap.stored[i] = item.lean.clone(),
+                        (Some(i), true) => {
+                            let t = record::rank_trust(&item.lean, 1.0);
+                            if t > snap.max_trust {
+                                snap.max_trust = t;
+                            }
+                            snap.stored[i] = item.lean.clone();
+                        }
                         (Some(i), false) => {
                             snap.stored.remove(i);
+                            by_id.remove(id);
+                            for idx in by_id.values_mut() {
+                                if *idx > i {
+                                    *idx -= 1;
+                                }
+                            }
                             vectors.remove(id);
                             originals.remove(id);
+                            removed_any = true;
                         }
-                        (None, true) => snap.stored.push(item.lean.clone()),
+                        (None, true) => {
+                            let idx = snap.stored.len();
+                            let t = record::rank_trust(&item.lean, 1.0);
+                            if t > snap.max_trust {
+                                snap.max_trust = t;
+                            }
+                            snap.stored.push(item.lean.clone());
+                            by_id.insert(id.to_string(), idx);
+                        }
                         (None, false) => {
                             vectors.remove(id);
                             originals.remove(id);
@@ -591,16 +637,26 @@ impl Store {
                     lean_written.push(item.lean.clone());
                 }
             }
+            if removed_any {
+                snap.max_trust = snap
+                    .stored
+                    .iter()
+                    .map(|a| record::rank_trust(a, 1.0))
+                    .fold(1.0_f64, f64::max);
+            }
             snap.generation = generation;
             patch_shown(
                 &mut snap.shown,
                 &snap.stored,
+                &snap.by_id,
                 &lean_written,
                 &now,
                 &mut snap.dangling,
             );
             if touched {
-                self.note_cached(workspace);
+                let tick = self.cache_clock.fetch_add(1, Ordering::Relaxed);
+                snap.last_used.store(tick, Ordering::Relaxed);
+                self.note_cached_at(workspace, tick);
             }
         }
     }
@@ -608,6 +664,10 @@ impl Store {
     /// Remember that `workspace` was just used.
     fn note_cached(&self, workspace: &str) {
         let tick = self.cache_clock.fetch_add(1, Ordering::Relaxed);
+        self.note_cached_at(workspace, tick);
+    }
+
+    fn note_cached_at(&self, workspace: &str, tick: u64) {
         if let Ok(mut used) = self.cache_used.lock() {
             if let Some(slot) = used.get_mut(workspace) {
                 *slot = tick;
@@ -633,10 +693,14 @@ impl Store {
                     Err(poisoned) => poisoned.into_inner(),
                 };
                 cache
-                    .keys()
-                    .filter(|name| name.as_str() != keep)
-                    .min_by_key(|name| used.get(*name).copied().unwrap_or(0))
-                    .cloned()
+                    .iter()
+                    .filter(|(name, _)| name.as_str() != keep)
+                    .min_by_key(|(name, snap)| {
+                        let from_snap = snap.last_used.load(Ordering::Relaxed);
+                        let from_map = used.get(*name).copied().unwrap_or(0);
+                        from_snap.max(from_map)
+                    })
+                    .map(|(name, _)| name.clone())
             };
             let Some(name) = coldest else {
                 break;
@@ -947,9 +1011,13 @@ impl Store {
         if let Ok(cache) = self.live.read() {
             if let Some(found) = cache.get(workspace) {
                 if found.generation == generation {
-                    self.note_cached(workspace);
+                    // Lock-free LRU tick on the hot read path; avoids locking `cache_used`.
+                    let tick = self.cache_clock.fetch_add(1, Ordering::Relaxed);
+                    found.last_used.store(tick, Ordering::Relaxed);
                     return Ok(LiveSnapshot {
                         atoms: Arc::clone(&found.shown),
+                        by_id: Arc::clone(&found.by_id),
+                        max_trust: found.max_trust,
                         vectors: Arc::clone(&found.vectors),
                         originals: Arc::clone(&found.originals),
                         generation,
@@ -970,9 +1038,17 @@ impl Store {
         let mut vectors = HashMap::with_capacity(scanned.len());
         let mut originals = HashMap::with_capacity(scanned.len());
         let mut stored = Vec::with_capacity(scanned.len());
+        let mut by_id = HashMap::with_capacity(scanned.len());
+        let mut max_trust = 1.0_f64;
         for record in scanned {
             let parked = park(&record);
+            let idx = stored.len();
+            let t = record::rank_trust(&parked.lean, 1.0);
+            if t > max_trust {
+                max_trust = t;
+            }
             if let Some(id) = parked.lean.get("id").and_then(Value::as_str) {
+                by_id.insert(id.to_string(), idx);
                 if let Some(vector) = parked.vector {
                     vectors.insert(id.to_string(), vector);
                 }
@@ -984,6 +1060,7 @@ impl Store {
         }
         let (shown, dangling) = shown_from(&stored);
         let shared = Arc::new(shown);
+        let by_id = Arc::new(by_id);
         let vectors = Arc::new(vectors);
         let originals = Arc::new(originals);
         // Cached only if nothing committed while the scan ran. The caller
@@ -991,18 +1068,22 @@ impl Store {
         // second read of a cache that may not hold them.
         if self.generation.load(Ordering::Acquire) == generation {
             if let Ok(mut cache) = self.live.write() {
+                let tick = self.cache_clock.fetch_add(1, Ordering::Relaxed);
                 cache.insert(
                     workspace.to_string(),
                     Snapshot {
                         generation,
                         stored,
                         shown: Arc::clone(&shared),
+                        by_id: Arc::clone(&by_id),
+                        max_trust,
+                        last_used: AtomicU64::new(tick),
                         dangling,
                         vectors: Arc::clone(&vectors),
                         originals: Arc::clone(&originals),
                     },
                 );
-                self.note_cached(workspace);
+                self.note_cached_at(workspace, tick);
                 self.evict_cached(&mut cache, workspace);
             }
         }
@@ -1014,6 +1095,8 @@ impl Store {
         release_heap();
         Ok(LiveSnapshot {
             atoms: shared,
+            by_id,
+            max_trust,
             vectors,
             originals,
             generation,
@@ -1316,37 +1399,43 @@ fn shown_from(stored: &[Record]) -> (Vec<Arc<Record>>, HashSet<String>) {
 fn patch_shown(
     shown: &mut Live,
     stored: &[Record],
+    by_id: &HashMap<String, usize>,
     written: &[Record],
     now: &str,
     dangling: &mut HashSet<String>,
 ) {
-    let live: HashSet<&str> = stored
-        .iter()
-        .filter_map(|a| a.get("id").and_then(Value::as_str))
-        .collect();
     let out = Arc::make_mut(shown);
     let mut moved: Vec<String> = Vec::new();
     for record in written {
         let Some(id) = record.get("id").and_then(Value::as_str) else {
             continue;
         };
-        let at = out
-            .iter()
-            .position(|a| a.get("id").and_then(Value::as_str) == Some(id));
-        if live.contains(id) && shown_at(record, now) {
+        if let Some(&idx) = by_id.get(id).filter(|_| shown_at(record, now)) {
             let mut copy = record.clone();
-            dangling.extend(cut_links(&mut copy, &live));
-            match at {
-                Some(i) => out[i] = Arc::new(copy),
-                None => {
-                    out.push(Arc::new(copy));
-                    if dangling.remove(id) {
-                        moved.push(id.to_string());
-                    }
+            dangling.extend(cut_links_map(&mut copy, by_id));
+            if idx < out.len() && out[idx].get("id").and_then(Value::as_str) == Some(id) {
+                out[idx] = Arc::new(copy);
+            } else if idx == out.len() {
+                out.push(Arc::new(copy));
+                if dangling.remove(id) {
+                    moved.push(id.to_string());
+                }
+            } else if let Some(pos) = out
+                .iter()
+                .position(|a| a.get("id").and_then(Value::as_str) == Some(id))
+            {
+                out[pos] = Arc::new(copy);
+            } else {
+                out.push(Arc::new(copy));
+                if dangling.remove(id) {
+                    moved.push(id.to_string());
                 }
             }
         } else {
-            if let Some(i) = at {
+            if let Some(i) = out
+                .iter()
+                .position(|a| a.get("id").and_then(Value::as_str) == Some(id))
+            {
                 out.remove(i);
             }
             dangling.insert(id.to_string());
@@ -1356,7 +1445,7 @@ fn patch_shown(
     if moved.is_empty() {
         return;
     }
-    for atom in stored {
+    for (idx, atom) in stored.iter().enumerate() {
         let names_moved = atom
             .get("links")
             .and_then(Value::as_array)
@@ -1371,15 +1460,43 @@ fn patch_shown(
         let Some(id) = atom.get("id").and_then(Value::as_str) else {
             continue;
         };
-        if let Some(i) = out
-            .iter()
-            .position(|a| a.get("id").and_then(Value::as_str) == Some(id))
-        {
+        let pos = if idx < out.len() && out[idx].get("id").and_then(Value::as_str) == Some(id) {
+            Some(idx)
+        } else {
+            out.iter()
+                .position(|a| a.get("id").and_then(Value::as_str) == Some(id))
+        };
+        if let Some(i) = pos {
             let mut copy = atom.clone();
-            dangling.extend(cut_links(&mut copy, &live));
+            dangling.extend(cut_links_map(&mut copy, by_id));
             out[i] = Arc::new(copy);
         }
     }
+}
+
+fn cut_links_map(atom: &mut Record, live: &HashMap<String, usize>) -> Vec<String> {
+    let mut cut = Vec::new();
+    let kept: Vec<Value> = atom
+        .get("links")
+        .and_then(Value::as_array)
+        .map(|items| {
+            items
+                .iter()
+                .filter(|item| {
+                    let id = record::value_text(item);
+                    if live.contains_key(id.as_str()) {
+                        true
+                    } else {
+                        cut.push(id);
+                        false
+                    }
+                })
+                .cloned()
+                .collect()
+        })
+        .unwrap_or_default();
+    atom.insert("links".into(), Value::Array(kept));
+    cut
 }
 
 /// Keep only the links that name a live id; the ids of the links cut are

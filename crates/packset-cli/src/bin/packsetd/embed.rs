@@ -539,8 +539,24 @@ impl Encoder {
 
     /// Stderr captured so far, once the child has exited.
     /// A live child returns empty: joining the reader would wait until it dies.
+    /// When a child just closed stdout/stdin as it exited, `try_wait` can briefly
+    /// see `Ok(None)` until the kernel finishes reaping; wait a short bounded
+    /// window so the child's own error lines are not lost to that race.
     fn exited_stderr(&mut self) -> String {
-        if !matches!(self.child.try_wait(), Ok(Some(_))) {
+        let mut exited = matches!(self.child.try_wait(), Ok(Some(_)));
+        if !exited {
+            let deadline = std::time::Instant::now() + std::time::Duration::from_millis(50);
+            let mut wait_us = 100u64;
+            while std::time::Instant::now() < deadline {
+                std::thread::sleep(std::time::Duration::from_micros(wait_us));
+                if matches!(self.child.try_wait(), Ok(Some(_))) {
+                    exited = true;
+                    break;
+                }
+                wait_us = (wait_us * 2).min(2_000);
+            }
+        }
+        if !exited {
             return String::new();
         }
         self.stderr_thread

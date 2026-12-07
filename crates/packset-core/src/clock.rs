@@ -36,6 +36,73 @@ pub fn utcnow() -> String {
 /// since both are already on disk.
 #[must_use]
 pub fn parse_millis(text: &str) -> Option<i64> {
+    let bytes = text.as_bytes();
+    // Fast path for the canonical 24-byte `YYYY-MM-DDTHH:MM:SS.mmmZ` and
+    // 20-byte `YYYY-MM-DDTHH:MM:SSZ` forms without slicing or iterator chains.
+    if (bytes.len() == 24
+        && bytes[4] == b'-'
+        && bytes[7] == b'-'
+        && bytes[10] == b'T'
+        && bytes[13] == b':'
+        && bytes[16] == b':'
+        && bytes[19] == b'.'
+        && bytes[23] == b'Z')
+        || (bytes.len() == 20
+            && bytes[4] == b'-'
+            && bytes[7] == b'-'
+            && bytes[10] == b'T'
+            && bytes[13] == b':'
+            && bytes[16] == b':'
+            && bytes[19] == b'Z')
+    {
+        if let Some(ms) = parse_canonical_bytes(bytes) {
+            return Some(ms);
+        }
+    }
+    parse_millis_general(text)
+}
+
+#[inline]
+fn digit(b: u8) -> Option<u32> {
+    let d = b.wrapping_sub(b'0');
+    (d < 10).then_some(u32::from(d))
+}
+
+#[inline]
+fn parse_2(b: &[u8], at: usize) -> Option<u32> {
+    Some(digit(b[at])? * 10 + digit(b[at + 1])?)
+}
+
+fn parse_canonical_bytes(b: &[u8]) -> Option<i64> {
+    let year =
+        i64::from(digit(b[0])? * 1000 + digit(b[1])? * 100 + digit(b[2])? * 10 + digit(b[3])?);
+    let month = parse_2(b, 5)?;
+    let day = parse_2(b, 8)?;
+    let hour = i64::from(parse_2(b, 11)?);
+    let minute = i64::from(parse_2(b, 14)?);
+    let second = i64::from(parse_2(b, 17)?);
+    let millis = if b.len() == 24 {
+        i64::from(digit(b[20])? * 100 + digit(b[21])? * 10 + digit(b[22])?)
+    } else {
+        0
+    };
+    if !(1..=12).contains(&month)
+        || !(1..=31).contains(&day)
+        || !(0..=23).contains(&hour)
+        || !(0..=59).contains(&minute)
+        || !(0..=59).contains(&second)
+    {
+        return None;
+    }
+    let days = days_from_civil(year, month, day);
+    if civil_from_days(days) != (year, month, day) {
+        return None;
+    }
+    days.checked_mul(86_400_000)?
+        .checked_add(hour * 3_600_000 + minute * 60_000 + second * 1000 + millis)
+}
+
+fn parse_millis_general(text: &str) -> Option<i64> {
     let raw = text.trim();
     let raw = raw.strip_suffix('Z').unwrap_or(raw);
     let raw = raw.strip_suffix("+00:00").unwrap_or(raw);

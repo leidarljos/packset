@@ -524,7 +524,10 @@ fn write_response(
     response: &Response,
     extra: &[(&str, &str)],
 ) -> io::Result<()> {
-    let mut head = format!(
+    let mut head = String::with_capacity(128);
+    use std::fmt::Write as _;
+    let _ = write!(
+        head,
         "HTTP/1.1 {} {}\r\nContent-Type: {}\r\nContent-Length: {}\r\nConnection: close\r\n",
         response.code,
         reason(response.code),
@@ -538,9 +541,35 @@ fn write_response(
         head.push_str("\r\n");
     }
     head.push_str("\r\n");
-    let mut out = head.into_bytes();
-    out.extend_from_slice(&response.body);
-    stream.write_all(&out)?;
+    // Write header and body with scatter-gather I/O to avoid copying large bodies.
+    let head_bytes = head.as_bytes();
+    let mut h_off = 0usize;
+    let mut b_off = 0usize;
+    while h_off < head_bytes.len() || b_off < response.body.len() {
+        let mut slices = [io::IoSlice::new(&[]), io::IoSlice::new(&[])];
+        let mut count = 0usize;
+        if h_off < head_bytes.len() {
+            slices[count] = io::IoSlice::new(&head_bytes[h_off..]);
+            count += 1;
+        }
+        if b_off < response.body.len() {
+            slices[count] = io::IoSlice::new(&response.body[b_off..]);
+            count += 1;
+        }
+        let n = match stream.write_vectored(&slices[..count]) {
+            Ok(0) => return Err(io::Error::from(io::ErrorKind::WriteZero)),
+            Ok(n) => n,
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(e),
+        };
+        let head_left = head_bytes.len() - h_off;
+        if n <= head_left {
+            h_off += n;
+        } else {
+            h_off = head_bytes.len();
+            b_off += n - head_left;
+        }
+    }
     stream.flush()
 }
 

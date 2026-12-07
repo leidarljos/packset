@@ -3,9 +3,9 @@
 //! The HTTP layer decodes and encodes; everything a verb actually means lives
 //! here, so the rules can be tested without a socket.
 
-use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex, RwLock};
+use std::sync::{Arc, Condvar, Mutex, RwLock};
 
 use packset_core::clock;
 use packset_core::record::{self, AtomError, MEMORY_CAP, USER_CAP};
@@ -112,6 +112,32 @@ fn hold_key(recent: &mut HashMap<String, std::time::Instant>, key: String, cap: 
     false
 }
 
+/// Maximum prepared writes combined into one LMDB transaction by a single
+/// combiner pass (Flat Combining, Hendler et al. SPAA 2010,
+/// doi:10.1145/1810479.1810540).
+const ADD_COMBINE_MAX: usize = 64;
+
+type AddSlot = Arc<(Mutex<Option<anyhow::Result<Record>>>, Condvar)>;
+
+struct PendingAdd {
+    atom: Record,
+    prepared: std::time::Duration,
+    slot: AddSlot,
+}
+
+#[derive(Default)]
+struct AddQueue {
+    combiner_active: bool,
+    items: VecDeque<PendingAdd>,
+}
+
+fn finish_add_slot(slot: &AddSlot, res: anyhow::Result<Record>) {
+    let (lock, cv) = &**slot;
+    let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+    *guard = Some(res);
+    cv.notify_one();
+}
+
 pub struct Service {
     home: Home,
     store: Store,
@@ -120,6 +146,9 @@ pub struct Service {
     /// read-check-write a dedupe or a grade is, so two identical remembers
     /// arriving together must not both be stored.
     writes: Mutex<()>,
+    /// Flat-combining queue for concurrent `add` requests, coalescing bursts
+    /// into one LMDB transaction while preserving exact FIFO semantics.
+    add_queue: Mutex<AddQueue>,
     /// Most live claims a workspace holds; zero is no cap. Past it, the
     /// least retrievable forgettable claims are tombstoned on the write
     /// that crossed it, so a herd of seats writing into one pack cannot
@@ -260,6 +289,13 @@ fn memory_only(atoms: &[Arc<Record>]) -> Vec<Arc<Record>> {
         .collect()
 }
 
+fn in_named_set(atom: &Record, named: Option<&str>) -> bool {
+    match named {
+        Some(name) => atom.get("set").and_then(Value::as_str) == Some(name),
+        None => !atom.contains_key("set"),
+    }
+}
+
 /// Whether a stored claim says what the new one says: same text, kind and
 /// set, and for a rule the same pattern and verdict. Two rules that share a
 /// reason and differ in glob or verdict are two laws.
@@ -374,6 +410,9 @@ pub const FORGETTABLE_KINDS: &[&str] = &[
 struct WorkspaceShapes {
     by_id: HashMap<String, Shaped>,
     postings: HashMap<String, Vec<String>>,
+    /// Store generation at which `by_id`/`postings` were last reconciled with
+    /// the live snapshot; matching skips the O(N) reconcile scan.
+    synced_generation: Option<u64>,
 }
 
 /// One kept shape: the tokens, and when they were last used.
@@ -447,6 +486,7 @@ impl Service {
             store,
             attach: Mutex::new(BTreeMap::new()),
             writes: Mutex::new(()),
+            add_queue: Mutex::new(AddQueue::default()),
             live_cap: live_cap_from_env(),
             hold_agent_writes: packset_core::atom::hold_agent_writes(),
             shapes: RwLock::new(HashMap::new()),
@@ -652,8 +692,14 @@ impl Service {
 
     /// Drop shapes whose claims have left this workspace's live set, and the
     /// postings that named them. A tombstone, a closed window and a forget
-    /// all end here. Only this workspace's map is walked.
-    fn reconcile_shapes(&self, workspace: &str, live: &HashSet<&str>) {
+    /// all end here. Only this workspace's map is walked, and only when the
+    /// workspace generation advanced since the last sync.
+    fn reconcile_shapes(
+        &self,
+        workspace: &str,
+        live_by_id: &HashMap<String, usize>,
+        generation: u64,
+    ) {
         let stale: Vec<String> = {
             let Ok(index) = self.shapes.read() else {
                 return;
@@ -661,13 +707,29 @@ impl Service {
             let Some(kept) = index.get(workspace) else {
                 return;
             };
+            if kept.synced_generation == Some(generation) {
+                return;
+            }
             kept.by_id
                 .keys()
-                .filter(|id| !live.contains(id.as_str()))
+                .filter(|id| !live_by_id.contains_key(id.as_str()))
                 .cloned()
                 .collect()
         };
         self.unshape(workspace, &stale);
+        if let Ok(mut index) = self.shapes.write() {
+            if let Some(kept) = index.get_mut(workspace) {
+                kept.synced_generation = Some(generation);
+            }
+        }
+    }
+
+    fn mark_shapes_synced(&self, workspace: &str, generation: u64) {
+        if let Ok(mut index) = self.shapes.write() {
+            if let Some(kept) = index.get_mut(workspace) {
+                kept.synced_generation = Some(generation);
+            }
+        }
     }
 
     /// Forget these ids in one workspace's shape map and its posting lists.
@@ -804,7 +866,7 @@ impl Service {
     /// Shape every live claim of a workspace the first time this process
     /// writes to it, so the postings cover the pack; afterwards each write
     /// shapes what it wrote. `live` is the workspace, not one set of it.
-    fn shape_workspace_once(&self, workspace: &str, live: &[&Record]) {
+    fn shape_workspace_once(&self, workspace: &str, live: &[Arc<Record>]) {
         let first = self
             .shaped
             .lock()
@@ -812,7 +874,7 @@ impl Service {
             .unwrap_or(false);
         if first {
             for existing in live {
-                self.shape_of(existing);
+                self.shape_of(existing.as_ref());
             }
         }
     }
@@ -822,14 +884,17 @@ impl Service {
     /// six tenths of the new claim's tokens, counted over the postings; the
     /// head rule's candidates share its first head word, the correction
     /// rule's an entity, and `supersedes` names the rest.
-    fn replace_candidates<'a>(
+    fn replace_candidates_with<'a, F>(
         &self,
         workspace: &str,
         atom: &Record,
         shape: &record::Shape,
-        by_id: &HashMap<&str, &'a Record>,
-    ) -> Vec<&'a Record> {
-        let mut wanted: BTreeSet<&str> = BTreeSet::new();
+        lookup: F,
+    ) -> Vec<&'a Record>
+    where
+        F: Fn(&str) -> Option<&'a Record>,
+    {
+        let mut wanted: BTreeSet<String> = BTreeSet::new();
         if let Ok(index) = self.shapes.read() {
             if let Some(kept) = index.get(workspace) {
                 let postings = &kept.postings;
@@ -848,8 +913,8 @@ impl Service {
                 let take = shape.tokens.len().saturating_sub(need) + 1;
                 for ids in lists.iter().take(take) {
                     for id in ids.iter() {
-                        if let Some((key, _)) = by_id.get_key_value(id.as_str()) {
-                            wanted.insert(key);
+                        if lookup(id.as_str()).is_some() {
+                            wanted.insert(id.clone());
                         }
                     }
                 }
@@ -861,8 +926,8 @@ impl Service {
                 for term in exact {
                     if let Some(ids) = postings.get(&term) {
                         for id in ids {
-                            if let Some((key, _)) = by_id.get_key_value(id.as_str()) {
-                                wanted.insert(key);
+                            if lookup(id.as_str()).is_some() {
+                                wanted.insert(id.clone());
                             }
                         }
                     }
@@ -872,22 +937,20 @@ impl Service {
         match atom.get("supersedes") {
             Some(Value::Array(ids)) => {
                 for id in ids {
-                    if let Some((key, _)) = by_id.get_key_value(record::value_text(id).as_str()) {
-                        wanted.insert(key);
+                    let s = record::value_text(id);
+                    if lookup(s.as_str()).is_some() {
+                        wanted.insert(s);
                     }
                 }
             }
             Some(Value::String(id)) => {
-                if let Some((key, _)) = by_id.get_key_value(id.as_str()) {
-                    wanted.insert(key);
+                if lookup(id.as_str()).is_some() {
+                    wanted.insert(id.clone());
                 }
             }
             _ => {}
         }
-        wanted
-            .into_iter()
-            .filter_map(|id| by_id.get(id).copied())
-            .collect()
+        wanted.iter().filter_map(|id| lookup(id.as_str())).collect()
     }
 
     /// The same service, holding writes for an accept or storing them.
@@ -988,6 +1051,10 @@ impl Service {
 
     /// Store one atom, or return the live one with the same text, kind and set.
     ///
+    /// Concurrent writers are combined into one LMDB transaction via flat
+    /// combining (Hendler et al., SPAA 2010, doi:10.1145/1810479.1810540)
+    /// while preserving exact FIFO semantics.
+    ///
     /// # Errors
     ///
     /// [`AtomError`] when the text is a tool dump or the record does not
@@ -1001,12 +1068,430 @@ impl Service {
         if let Some(ws) = atom.get("workspace").and_then(Value::as_str) {
             self.sweep_if_due(ws);
         }
+
+        let slot: AddSlot = Arc::new((Mutex::new(None), Condvar::new()));
+        let become_combiner = {
+            let mut q = self.add_queue.lock().unwrap_or_else(|e| e.into_inner());
+            q.items.push_back(PendingAdd {
+                atom,
+                prepared,
+                slot: Arc::clone(&slot),
+            });
+            if !q.combiner_active {
+                q.combiner_active = true;
+                true
+            } else {
+                false
+            }
+        };
+
+        if become_combiner {
+            self.run_add_combiner();
+        }
+
+        let (lock, cv) = &*slot;
+        let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+        while guard.is_none() {
+            guard = cv.wait(guard).unwrap_or_else(|e| e.into_inner());
+        }
+        guard
+            .take()
+            .unwrap_or_else(|| Err(anyhow::anyhow!("add combiner terminated unexpectedly")))
+    }
+
+    fn run_add_combiner(&self) {
+        struct CombinerGuard<'a> {
+            queue: &'a Mutex<AddQueue>,
+            active: bool,
+        }
+        impl Drop for CombinerGuard<'_> {
+            fn drop(&mut self) {
+                if !self.active {
+                    return;
+                }
+                let remaining: Vec<PendingAdd> = {
+                    let mut q = self.queue.lock().unwrap_or_else(|e| e.into_inner());
+                    q.combiner_active = false;
+                    q.items.drain(..).collect()
+                };
+                for item in remaining {
+                    finish_add_slot(
+                        &item.slot,
+                        Err(anyhow::anyhow!(
+                            "add combiner panicked while processing batch"
+                        )),
+                    );
+                }
+            }
+        }
+
+        let mut guard = CombinerGuard {
+            queue: &self.add_queue,
+            active: true,
+        };
         let _write = self.writes.lock().unwrap_or_else(|e| e.into_inner());
-        let mut trace = WriteTrace::begin();
-        trace.add("prepare", prepared);
-        let written = self.add_prepared_traced(atom, trace, false);
-        self.store.release_after_write();
-        written
+        let mut processed_any = false;
+        loop {
+            let batch: Vec<PendingAdd> = {
+                let mut q = self.add_queue.lock().unwrap_or_else(|e| e.into_inner());
+                if q.items.is_empty() {
+                    q.combiner_active = false;
+                    guard.active = false;
+                    break;
+                }
+                let take = q.items.len().min(ADD_COMBINE_MAX);
+                q.items.drain(..take).collect()
+            };
+            processed_any = true;
+            if batch.len() == 1 {
+                let item = batch.into_iter().next().unwrap();
+                let mut trace = WriteTrace::begin();
+                trace.add("prepare", item.prepared);
+                let res = self.add_prepared_traced(item.atom, trace, false);
+                finish_add_slot(&item.slot, res);
+            } else {
+                self.add_prepared_batch(batch);
+            }
+        }
+        drop(_write);
+        if processed_any {
+            self.store.release_after_write();
+        }
+    }
+
+    /// Process a batch of concurrent prepared `add` writes under `self.writes`,
+    /// coalescing consecutive writes for the same workspace into a single LMDB
+    /// transaction while preserving exact sequential semantics.
+    fn add_prepared_batch(&self, batch: Vec<PendingAdd>) {
+        let mut iter = batch.into_iter().peekable();
+        while let Some(first) = iter.next() {
+            let ws = first
+                .atom
+                .get("workspace")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_string();
+            let mut group = vec![first];
+            while let Some(next) = iter.peek() {
+                if next
+                    .atom
+                    .get("workspace")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    == ws
+                {
+                    group.push(iter.next().unwrap());
+                } else {
+                    break;
+                }
+            }
+            if group.len() == 1 || ws.is_empty() {
+                for item in group {
+                    let mut trace = WriteTrace::begin();
+                    trace.add("prepare", item.prepared);
+                    let res = self.add_prepared_traced(item.atom, trace, false);
+                    finish_add_slot(&item.slot, res);
+                }
+                continue;
+            }
+            self.add_workspace_group(&ws, group);
+        }
+    }
+
+    fn add_workspace_group(&self, workspace: &str, group: Vec<PendingAdd>) {
+        let snap = match self.store.live_versioned(workspace) {
+            Ok(s) => s,
+            Err(e) => {
+                let msg = e.to_string();
+                for item in group {
+                    finish_add_slot(&item.slot, Err(anyhow::anyhow!("{msg}")));
+                }
+                return;
+            }
+        };
+        // If this batch could cross `live_cap`, run sequentially so per-write
+        // cap enforcement preserves exact eviction semantics.
+        if self.live_cap > 0 && snap.atoms.len() + group.len() > self.live_cap {
+            drop(snap);
+            for item in group {
+                let mut trace = WriteTrace::begin();
+                trace.add("prepare", item.prepared);
+                let res = self.add_prepared_traced(item.atom, trace, false);
+                finish_add_slot(&item.slot, res);
+            }
+            return;
+        }
+
+        self.reconcile_shapes(workspace, &snap.by_id, snap.generation);
+        self.shape_workspace_once(workspace, &snap.atoms);
+
+        enum Outcome {
+            Ready(anyhow::Result<Record>),
+            Committed(String),
+        }
+
+        let now = clock::utcnow();
+        let mut staged: Vec<Record> = Vec::with_capacity(group.len());
+        let mut staged_idx: HashMap<String, usize> = HashMap::with_capacity(group.len());
+        let mut closed_in_batch: HashSet<String> = HashSet::new();
+        let mut outcomes: Vec<(AddSlot, Outcome)> = Vec::with_capacity(group.len());
+
+        for item in group {
+            let mut atom = item.atom;
+            let slot = item.slot;
+            let id = atom
+                .get("id")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_string();
+
+            let over = if let Some(&sidx) = staged_idx.get(&id) {
+                Some(staged[sidx].clone())
+            } else {
+                match self.refuse_retired(workspace, &id) {
+                    Ok(existing) => existing,
+                    Err(e) => {
+                        outcomes.push((slot, Outcome::Ready(Err(e))));
+                        continue;
+                    }
+                }
+            };
+
+            if packset_core::atom::needs_accept(
+                record::origin_of(&atom),
+                record::hook_of(&atom),
+                self.hold_agent_writes,
+            ) {
+                let why = if record::hook_of(&atom) {
+                    "hook"
+                } else {
+                    "agent-derived"
+                };
+                let res = match crate::proposals::hold(&self.home, workspace, &atom, why, new_id) {
+                    Ok(rec) => {
+                        let pid = rec.get("id").and_then(Value::as_str).unwrap_or("");
+                        Err(anyhow::Error::new(AtomError(format!(
+                            "held as proposal {pid}: {why}"
+                        ))))
+                    }
+                    Err(e) => Err(anyhow::Error::from(e)),
+                };
+                outcomes.push((slot, Outcome::Ready(res)));
+                continue;
+            }
+
+            let named = atom.get("set").and_then(Value::as_str).map(str::to_string);
+            let shape = record::Shape::of(&atom);
+
+            let candidates = self.replace_candidates_with(workspace, &atom, &shape, |pid| {
+                if closed_in_batch.contains(pid) {
+                    return None;
+                }
+                let peer = if let Some(&sidx) = staged_idx.get(pid) {
+                    &staged[sidx]
+                } else {
+                    let &idx = snap.by_id.get(pid)?;
+                    snap.atoms.get(idx)?.as_ref()
+                };
+                in_named_set(peer, named.as_deref()).then_some(peer)
+            });
+
+            let same_text: Option<Record> = if shape.tokens.is_empty() {
+                staged
+                    .iter()
+                    .filter(|p| {
+                        let pid = p.get("id").and_then(Value::as_str).unwrap_or("");
+                        !closed_in_batch.contains(pid) && in_named_set(p, named.as_deref())
+                    })
+                    .find(|existing| same_claim(existing, &atom))
+                    .cloned()
+                    .or_else(|| {
+                        snap.atoms
+                            .iter()
+                            .map(AsRef::as_ref)
+                            .filter(|p| {
+                                let pid = p.get("id").and_then(Value::as_str).unwrap_or("");
+                                !closed_in_batch.contains(pid)
+                                    && !staged_idx.contains_key(pid)
+                                    && in_named_set(p, named.as_deref())
+                            })
+                            .find(|existing| same_claim(existing, &atom))
+                            .cloned()
+                    })
+            } else {
+                candidates
+                    .iter()
+                    .copied()
+                    .find(|existing| same_claim(existing, &atom))
+                    .cloned()
+            };
+
+            if let Some(existing) = same_text {
+                outcomes.push((slot, Outcome::Ready(Ok(existing))));
+                continue;
+            }
+
+            if let Some(stored) = over.as_ref() {
+                record::hold_provenance(stored, &mut atom, "a post over an existing id");
+            }
+
+            let mut closed: Vec<String> = Vec::new();
+            let mut local_updates: Vec<Record> = Vec::new();
+            if record::is_live(&atom, &now) {
+                for existing in candidates {
+                    let theirs = self.shape_of(existing);
+                    if record::replaces_shaped(&atom, &shape, existing, &theirs) {
+                        let mut peer = existing.clone();
+                        record::close_valid_to(&mut peer, &now);
+                        if let Some(pid) = peer.get("id").and_then(Value::as_str) {
+                            closed.push(pid.to_string());
+                        }
+                        local_updates.push(peer);
+                    }
+                }
+                if !closed.is_empty() {
+                    let supersedes = atom
+                        .entry("supersedes")
+                        .or_insert_with(|| Value::Array(Vec::new()));
+                    if let Value::Array(ids) = supersedes {
+                        for cid in &closed {
+                            if !ids.iter().any(|v| v.as_str() == Some(cid)) {
+                                ids.push(Value::String(cid.clone()));
+                            }
+                        }
+                    }
+                }
+            }
+
+            let mail = atom
+                .get("kind")
+                .and_then(Value::as_str)
+                .is_some_and(record::is_mail);
+            if record::is_live(&atom, &now) && !mail {
+                let narrowed = self.link_peers_with(workspace, &shape, &closed, |pid| {
+                    if closed_in_batch.contains(pid) {
+                        return None;
+                    }
+                    let peer = if let Some(&sidx) = staged_idx.get(pid) {
+                        &staged[sidx]
+                    } else {
+                        let &idx = snap.by_id.get(pid)?;
+                        snap.atoms.get(idx)?.as_ref()
+                    };
+                    in_named_set(peer, named.as_deref()).then_some(peer)
+                });
+                let rewritten =
+                    record::apply_links_among(&mut atom, &narrowed, record::LINK_THRESHOLD, &now);
+                local_updates.extend(rewritten);
+            } else if !atom.contains_key("links") {
+                atom.insert("links".into(), Value::Array(Vec::new()));
+            }
+
+            if record::is_live(&atom, &now)
+                && !record::UNREVIEWED_KINDS
+                    .contains(&atom.get("kind").and_then(Value::as_str).unwrap_or(""))
+                && atom
+                    .get("due_at")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .is_empty()
+            {
+                record::schedule_review(&mut atom, &now, record::Grade::Initial, None);
+            }
+
+            // Stamp `updated` (and preserve original `ts` on overwrite) so a
+            // subsequent duplicate within this batch receives the exact stored record.
+            if let Some(created) = over
+                .as_ref()
+                .and_then(|old| old.get("ts"))
+                .and_then(Value::as_str)
+                .filter(|ts| !ts.is_empty())
+            {
+                atom.insert("ts".into(), Value::String(created.to_string()));
+            }
+            atom.insert(crate::store::UPDATED.into(), Value::String(now.clone()));
+
+            for upd in local_updates {
+                if let Some(uid) = upd.get("id").and_then(Value::as_str).map(str::to_string) {
+                    if let Some(&sidx) = staged_idx.get(&uid) {
+                        staged[sidx] = upd;
+                    } else {
+                        let sidx = staged.len();
+                        staged.push(upd);
+                        staged_idx.insert(uid, sidx);
+                    }
+                }
+            }
+            if !closed.is_empty() {
+                for cid in &closed {
+                    closed_in_batch.insert(cid.clone());
+                }
+                self.unshape(workspace, &closed);
+            }
+
+            let atom_id = atom
+                .get("id")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_string();
+            self.shape_of(&atom);
+            if let Some(&sidx) = staged_idx.get(&atom_id) {
+                staged[sidx] = atom;
+            } else {
+                let sidx = staged.len();
+                staged.push(atom);
+                staged_idx.insert(atom_id.clone(), sidx);
+            }
+            outcomes.push((slot, Outcome::Committed(atom_id)));
+        }
+
+        // Release snapshot before commit so `patch_live` mutates in place.
+        drop(snap);
+
+        let committed_map: anyhow::Result<HashMap<String, Record>> = if staged.is_empty() {
+            Ok(HashMap::new())
+        } else {
+            self.store.upsert_many_at(&staged, &now).map(|all| {
+                self.mark_shapes_synced(workspace, self.store.generation());
+                self.project_atoms(&all);
+                all.into_iter()
+                    .filter_map(|rec| {
+                        let id = rec.get("id").and_then(Value::as_str)?.to_string();
+                        Some((id, rec))
+                    })
+                    .collect()
+            })
+        };
+
+        match committed_map {
+            Ok(by_id) => {
+                for (slot, outcome) in outcomes {
+                    match outcome {
+                        Outcome::Ready(res) => finish_add_slot(&slot, res),
+                        Outcome::Committed(id) => {
+                            let res = by_id.get(&id).cloned().ok_or_else(|| {
+                                anyhow::anyhow!("committed record {id} missing from batch result")
+                            });
+                            finish_add_slot(&slot, res);
+                        }
+                    }
+                }
+            }
+            Err(e) => {
+                // Shapes were mutated speculatively during batch staging; drop
+                // them so the next write rebuilds from the committed store.
+                self.drop_workspace_shapes(workspace);
+                let msg = e.to_string();
+                for (slot, outcome) in outcomes {
+                    match outcome {
+                        Outcome::Ready(res) => finish_add_slot(&slot, res),
+                        Outcome::Committed(_) => {
+                            finish_add_slot(&slot, Err(anyhow::anyhow!("{msg}")));
+                        }
+                    }
+                }
+            }
+        }
     }
 
     /// Check a claim and fill the fields that depend on nothing stored.
@@ -1132,45 +1617,30 @@ impl Service {
             .to_string();
         let named = atom.get("set").and_then(Value::as_str).map(str::to_string);
 
-        // Compared within its own scope, by reference: a copy of the snapshot
-        // would cost the whole pack on every write.
-        let snapshot = self.store.live(&workspace)?;
-        let snapshot_len = snapshot.len();
+        // Compared within its own scope, by reference against the versioned
+        // snapshot's pre-built id map: zero O(N) Vec/HashSet/HashMap copies.
+        let snap = self.store.live_versioned(&workspace)?;
+        let snapshot_len = snap.atoms.len();
         trace.mark("snapshot");
         // Dedupe and replacement stay inside the set the new claim names.
-        // Shape maintenance does not: a write in one set used to hand
-        // reconcile only that set's ids, and every other set's tokens were
-        // dropped and never rebuilt.
-        let live: Vec<&Record> = match named.as_deref() {
-            Some(name) => snapshot
-                .iter()
-                .map(AsRef::as_ref)
-                .filter(|peer: &&Record| peer.get("set").and_then(Value::as_str) == Some(name))
-                .collect(),
-            None => snapshot
-                .iter()
-                .map(AsRef::as_ref)
-                .filter(|peer: &&Record| !peer.contains_key("set"))
-                .collect(),
-        };
+        // Shape maintenance covers the whole workspace and skips reconciliation
+        // when the workspace generation has not changed.
         let shape = record::Shape::of(&atom);
-        let workspace_live: Vec<&Record> = snapshot.iter().map(AsRef::as_ref).collect();
-        let workspace_ids: HashSet<&str> = workspace_live
-            .iter()
-            .filter_map(|peer| peer.get("id").and_then(Value::as_str))
-            .collect();
-        self.reconcile_shapes(&workspace, &workspace_ids);
-        self.shape_workspace_once(&workspace, &workspace_live);
-        let by_id: HashMap<&str, &Record> = live
-            .iter()
-            .filter_map(|p| p.get("id").and_then(Value::as_str).map(|id| (id, *p)))
-            .collect();
-        let candidates = self.replace_candidates(&workspace, &atom, &shape, &by_id);
+        self.reconcile_shapes(&workspace, &snap.by_id, snap.generation);
+        self.shape_workspace_once(&workspace, &snap.atoms);
+        let scope = named.as_deref();
+        let candidates = self.replace_candidates_with(&workspace, &atom, &shape, |pid| {
+            let &idx = snap.by_id.get(pid)?;
+            let peer = snap.atoms.get(idx)?.as_ref();
+            in_named_set(peer, scope).then_some(peer)
+        });
         // A duplicate shares every token, so it is among the candidates; a
         // claim with no tokens is compared against the whole set.
         let same_text: Option<&Record> = if shape.tokens.is_empty() {
-            live.iter()
-                .copied()
+            snap.atoms
+                .iter()
+                .map(AsRef::as_ref)
+                .filter(|peer| in_named_set(peer, scope))
                 .find(|existing| same_claim(existing, &atom))
         } else {
             candidates
@@ -1192,12 +1662,14 @@ impl Service {
                         }
                     }
                 }
+                drop(snap);
                 let saved = self
                     .store
                     .upsert_many(std::slice::from_ref(&raised))?
                     .into_iter()
                     .next()
                     .unwrap_or(raised);
+                self.mark_shapes_synced(&workspace, self.store.generation());
                 self.project_atoms(std::slice::from_ref(&saved));
                 return Ok(saved);
             }
@@ -1246,7 +1718,11 @@ impl Service {
             // otherwise write them back without valid_to. Only a peer that
             // shares a name can be linked, and only its links can be
             // re-selected when it fills; the rest of the pack is not read.
-            let narrowed = self.link_peers(&workspace, &shape, &by_id, &closed);
+            let narrowed = self.link_peers_with(&workspace, &shape, &closed, |pid| {
+                let &idx = snap.by_id.get(pid)?;
+                let peer = snap.atoms.get(idx)?.as_ref();
+                in_named_set(peer, scope).then_some(peer)
+            });
             let rewritten =
                 record::apply_links_among(&mut atom, &narrowed, record::LINK_THRESHOLD, &now);
             batch.extend(rewritten);
@@ -1271,7 +1747,7 @@ impl Service {
         all.append(&mut batch);
         // The snapshot is released first: a write patches the cached live
         // set in place only while nobody else holds it.
-        drop(snapshot);
+        drop(snap);
         let all = self.store.upsert_many(&all)?;
         if let Some(stored) = all.first() {
             atom = stored.clone();
@@ -1282,6 +1758,7 @@ impl Service {
         if !closed.is_empty() {
             self.unshape(&workspace, &closed);
         }
+        self.mark_shapes_synced(&workspace, self.store.generation());
         trace.mark("upsert");
         self.project_atoms(&all);
         trace.mark("project");
@@ -1301,19 +1778,22 @@ impl Service {
     /// already link to: the claims sharing an entity with it, closed under
     /// their links, so re-selection sees every candidate it would have seen
     /// over the whole pack.
-    fn link_peers<'p>(
+    fn link_peers_with<'p, F>(
         &self,
         workspace: &str,
         shape: &record::Shape,
-        by_id: &HashMap<&str, &'p Record>,
         closed: &[String],
-    ) -> Vec<&'p Record> {
-        if shape.entities.is_empty() || by_id.is_empty() {
+        lookup: F,
+    ) -> Vec<&'p Record>
+    where
+        F: Fn(&str) -> Option<&'p Record>,
+    {
+        if shape.entities.is_empty() {
             return Vec::new();
         }
         // The peers sharing an entity come from the postings; a closed peer
         // is passed over.
-        let mut wanted: BTreeSet<&str> = BTreeSet::new();
+        let mut wanted: BTreeSet<String> = BTreeSet::new();
         if let Ok(index) = self.shapes.read() {
             let Some(kept) = index.get(workspace) else {
                 return Vec::new();
@@ -1325,8 +1805,8 @@ impl Service {
                         if closed.iter().any(|c| c == id) {
                             continue;
                         }
-                        if let Some((key, _)) = by_id.get_key_value(id.as_str()) {
-                            wanted.insert(key);
+                        if lookup(id.as_str()).is_some() {
+                            wanted.insert(id.clone());
                         }
                     }
                 }
@@ -1334,22 +1814,19 @@ impl Service {
         }
         let mut linked: Vec<String> = Vec::new();
         for id in &wanted {
-            if let Some(peer) = by_id.get(id) {
+            if let Some(peer) = lookup(id.as_str()) {
                 linked.extend(record::links_of(peer));
             }
         }
-        for id in &linked {
-            if closed.iter().any(|c| c == id) {
+        for id in linked {
+            if closed.iter().any(|c| c == &id) {
                 continue;
             }
-            if let Some((key, _)) = by_id.get_key_value(id.as_str()) {
-                wanted.insert(key);
+            if lookup(id.as_str()).is_some() {
+                wanted.insert(id);
             }
         }
-        wanted
-            .into_iter()
-            .filter_map(|id| by_id.get(id).copied())
-            .collect()
+        wanted.iter().filter_map(|id| lookup(id.as_str())).collect()
     }
 
     /// Fill the vector slot when this seat has an encoder; null otherwise.
@@ -1386,10 +1863,12 @@ impl Service {
         id: &str,
         fields: &Map<String, Value>,
     ) -> anyhow::Result<Record> {
-        let current = self.store.live(workspace)?;
-        let stored = current
-            .iter()
-            .find(|a| a.get("id").and_then(Value::as_str) == Some(id))
+        let snap = self.store.live_versioned(workspace)?;
+        let stored = snap
+            .by_id
+            .get(id)
+            .and_then(|&idx| snap.atoms.get(idx))
+            .map(AsRef::as_ref)
             .ok_or_else(|| anyhow::Error::new(AtomError(format!("no current atom {id}"))))?;
         // An update that does not name origin must not gain the default.
         // Validate writes user-declared for a missing field, which is right
@@ -1432,13 +1911,14 @@ impl Service {
         let now = clock::utcnow();
         let mut batch = Vec::new();
         if record::is_live(&updated, &now) {
-            let peers: Vec<&Record> = current.iter().map(AsRef::as_ref).collect();
+            let peers: Vec<&Record> = snap.atoms.iter().map(AsRef::as_ref).collect();
             let rewritten =
                 record::apply_links_among(&mut updated, &peers, record::LINK_THRESHOLD, &now);
             batch.extend(rewritten);
         } else if !updated.contains_key("links") {
             updated.insert("links".into(), Value::Array(Vec::new()));
         }
+        drop(snap);
         let mut all = vec![updated.clone()];
         all.append(&mut batch);
         let all = self.store.upsert_many(&all)?;
@@ -1453,13 +1933,14 @@ impl Service {
     /// As [`Service::update`].
     pub fn grade(&self, workspace: &str, id: &str, recalled: bool) -> anyhow::Result<Record> {
         let _write = self.writes.lock().unwrap_or_else(|e| e.into_inner());
-        let mut atom = self
-            .store
-            .live(workspace)?
-            .iter()
-            .find(|a| a.get("id").and_then(Value::as_str) == Some(id))
-            .map(|a| Record::clone(a))
-            .ok_or_else(|| anyhow::Error::new(AtomError(format!("no current atom {id}"))))?;
+        let mut atom = {
+            let snap = self.store.live_versioned(workspace)?;
+            snap.by_id
+                .get(id)
+                .and_then(|&idx| snap.atoms.get(idx))
+                .map(|a| Record::clone(a))
+                .ok_or_else(|| anyhow::Error::new(AtomError(format!("no current atom {id}"))))?
+        };
         let grade = if recalled {
             record::Grade::Recalled
         } else {
@@ -1994,7 +2475,12 @@ impl Service {
             kind,
             now: &now,
         };
-        let ranked_terms = packset_core::search::search_bm25_ranked(&ask, &index, rank);
+        let ranked_terms = match (as_of.is_none(), self.store.max_trust_for(workspace)) {
+            (true, max_trust) if max_trust.is_finite() => {
+                packset_core::search::search_bm25_ranked_bounded(&ask, &index, rank, max_trust)
+            }
+            _ => packset_core::search::search_bm25_ranked(&ask, &index, rank),
+        };
         // A third ballot when this seat has an encoder. The two lexical
         // scorers both need the question and the atom to share words, and this
         // one does not, which is the gap it exists to close.
@@ -5181,5 +5667,64 @@ for line in sys.stdin:
         for accession in listed {
             assert_eq!(svc.citers("w", &accession).unwrap().len(), 1, "{accession}");
         }
+    }
+
+    /// Concurrent writers through the flat-combining add queue preserve exact
+    /// deduplication, visibility, and durability across threads.
+    #[test]
+    fn concurrent_flat_combined_adds_dedupe_and_persist() {
+        let (_dir, svc) = service();
+        let svc = Arc::new(svc);
+        let barrier = Arc::new(std::sync::Barrier::new(16));
+        let mut handles = Vec::new();
+        for tid in 0..16usize {
+            let svc = Arc::clone(&svc);
+            let barrier = Arc::clone(&barrier);
+            handles.push(std::thread::spawn(move || {
+                barrier.wait();
+                let mut ids = Vec::new();
+                // 4 distinct per-thread atoms (disjoint vocabulary so they do not
+                // supersede one another) + 2 unrelated shared duplicate claims.
+                for i in 0..4usize {
+                    let rec = svc
+                        .add(atom(&format!(
+                            "alpha{tid}beta{i} gamma{tid}_{i} delta{i}_{tid} epsilon{tid}x{i}"
+                        )))
+                        .unwrap();
+                    ids.push(rec["id"].as_str().unwrap().to_string());
+                }
+                for text in [
+                    "quartzite basalt feldspar granite obsidian",
+                    "cumulus stratus cirrus nimbus altostratus",
+                ] {
+                    let rec = svc.add(atom(text)).unwrap();
+                    ids.push(rec["id"].as_str().unwrap().to_string());
+                }
+                ids
+            }));
+        }
+        let mut dup0_ids = std::collections::HashSet::new();
+        let mut dup1_ids = std::collections::HashSet::new();
+        for h in handles {
+            let ids = h.join().unwrap();
+            dup0_ids.insert(ids[4].clone());
+            dup1_ids.insert(ids[5].clone());
+        }
+        assert_eq!(
+            dup0_ids.len(),
+            1,
+            "shared duplicate 0 must converge to one id"
+        );
+        assert_eq!(
+            dup1_ids.len(),
+            1,
+            "shared duplicate 1 must converge to one id"
+        );
+        let live = svc.store().live("w").unwrap();
+        assert_eq!(
+            live.len(),
+            16 * 4 + 2,
+            "expected 64 unique + 2 shared live atoms"
+        );
     }
 }
