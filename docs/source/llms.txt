@@ -1,0 +1,17 @@
+# packset
+
+> Standing knowledge packset store with typed records and deterministic export.
+
+Repository: https://github.com/leidarljos/packset
+Documentation: https://leidarljos.github.io/packset/
+
+## Documentation
+
+- [Get started](https://leidarljos.github.io/packset/getting-started.html)
+- [How-to](https://leidarljos.github.io/packset/howto.html)
+- [Reference](https://leidarljos.github.io/packset/reference.html)
+- [Explanation](https://leidarljos.github.io/packset/explanation.html)
+
+## Optional
+
+- [Full technical overview](https://leidarljos.github.io/packset/llms-full.txt)
