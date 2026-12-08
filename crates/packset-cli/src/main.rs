@@ -1687,6 +1687,14 @@ fn accessions(given: Option<&str>, capnp: bool) -> anyhow::Result<()> {
 mod tests {
     use super::{parse, spec, verb_usage, Args, Parsed};
 
+    #[allow(dead_code)]
+    mod support {
+        include!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../test_support/harness.rs"
+        ));
+    }
+
     fn strings(args: &[&str]) -> Vec<String> {
         args.iter().map(|s| s.to_string()).collect()
     }
@@ -2035,7 +2043,9 @@ mod tests {
         let home = dir.path();
         let log = home.join("log");
         std::fs::write(&log, "the home is already open by pid 4\n").unwrap();
-        let listener = std::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0)).unwrap();
+        // Reserve below the ephemeral range so another parallel test's
+        // `bind(0)` cannot reclaim `other` right after `drop(listener)`.
+        let listener = support::bind();
         let other = listener.local_addr().unwrap().port();
         std::fs::write(home.join("port"), format!("{other}\n")).unwrap();
         let asked = if other == 1 { 2 } else { other - 1 };
