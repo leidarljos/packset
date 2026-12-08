@@ -4,6 +4,13 @@ Versions follow semver at 0.x: a minor bump is a feature, a patch is a fix.
 
 <!-- towncrier release notes start -->
 
+## 0.19.0 (2026-12-08)
+
+### Features
+
+- Adopt Cap'n Proto wire and IPC framing, add WAND/Block-Max retrieval, incremental DPP, FSRS-6 decay, DBSF/convex fusion, PPR activation, submodular packing, and daemon `--no-embed`/port-file fixes.
+
+
 ## 0.18.3 (2026-11-18)
 
 - A release tag builds packset, packsetd, packset-mcp and packset-embed.

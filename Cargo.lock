@@ -2969,7 +2969,7 @@ dependencies = [
 
 [[package]]
 name = "packset"
-version = "0.18.3"
+version = "0.19.0"
 dependencies = [
  "anyhow",
  "capnp",
@@ -2989,7 +2989,7 @@ dependencies = [
 
 [[package]]
 name = "packset-client"
-version = "0.18.3"
+version = "0.19.0"
 dependencies = [
  "capnp",
  "libc",
@@ -3002,7 +3002,7 @@ dependencies = [
 
 [[package]]
 name = "packset-core"
-version = "0.18.3"
+version = "0.19.0"
 dependencies = [
  "capnp",
  "criterion",
@@ -3015,7 +3015,7 @@ dependencies = [
 
 [[package]]
 name = "packset-daemon"
-version = "0.18.3"
+version = "0.19.0"
 dependencies = [
  "anyhow",
  "capnp",
@@ -3032,7 +3032,7 @@ dependencies = [
 
 [[package]]
 name = "packset-embed"
-version = "0.18.3"
+version = "0.19.0"
 dependencies = [
  "anyhow",
  "capnp",
@@ -3045,7 +3045,7 @@ dependencies = [
 
 [[package]]
 name = "packset-milli"
-version = "0.18.3"
+version = "0.19.0"
 dependencies = [
  "anyhow",
  "milli",
