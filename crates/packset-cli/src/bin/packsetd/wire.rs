@@ -58,6 +58,10 @@ pub struct Request {
     pub target: String,
     /// The `Authorization` header, when the client sent one.
     pub authorization: Option<String>,
+    /// The `Content-Type` header, when the client sent one.
+    pub content_type: Option<String>,
+    /// The `Accept` header, when the client sent one.
+    pub accept: Option<String>,
     /// When the client needs an answer, as unix milliseconds. Past this
     /// the request is not run. Absent when the client did not say.
     pub deadline_ms: Option<u64>,
@@ -98,6 +102,17 @@ impl Response {
             code,
             content_type: "application/json",
             body: body.into_bytes(),
+            retry_after: None,
+            stream: None,
+        }
+    }
+
+    #[must_use]
+    pub fn capnp(code: u16, body: Vec<u8>) -> Self {
+        Self {
+            code,
+            content_type: packset_core::wire::CAPNP_CONTENT_TYPE,
+            body,
             retry_after: None,
             stream: None,
         }
@@ -629,7 +644,10 @@ fn write_response(
     if response.stream.is_some() {
         return write_chunked(stream, response, extra);
     }
-    let mut head = format!(
+    let mut head = String::with_capacity(128);
+    use std::fmt::Write as _;
+    let _ = write!(
+        head,
         "HTTP/1.1 {} {}\r\nContent-Type: {}\r\nContent-Length: {}\r\nConnection: close\r\n",
         response.code,
         reason(response.code),
@@ -646,10 +664,35 @@ fn write_response(
         head.push_str(&format!("Retry-After: {secs}\r\n"));
     }
     head.push_str("\r\n");
-    // The head and the body stay apart. Joining them kept a second copy of
-    // a listing until the write finished.
-    stream.write_all(head.as_bytes())?;
-    stream.write_all(&response.body)?;
+    // Write header and body with scatter-gather I/O to avoid copying large bodies.
+    let head_bytes = head.as_bytes();
+    let mut h_off = 0usize;
+    let mut b_off = 0usize;
+    while h_off < head_bytes.len() || b_off < response.body.len() {
+        let mut slices = [io::IoSlice::new(&[]), io::IoSlice::new(&[])];
+        let mut count = 0usize;
+        if h_off < head_bytes.len() {
+            slices[count] = io::IoSlice::new(&head_bytes[h_off..]);
+            count += 1;
+        }
+        if b_off < response.body.len() {
+            slices[count] = io::IoSlice::new(&response.body[b_off..]);
+            count += 1;
+        }
+        let n = match stream.write_vectored(&slices[..count]) {
+            Ok(0) => return Err(io::Error::from(io::ErrorKind::WriteZero)),
+            Ok(n) => n,
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(e),
+        };
+        let head_left = head_bytes.len() - h_off;
+        if n <= head_left {
+            h_off += n;
+        } else {
+            h_off = head_bytes.len();
+            b_off += n - head_left;
+        }
+    }
     stream.flush()
 }
 
@@ -813,6 +856,8 @@ fn read_request(stream: &TcpStream) -> Result<Request, ReadError> {
     let mut chunked = false;
     let mut expect_continue = false;
     let mut authorization = None;
+    let mut content_type = None;
+    let mut accept = None;
     let mut deadline_ms = None;
     loop {
         line.clear();
@@ -854,6 +899,10 @@ fn read_request(stream: &TcpStream) -> Result<Request, ReadError> {
             expect_continue = true;
         } else if name.eq_ignore_ascii_case("authorization") {
             authorization = Some(value.to_string());
+        } else if name.eq_ignore_ascii_case("content-type") {
+            content_type = Some(value.to_string());
+        } else if name.eq_ignore_ascii_case("accept") {
+            accept = Some(value.to_string());
         } else if name.eq_ignore_ascii_case("x-packset-deadline") && deadline_ms.is_none() {
             deadline_ms = value.parse().ok();
         }
@@ -885,6 +934,8 @@ fn read_request(stream: &TcpStream) -> Result<Request, ReadError> {
         method: Method::parse(method),
         target: target.to_string(),
         authorization,
+        content_type,
+        accept,
         deadline_ms,
         body,
     })
@@ -932,7 +983,7 @@ fn read_chunked(reader: &mut BufReader<Deadline<'_>>) -> Result<Vec<u8>, ReadErr
         if size == 0 {
             break;
         }
-        if body.len() + size > MAX_BODY {
+        if body.len().saturating_add(size) > MAX_BODY {
             return Err(ReadError::Refuse(
                 413,
                 "the body is larger than packsetd reads",

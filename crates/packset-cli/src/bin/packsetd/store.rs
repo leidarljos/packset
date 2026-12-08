@@ -5,7 +5,7 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs::{self, File};
 use std::path::Path;
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 
 use heed::types::Bytes;
@@ -225,6 +225,9 @@ struct Snapshot {
     generation: u64,
     stored: Vec<Arc<Record>>,
     shown: Live,
+    by_id: Arc<HashMap<String, usize>>,
+    max_trust: f64,
+    last_used: AtomicU64,
     dangling: HashSet<String>,
     vectors: Arc<HashMap<String, Arc<[f32]>>>,
     /// Empty. An answer that needs the stored numbers reads that one
@@ -242,6 +245,8 @@ pub type Live = Arc<Vec<Arc<Record>>>;
 /// it ran. The vectors here are the ones lifted out of these records.
 pub struct LiveSnapshot {
     pub atoms: Live,
+    pub by_id: Arc<HashMap<String, usize>>,
+    pub max_trust: f64,
     pub vectors: Arc<HashMap<String, Arc<[f32]>>>,
     /// Empty. [`Store::embedding_numbers`] reads the one record an answer
     /// is about. The map stays so a caller compiled against it still builds.
@@ -253,12 +258,13 @@ pub struct LiveSnapshot {
     pub installed: bool,
 }
 
-/// Clears the writing flag when the publish lock is dropped.
-struct Writing<'a>(&'a AtomicBool);
+/// Tracks active writers holding [`Store::publish`] and decrements the
+/// count when dropped.
+struct Writing<'a>(&'a AtomicUsize);
 
 impl Drop for Writing<'_> {
     fn drop(&mut self) {
-        self.0.store(false, Ordering::Release);
+        self.0.fetch_sub(1, Ordering::AcqRel);
     }
 }
 
@@ -642,9 +648,9 @@ pub struct Store {
     /// `Arc` and does not take that writer's lock, so the write in
     /// progress serves the set already published.
     live: RwLock<HashMap<String, Snapshot>>,
-    /// Set for as long as a writer holds [`Self::publish`], so a reader
-    /// can serve the published set instead of waiting on the lock.
-    writing: AtomicBool,
+    /// Non-zero for as long as a writer holds or awaits [`Self::publish`], so
+    /// a reader can serve the published set instead of waiting on the lock.
+    writing: AtomicUsize,
     /// The inverted index over one workspace's live atoms, per generation,
     /// kept beside the snapshot its ordinals index.
     terms: RwLock<HashMap<String, Searchable>>,
@@ -757,7 +763,7 @@ impl Store {
             publish: RwLock::new(()),
             last_release: AtomicU64::new(0),
             live: RwLock::new(HashMap::new()),
-            writing: AtomicBool::new(false),
+            writing: AtomicUsize::new(0),
             terms: RwLock::new(HashMap::new()),
             terms_build: Mutex::new(()),
             counts: RwLock::new(HashMap::new()),
@@ -1127,7 +1133,11 @@ impl Store {
     ///
     /// The clock is an argument so a test can place two writes in one
     /// millisecond. The index follows the text either way.
-    fn upsert_many_at(&self, atoms: &[Record], now: &str) -> anyhow::Result<Vec<Record>> {
+    pub(crate) fn upsert_many_at(
+        &self,
+        atoms: &[Record],
+        now: &str,
+    ) -> anyhow::Result<Vec<Record>> {
         // Held until the snapshot is published. A reader that arrives while
         // this is held serves the snapshot already swapped in, and does not
         // take the lock. The flag is cleared after the lock, so the next
@@ -1171,7 +1181,7 @@ impl Store {
                     // what is stored.
                     keep_stored_embedding(&mut payload, stored.as_ref());
                 }
-                let blob = serde_json::to_vec(&Value::Object(payload.clone()))?;
+                let blob = serde_json::to_vec(&payload)?;
                 self.db.put(wtxn, &key, &blob)?;
                 if buried {
                     self.db.put(wtxn, &tombstone_key(&key), b"")?;
@@ -1187,6 +1197,23 @@ impl Store {
         let generation = self.generation.fetch_add(1, Ordering::AcqRel) + 1;
         self.patch_live(&written, generation);
         Ok(written)
+    }
+
+    /// Current store generation.
+    #[must_use]
+    pub fn generation(&self) -> u64 {
+        self.generation.load(Ordering::Acquire)
+    }
+
+    /// Cached upper bound on `rank_trust` for `workspace`, or `f64::INFINITY`
+    /// when the workspace is not cached.
+    #[must_use]
+    pub fn max_trust_for(&self, workspace: &str) -> f64 {
+        self.live
+            .read()
+            .ok()
+            .and_then(|cache| cache.get(workspace).map(|snap| snap.max_trust))
+            .unwrap_or(f64::INFINITY)
     }
 
     /// Fold a committed write into the cached snapshot instead of dropping it.
@@ -1205,9 +1232,11 @@ impl Store {
                 continue;
             }
             let mut touched = false;
+            let mut removed_any = false;
             let mut lean_written = Vec::new();
             {
                 let vectors = Arc::make_mut(&mut snap.vectors);
+                let by_id = Arc::make_mut(&mut snap.by_id);
                 for Parked {
                     lean: item,
                     vector,
@@ -1231,17 +1260,35 @@ impl Store {
                         None => {}
                     }
                     let visible = shown_at(item, &now);
-                    let at = snap
-                        .stored
-                        .iter()
-                        .position(|a| a.get("id").and_then(Value::as_str) == Some(id));
+                    let at = by_id.get(id).copied();
                     match (at, visible) {
-                        (Some(i), true) => snap.stored[i] = Arc::new(item.clone()),
+                        (Some(i), true) => {
+                            let t = record::rank_trust(item, 1.0);
+                            if t > snap.max_trust {
+                                snap.max_trust = t;
+                            }
+                            snap.stored[i] = Arc::new(item.clone());
+                        }
                         (Some(i), false) => {
                             snap.stored.remove(i);
+                            by_id.remove(id);
+                            for idx in by_id.values_mut() {
+                                if *idx > i {
+                                    *idx -= 1;
+                                }
+                            }
                             vectors.remove(id);
+                            removed_any = true;
                         }
-                        (None, true) => snap.stored.push(Arc::new(item.clone())),
+                        (None, true) => {
+                            let idx = snap.stored.len();
+                            let t = record::rank_trust(item, 1.0);
+                            if t > snap.max_trust {
+                                snap.max_trust = t;
+                            }
+                            snap.stored.push(Arc::new(item.clone()));
+                            by_id.insert(id.to_string(), idx);
+                        }
                         (None, false) => {
                             vectors.remove(id);
                         }
@@ -1249,17 +1296,27 @@ impl Store {
                     lean_written.push(item.clone());
                 }
             }
+            if removed_any {
+                snap.max_trust = snap
+                    .stored
+                    .iter()
+                    .map(|a| record::rank_trust(a, 1.0))
+                    .fold(1.0_f64, f64::max);
+            }
             snap.generation = generation;
             patch_shown(
                 &mut snap.shown,
                 &snap.stored,
+                &snap.by_id,
                 &lean_written,
                 &now,
                 &mut snap.dangling,
             );
             if touched {
                 keep = workspace.clone();
-                self.note_cached(workspace);
+                let tick = self.cache_clock.fetch_add(1, Ordering::Relaxed);
+                snap.last_used.store(tick, Ordering::Relaxed);
+                self.note_cached_at(workspace, tick);
             }
         }
         if !keep.is_empty() {
@@ -1270,6 +1327,10 @@ impl Store {
     /// Remember that `workspace` was just used.
     fn note_cached(&self, workspace: &str) {
         let tick = self.cache_clock.fetch_add(1, Ordering::Relaxed);
+        self.note_cached_at(workspace, tick);
+    }
+
+    fn note_cached_at(&self, workspace: &str, tick: u64) {
         if let Ok(mut used) = self.cache_used.lock() {
             if let Some(slot) = used.get_mut(workspace) {
                 *slot = tick;
@@ -1310,10 +1371,14 @@ impl Store {
                     Err(poisoned) => poisoned.into_inner(),
                 };
                 cache
-                    .keys()
-                    .filter(|name| name.as_str() != keep)
-                    .min_by_key(|name| used.get(*name).copied().unwrap_or(0))
-                    .cloned()
+                    .iter()
+                    .filter(|(name, _)| name.as_str() != keep)
+                    .min_by_key(|(name, snap)| {
+                        let from_snap = snap.last_used.load(Ordering::Relaxed);
+                        let from_map = used.get(*name).copied().unwrap_or(0);
+                        from_snap.max(from_map)
+                    })
+                    .map(|(name, _)| name.clone())
             };
             let Some(name) = coldest else {
                 break;
@@ -1803,9 +1868,9 @@ impl Store {
     }
 
     /// Remember that a writer holds [`Self::publish`]. Dropped after the
-    /// lock, so a reader observes the flag for the whole hold.
+    /// lock, so a reader observes the count for the whole hold.
     fn mark_writing(&self) -> Writing<'_> {
-        self.writing.store(true, Ordering::Release);
+        self.writing.fetch_add(1, Ordering::AcqRel);
         Writing(&self.writing)
     }
 
@@ -1821,9 +1886,12 @@ impl Store {
         if found.generation != generation {
             return None;
         }
-        self.note_cached(workspace);
+        let tick = self.cache_clock.fetch_add(1, Ordering::Relaxed);
+        found.last_used.store(tick, Ordering::Relaxed);
         Some(LiveSnapshot {
             atoms: Arc::clone(&found.shown),
+            by_id: Arc::clone(&found.by_id),
+            max_trust: found.max_trust,
             vectors: Arc::clone(&found.vectors),
             originals: Arc::clone(&found.originals),
             generation,
@@ -1836,29 +1904,16 @@ impl Store {
     fn published_live(&self, workspace: &str) -> Option<LiveSnapshot> {
         let cache = self.live.read().unwrap_or_else(|e| e.into_inner());
         let found = cache.get(workspace)?;
-        self.note_cached(workspace);
+        let tick = self.cache_clock.fetch_add(1, Ordering::Relaxed);
+        found.last_used.store(tick, Ordering::Relaxed);
         Some(LiveSnapshot {
             atoms: Arc::clone(&found.shown),
+            by_id: Arc::clone(&found.by_id),
+            max_trust: found.max_trust,
             vectors: Arc::clone(&found.vectors),
             originals: Arc::clone(&found.originals),
             generation: found.generation,
             installed: true,
-        })
-    }
-
-    /// Scan `workspace` without waiting on a writer and without installing
-    /// the result. LMDB readers do not block on the writer's transaction.
-    fn scan_live_unpinned(&self, workspace: &str) -> anyhow::Result<LiveSnapshot> {
-        let generation = self.generation.load(Ordering::Acquire);
-        let now = packset_core::clock::utcnow();
-        let (stored, vectors) = self.load_kept(workspace, |atom| shown_at(atom, &now))?;
-        let (shown, _dangling) = shown_from(&stored);
-        Ok(LiveSnapshot {
-            atoms: Arc::new(shown),
-            vectors: Arc::new(vectors),
-            originals: Arc::new(HashMap::new()),
-            generation,
-            installed: false,
         })
     }
 
@@ -1879,13 +1934,15 @@ impl Store {
         }
         // A writer holds the publish lock across its commit. Waiting for
         // that lock is how a burst of readers used to stall behind one
-        // remember. Serve the set the writer last swapped in, or scan
-        // without installing, and do not take the lock.
-        if self.writing.load(Ordering::Acquire) {
-            if let Some(found) = self.published_live(workspace) {
-                return Ok(found);
-            }
-            return self.scan_live_unpinned(workspace);
+        // remember. Serve the set the writer last swapped in without taking
+        // the lock; a cold workspace with nothing published yet falls through
+        // to `rebuild_live` so an unpinned scan cannot observe a commit ahead
+        // of a snapshot another reader is installing.
+        if let Some(found) = (self.writing.load(Ordering::Acquire) > 0)
+            .then(|| self.published_live(workspace))
+            .flatten()
+        {
+            return Ok(found);
         }
         self.rebuild_live(workspace)
     }
@@ -1913,8 +1970,10 @@ impl Store {
             // atom it returns.
             let now = packset_core::clock::utcnow();
             let (stored, vectors) = self.load_kept(workspace, |atom| shown_at(atom, &now))?;
+            let (by_id, max_trust) = index_stored(&stored);
             let (shown, dangling) = shown_from(&stored);
             let shared = Arc::new(shown);
+            let by_id = Arc::new(by_id);
             let vectors = Arc::new(vectors);
             let originals = Arc::new(HashMap::new());
             let mut cache = self.live.write().unwrap_or_else(|e| e.into_inner());
@@ -1924,9 +1983,13 @@ impl Store {
             // handed out.
             if let Some(found) = cache.get(workspace) {
                 if found.generation == generation {
-                    self.note_cached(workspace);
+                    // Lock-free LRU tick on the hot read path; avoids locking `cache_used`.
+                    let tick = self.cache_clock.fetch_add(1, Ordering::Relaxed);
+                    found.last_used.store(tick, Ordering::Relaxed);
                     return Ok(LiveSnapshot {
                         atoms: Arc::clone(&found.shown),
+                        by_id: Arc::clone(&found.by_id),
+                        max_trust: found.max_trust,
                         vectors: Arc::clone(&found.vectors),
                         originals: Arc::clone(&found.originals),
                         generation,
@@ -1934,21 +1997,27 @@ impl Store {
                     });
                 }
             }
+            let tick = self.cache_clock.fetch_add(1, Ordering::Relaxed);
             cache.insert(
                 workspace.to_string(),
                 Snapshot {
                     generation,
                     stored,
                     shown: Arc::clone(&shared),
+                    by_id: Arc::clone(&by_id),
+                    max_trust,
+                    last_used: AtomicU64::new(tick),
                     dangling,
                     vectors: Arc::clone(&vectors),
                     originals: Arc::clone(&originals),
                 },
             );
-            self.note_cached(workspace);
+            self.note_cached_at(workspace, tick);
             self.evict_cached(&mut cache, workspace);
             LiveSnapshot {
                 atoms: shared,
+                by_id,
+                max_trust,
                 vectors,
                 originals,
                 generation,
@@ -2286,6 +2355,22 @@ fn shown_at(atom: &Record, now: &str) -> bool {
         && (record::is_live(atom, now) || record::is_due(atom, now))
 }
 
+/// Build an id-to-index map and the maximum `rank_trust` over `stored`.
+fn index_stored(stored: &[Arc<Record>]) -> (HashMap<String, usize>, f64) {
+    let mut by_id = HashMap::with_capacity(stored.len());
+    let mut max_trust = 1.0_f64;
+    for (idx, atom) in stored.iter().enumerate() {
+        let t = record::rank_trust(atom, 1.0);
+        if t > max_trust {
+            max_trust = t;
+        }
+        if let Some(id) = atom.get("id").and_then(Value::as_str) {
+            by_id.insert(id.to_string(), idx);
+        }
+    }
+    (by_id, max_trust)
+}
+
 /// The shown copy of a stored set, links cut to live ids, and the ids the
 /// cuts named: the targets a later arrival may restore.
 fn shown_from(stored: &[Arc<Record>]) -> (Vec<Arc<Record>>, HashSet<String>) {
@@ -2324,37 +2409,43 @@ fn shown_from(stored: &[Arc<Record>]) -> (Vec<Arc<Record>>, HashSet<String>) {
 fn patch_shown(
     shown: &mut Live,
     stored: &[Arc<Record>],
+    by_id: &HashMap<String, usize>,
     written: &[Record],
     now: &str,
     dangling: &mut HashSet<String>,
 ) {
-    let live: HashSet<&str> = stored
-        .iter()
-        .filter_map(|a| a.get("id").and_then(Value::as_str))
-        .collect();
     let out = Arc::make_mut(shown);
     let mut moved: Vec<String> = Vec::new();
     for record in written {
         let Some(id) = record.get("id").and_then(Value::as_str) else {
             continue;
         };
-        let at = out
-            .iter()
-            .position(|a| a.get("id").and_then(Value::as_str) == Some(id));
-        if live.contains(id) && shown_at(record, now) {
+        if let Some(&idx) = by_id.get(id).filter(|_| shown_at(record, now)) {
             let mut copy = record.clone();
-            dangling.extend(cut_links(&mut copy, &live));
-            match at {
-                Some(i) => out[i] = Arc::new(copy),
-                None => {
-                    out.push(Arc::new(copy));
-                    if dangling.remove(id) {
-                        moved.push(id.to_string());
-                    }
+            dangling.extend(cut_links_map(&mut copy, by_id));
+            if idx < out.len() && out[idx].get("id").and_then(Value::as_str) == Some(id) {
+                out[idx] = Arc::new(copy);
+            } else if idx == out.len() {
+                out.push(Arc::new(copy));
+                if dangling.remove(id) {
+                    moved.push(id.to_string());
+                }
+            } else if let Some(pos) = out
+                .iter()
+                .position(|a| a.get("id").and_then(Value::as_str) == Some(id))
+            {
+                out[pos] = Arc::new(copy);
+            } else {
+                out.push(Arc::new(copy));
+                if dangling.remove(id) {
+                    moved.push(id.to_string());
                 }
             }
         } else {
-            if let Some(i) = at {
+            if let Some(i) = out
+                .iter()
+                .position(|a| a.get("id").and_then(Value::as_str) == Some(id))
+            {
                 out.remove(i);
             }
             dangling.insert(id.to_string());
@@ -2364,7 +2455,7 @@ fn patch_shown(
     if moved.is_empty() {
         return;
     }
-    for atom in stored {
+    for (idx, atom) in stored.iter().enumerate() {
         let names_moved = atom
             .get("links")
             .and_then(Value::as_array)
@@ -2379,15 +2470,43 @@ fn patch_shown(
         let Some(id) = atom.get("id").and_then(Value::as_str) else {
             continue;
         };
-        if let Some(i) = out
-            .iter()
-            .position(|a| a.get("id").and_then(Value::as_str) == Some(id))
-        {
+        let pos = if idx < out.len() && out[idx].get("id").and_then(Value::as_str) == Some(id) {
+            Some(idx)
+        } else {
+            out.iter()
+                .position(|a| a.get("id").and_then(Value::as_str) == Some(id))
+        };
+        if let Some(i) = pos {
             let mut copy = Record::clone(atom);
-            dangling.extend(cut_links(&mut copy, &live));
+            dangling.extend(cut_links_map(&mut copy, by_id));
             out[i] = Arc::new(copy);
         }
     }
+}
+
+fn cut_links_map(atom: &mut Record, live: &HashMap<String, usize>) -> Vec<String> {
+    let mut cut = Vec::new();
+    let kept: Vec<Value> = atom
+        .get("links")
+        .and_then(Value::as_array)
+        .map(|items| {
+            items
+                .iter()
+                .filter(|item| {
+                    let id = record::value_text(item);
+                    if live.contains_key(id.as_str()) {
+                        true
+                    } else {
+                        cut.push(id);
+                        false
+                    }
+                })
+                .cloned()
+                .collect()
+        })
+        .unwrap_or_default();
+    atom.insert("links".into(), Value::Array(kept));
+    cut
 }
 
 /// Keep only the links that name a live id; the ids of the links cut are
@@ -2516,8 +2635,6 @@ fn park(record: &Record) -> Parked {
     }
 }
 
-/// Put the embedding stored for `atom` back, read from the database.
-/// One record. An atom with no vector is left as it is.
 /// Put the snapshot's floats back on `atom`. Same read as the record, so a
 /// listing does not look the vector up again and miss it.
 pub(crate) fn put_snapshot_embedding(atom: &mut Record, vectors: &HashMap<String, Arc<[f32]>>) {
@@ -2752,15 +2869,19 @@ fn take_lock(path: &Path) -> anyhow::Result<HomeLock> {
         .append(true)
         .open(path)
         .map_err(|err| explain_home(path, &err))?;
-    // SAFETY: a libc call on a fd this function owns.
-    let taken = unsafe { flock(file.as_raw_fd(), LOCK_EX | LOCK_NB) };
-    if taken != 0 {
-        // Drop this description before looking. The holder is the process
-        // that still has the file open.
-        drop(file);
-        return Err(lock_held(path));
+    loop {
+        // SAFETY: a libc call on a fd this function owns.
+        let taken = unsafe { flock(file.as_raw_fd(), LOCK_EX | LOCK_NB) };
+        if taken == 0 {
+            return Ok(HomeLock(file));
+        }
+        if std::io::Error::last_os_error().kind() != std::io::ErrorKind::Interrupted {
+            // Drop this description before looking. The holder is the process
+            // that still has the file open.
+            drop(file);
+            return Err(lock_held(path));
+        }
     }
-    Ok(HomeLock(file))
 }
 
 /// Why `path` could not be the pack home, and the next command.

@@ -316,31 +316,46 @@ fn handle(
     if request.method == Method::Get && path == "/health" {
         return wire::Response::text(200, "packsetd ok");
     }
-    if let Some(refusal) = refuse_unauthorized(token, request) {
+    let wants_capnp = packset_core::wire::is_capnp_media(request.accept.as_deref());
+    if let Some(refusal) = refuse_unauthorized(token, request, path, wants_capnp) {
         return refusal;
     }
     let body = if matches!(request.method, Method::Post | Method::Put) {
-        match read_json(&request.body) {
+        let parsed = if packset_core::wire::is_capnp_media(request.content_type.as_deref()) {
+            packset_core::wire::decode_http_request_map(&request.body)
+        } else {
+            read_json(&request.body)
+        };
+        match parsed {
             Ok(map) => map,
-            Err(message) => return encode(Answer::err(400, message)),
+            Err(message) => return encode(Answer::err(400, message), path, wants_capnp),
         }
     } else {
         Map::new()
     };
     let answer = route(service, panel, &request.method, path, &query, &body);
-    encode(answer)
+    encode(answer, path, wants_capnp)
 }
 
 /// A 401 for a request without the writer's token; `None` lets it through.
-fn refuse_unauthorized(token: Option<&str>, request: &wire::Request) -> Option<wire::Response> {
+fn refuse_unauthorized(
+    token: Option<&str>,
+    request: &wire::Request,
+    path: &str,
+    wants_capnp: bool,
+) -> Option<wire::Response> {
     let token = token?;
     if crate::auth::admits(request.authorization.as_deref(), token) {
         return None;
     }
-    Some(encode(Answer::err(
-        401,
-        "packsetd answers its owner only: send the token in the pack home's `token` file as `Authorization: Bearer TOKEN`",
-    )))
+    Some(encode(
+        Answer::err(
+            401,
+            "packsetd answers its owner only: send the token in the pack home's `token` file as `Authorization: Bearer TOKEN`",
+        ),
+        path,
+        wants_capnp,
+    ))
 }
 
 fn route(
@@ -604,7 +619,17 @@ fn route(
                     .get("as")
                     .map(String::as_str)
                     .filter(|s| !s.trim().is_empty());
-                answer(service.activate_as(&workspace, &q, limit, panel, fire, lens))
+                let use_ppr = match query.get("mode").map(|s| s.trim()) {
+                    None | Some("" | "spread") => false,
+                    Some("ppr") => true,
+                    Some(other) => {
+                        return Answer::err(
+                            400,
+                            format!("unknown activation mode `{other}` (expected spread or ppr)"),
+                        );
+                    }
+                };
+                answer(service.activate_as_mode(&workspace, &q, limit, panel, fire, lens, use_ppr))
             }
         },
         (Method::Get, "/v1/search") => match required(query, "workspace") {
@@ -1106,9 +1131,32 @@ fn percent_decode(raw: &str) -> String {
     String::from_utf8_lossy(&out).into_owned()
 }
 
-fn encode(mut answer: Answer) -> wire::Response {
+fn encode(mut answer: Answer, path: &str, wants_capnp: bool) -> wire::Response {
     let extra = answer.extra.take();
     let retry_after = extra.as_ref().and_then(|extra| extra.retry_after);
+    if wants_capnp {
+        let payload = if let Some(mut stream) = extra.and_then(|extra| extra.stream) {
+            let mut raw = Vec::new();
+            if stream(&mut raw).is_ok() {
+                serde_json::from_slice::<Value>(&raw).unwrap_or(answer.body)
+            } else {
+                answer.body
+            }
+        } else if let Some(raw) = answer.raw.take() {
+            serde_json::from_slice::<Value>(&raw).unwrap_or(answer.body)
+        } else {
+            answer.body
+        };
+        if let Ok(bytes) = packset_core::wire::encode_http_envelope(answer.code, path, &payload) {
+            let mut response = wire::Response::capnp(answer.code, bytes);
+            response.retry_after = retry_after;
+            return response;
+        }
+        let body = serde_json::to_string(&payload).unwrap_or_else(|_| "{}".into());
+        let mut response = wire::Response::json(answer.code, body);
+        response.retry_after = retry_after;
+        return response;
+    }
     if let Some(stream) = extra.and_then(|extra| extra.stream) {
         return wire::Response {
             code: answer.code,
@@ -1720,8 +1768,10 @@ mod tests {
         assert!(added.body.get("embedding").is_none());
         let id = added.body["id"].as_str().unwrap().to_string();
         assert!(
-            svc.store().live("w").unwrap()[0]
-                .as_ref()
+            svc.store()
+                .get("w", &id)
+                .unwrap()
+                .unwrap()
                 .contains_key("embedding"),
             "the store keeps it"
         );

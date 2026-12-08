@@ -26,6 +26,7 @@ path = "../packset-cli/src/bin/packsetd/lib.rs"
 
 [dependencies]
 anyhow.workspace = true
+capnp.workspace = true
 # Parent death on Linux asks the kernel for a signal. The same source is
 # built into the `packset` binary, which already depends on libc.
 libc = "0.2"

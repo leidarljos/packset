@@ -5,6 +5,7 @@
 //! the text, never the store. The writer starts the child when it binds
 //! its listener ([`warm_at_listen`]), so the first search is not the load.
 
+use std::collections::HashMap;
 use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStderr, ChildStdin, Command, Stdio};
@@ -12,8 +13,11 @@ use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, Ordering};
 use std::sync::mpsc::sync_channel;
 use std::sync::{Condvar, Mutex, OnceLock};
 use std::thread::JoinHandle;
-use std::time::Duration;
+use std::time::{Duration, SystemTime};
 
+use packset_core::wire::{
+    read_embed_response, write_embed_request, EmbedReq, EmbedReqPayload, EmbedRespPayload,
+};
 use serde_json::{json, Value};
 
 /// Environment variables naming the encoder.
@@ -161,14 +165,102 @@ const ENCODER_STDERR_LINES: usize = 8;
 /// The cap stops one endless line from growing the note.
 const ENCODER_STDERR_BYTES: usize = 1024;
 
-/// A running encoder: one child, one line in, one line out.
+/// A running encoder: one child, Cap'n Proto binary frames or JSON lines.
 struct Encoder {
+    path: PathBuf,
     child: Child,
     stdin: ChildStdin,
     stdout: BufReader<std::process::ChildStdout>,
+    capnp: bool,
     /// First lines of stderr, joined once the child has exited.
     /// `None` for a child this process did not spawn, or after the join.
     stderr_thread: Option<JoinHandle<String>>,
+}
+
+type ProbeKey = (PathBuf, Option<SystemTime>, u64);
+
+fn probe_cache() -> &'static Mutex<HashMap<ProbeKey, bool>> {
+    static CACHE: OnceLock<Mutex<HashMap<ProbeKey, bool>>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+/// How long `--capnp-probe` is allowed to run before we assume the encoder is
+/// an older binary or wrapper that ignores unknown flags and starts loading.
+const CAPNP_PROBE_TIMEOUT: Duration = Duration::from_millis(500);
+
+fn run_capnp_probe(binary: &Path) -> bool {
+    let mut child = match Command::new(binary)
+        .arg("--capnp-probe")
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+    {
+        Ok(child) => child,
+        Err(_) => return false,
+    };
+    let deadline = std::time::Instant::now() + CAPNP_PROBE_TIMEOUT;
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) => {
+                if !status.success() {
+                    return false;
+                }
+                let mut buf = String::new();
+                if let Some(stdout) = child.stdout.take() {
+                    use std::io::Read as _;
+                    let _ = stdout.take(64).read_to_string(&mut buf);
+                }
+                return buf.trim() == "capnp";
+            }
+            Ok(None) => {
+                if std::time::Instant::now() >= deadline {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return false;
+                }
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            Err(_) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return false;
+            }
+        }
+    }
+}
+
+/// Whether `binary` speaks binary Cap'n Proto framing (`--capnp`).
+///
+/// Controlled by `PACKSET_EMBED_WIRE=capnp|json`; otherwise probed once per
+/// binary `(path, mtime, len)` via `--capnp-probe` with closed stdin and a
+/// short deadline so an older or custom wrapper never stalls startup.
+fn supports_capnp(binary: &Path) -> bool {
+    if let Ok(raw) = std::env::var("PACKSET_EMBED_WIRE") {
+        let mode = raw.trim();
+        if mode.eq_ignore_ascii_case("json") {
+            return false;
+        }
+        if mode.eq_ignore_ascii_case("capnp") {
+            return true;
+        }
+    }
+    let meta = std::fs::metadata(binary).ok();
+    let key: ProbeKey = (
+        binary.to_path_buf(),
+        meta.as_ref().and_then(|m| m.modified().ok()),
+        meta.as_ref().map_or(0, std::fs::Metadata::len),
+    );
+    if let Ok(cache) = probe_cache().lock() {
+        if let Some(&answer) = cache.get(&key) {
+            return answer;
+        }
+    }
+    let supported = run_capnp_probe(binary);
+    if let Ok(mut cache) = probe_cache().lock() {
+        cache.insert(key, supported);
+    }
+    supported
 }
 
 /// First lines of `pipe`, then read the rest so a chatty child cannot fill
@@ -198,8 +290,13 @@ fn collect_stderr(pipe: ChildStderr) -> String {
 }
 
 fn spawn(binary: &Path, args: &[&str]) -> Option<Encoder> {
-    let mut child = Command::new(binary)
-        .args(args)
+    let capnp = supports_capnp(binary);
+    let mut cmd = Command::new(binary);
+    cmd.args(args);
+    if capnp {
+        cmd.arg("--capnp");
+    }
+    let mut child = cmd
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -208,24 +305,43 @@ fn spawn(binary: &Path, args: &[&str]) -> Option<Encoder> {
     let stdin = child.stdin.take()?;
     let stdout = child.stdout.take()?;
     let stderr = child.stderr.take()?;
-    let mut running = Encoder::from_child_io(child, stdin, stdout);
+    let mut running = Encoder::from_child_io_mode(child, stdin, stdout, capnp);
+    running.path = binary.to_path_buf();
     running.stderr_thread = Some(std::thread::spawn(move || collect_stderr(stderr)));
     Some(running)
 }
 
 impl Encoder {
+    #[cfg(test)]
     fn from_child_io(child: Child, stdin: ChildStdin, stdout: std::process::ChildStdout) -> Self {
+        Self::from_child_io_mode(child, stdin, stdout, false)
+    }
+
+    fn from_child_io_mode(
+        child: Child,
+        stdin: ChildStdin,
+        stdout: std::process::ChildStdout,
+        capnp: bool,
+    ) -> Self {
         Self {
+            path: PathBuf::new(),
             child,
             stdin,
             stdout: BufReader::new(stdout),
+            capnp,
             stderr_thread: None,
         }
     }
 
+    fn ask_capnp(&mut self, req: &EmbedReq) -> Option<EmbedRespPayload> {
+        write_embed_request(&mut self.stdin, req).ok()?;
+        let resp = read_embed_response(&mut self.stdout).ok()??;
+        Some(resp.payload)
+    }
+
     fn start(binary: &Path, query: bool) -> Option<Self> {
         // One child encodes both sides. `--query` is still accepted by the
-        // binary for old callers; this writer sends `query` per line instead.
+        // binary for old callers; this writer sends `query` per request instead.
         let _ = query;
         spawn(binary, &[])
     }
@@ -234,9 +350,25 @@ impl Encoder {
         spawn(binary, &["--rerank"])
     }
 
-    /// One question against many candidates in one line, one score each; the
-    /// child packs the batch into one forward pass.
+    /// One question against many candidates, one score each; the child packs
+    /// the batch into one forward pass.
     fn rerank(&mut self, question: &str, candidates: &[String]) -> Option<Vec<f32>> {
+        if self.capnp {
+            let payload = self.ask_capnp(&EmbedReq {
+                id: "q".into(),
+                query: true,
+                payload: EmbedReqPayload::Rerank {
+                    question: question.to_string(),
+                    candidates: candidates.to_vec(),
+                },
+            })?;
+            return match payload {
+                EmbedRespPayload::Scores(scores) if scores.len() == candidates.len() => {
+                    Some(scores)
+                }
+                _ => None,
+            };
+        }
         let asked = serde_json::json!({ "id": "q", "q": question, "d": candidates });
         let reply = self.ask_json(&asked.to_string())?;
         let parsed: Value = serde_json::from_str(reply.trim()).ok()?;
@@ -255,8 +387,22 @@ impl Encoder {
         spawn(binary, &["--sparse"])
     }
 
-    /// One line in, the learned term weights out.
+    /// One text in, the learned term weights out.
     fn encode_sparse(&mut self, text: &str) -> Option<Sparse> {
+        if self.capnp {
+            let payload = self.ask_capnp(&EmbedReq {
+                id: "0".into(),
+                query: false,
+                payload: EmbedReqPayload::Single(text.to_string()),
+            })?;
+            return match payload {
+                EmbedRespPayload::Sparse(mut pairs) => {
+                    pairs.sort_unstable_by_key(|(index, _)| *index);
+                    Some(pairs)
+                }
+                _ => None,
+            };
+        }
         let reply = self.ask(text)?;
         let parsed: Value = serde_json::from_str(reply.trim()).ok()?;
         let s = parsed.get("s")?;
@@ -280,8 +426,26 @@ impl Encoder {
         spawn(binary, &["--late"])
     }
 
-    /// One line in, one line carrying all three forms out.
+    /// One text in, all three forms out.
     fn encode_tokens(&mut self, text: &str) -> Option<(Vec<Vec<f32>>, Vec<f32>, Sparse)> {
+        if self.capnp {
+            let payload = self.ask_capnp(&EmbedReq {
+                id: "0".into(),
+                query: false,
+                payload: EmbedReqPayload::Single(text.to_string()),
+            })?;
+            return match payload {
+                EmbedRespPayload::Late {
+                    tokens,
+                    pooled,
+                    mut sparse,
+                } => {
+                    sparse.sort_unstable_by_key(|(index, _)| *index);
+                    (!tokens.is_empty()).then_some((tokens, pooled, sparse))
+                }
+                _ => None,
+            };
+        }
         let reply = self.ask(text)?;
         let parsed: Value = serde_json::from_str(reply.trim()).ok()?;
         let rows = parsed.get("t")?.as_array()?;
@@ -359,6 +523,17 @@ impl Encoder {
         if texts.len() == 1 {
             return self.encode_as(&texts[0], query).map(|v| vec![v]);
         }
+        if self.capnp {
+            let payload = self.ask_capnp(&EmbedReq {
+                id: "b".into(),
+                query,
+                payload: EmbedReqPayload::Batch(texts.to_vec()),
+            })?;
+            return match payload {
+                EmbedRespPayload::Vectors(vs) if vs.len() == texts.len() => Some(vs),
+                _ => None,
+            };
+        }
         let line = json!({ "id": "b", "query": query, "texts": texts });
         let reply = self.ask_json(&line.to_string())?;
         let parsed: Value = serde_json::from_str(reply.trim()).ok()?;
@@ -378,6 +553,17 @@ impl Encoder {
     }
 
     fn encode_as(&mut self, text: &str, query: bool) -> Option<Vec<f32>> {
+        if self.capnp {
+            let payload = self.ask_capnp(&EmbedReq {
+                id: "0".into(),
+                query,
+                payload: EmbedReqPayload::Single(text.to_string()),
+            })?;
+            return match payload {
+                EmbedRespPayload::Vector(v) if !v.is_empty() => Some(v),
+                _ => None,
+            };
+        }
         let reply = self.ask_text(text, query)?;
         let parsed: Value = serde_json::from_str(reply.trim()).ok()?;
         let vector: Vec<f32> = parsed
@@ -396,8 +582,24 @@ impl Encoder {
 
     /// Stderr captured so far, once the child has exited.
     /// A live child returns empty: joining the reader would wait until it dies.
+    /// When a child just closed stdout/stdin as it exited, `try_wait` can briefly
+    /// see `Ok(None)` until the kernel finishes reaping; wait a short bounded
+    /// window so the child's own error lines are not lost to that race.
     fn exited_stderr(&mut self) -> String {
-        if !matches!(self.child.try_wait(), Ok(Some(_))) {
+        let mut exited = matches!(self.child.try_wait(), Ok(Some(_)));
+        if !exited {
+            let deadline = std::time::Instant::now() + std::time::Duration::from_millis(50);
+            let mut wait_us = 100u64;
+            while std::time::Instant::now() < deadline {
+                std::thread::sleep(std::time::Duration::from_micros(wait_us));
+                if matches!(self.child.try_wait(), Ok(Some(_))) {
+                    exited = true;
+                    break;
+                }
+                wait_us = (wait_us * 2).min(2_000);
+            }
+        }
+        if !exited {
             return String::new();
         }
         self.stderr_thread
@@ -708,7 +910,9 @@ fn encode_now(texts: &[String], query: bool) -> Option<Vec<Vec<f32>>> {
     for _ in 0..2 {
         // A child that is already up is not a load. Only a spawn is timed,
         // and only when it answers: that is the next cold start's budget.
-        let cold = held.as_mut().is_none_or(|running| !running.alive());
+        let cold = held
+            .as_mut()
+            .is_none_or(|running| running.path != binary || !running.alive());
         let started = std::time::Instant::now();
         if cold {
             *held = Encoder::start(&binary, query);
@@ -1139,7 +1343,10 @@ pub fn encode_late(text: &str) -> Option<(Vec<Vec<f32>>, Vec<f32>, Sparse)> {
     let binary = binary()?;
     let mut held = late_slot().lock().ok()?;
     for attempt in 0..2 {
-        if held.as_mut().is_none_or(|running| !running.alive()) {
+        if held
+            .as_mut()
+            .is_none_or(|running| running.path != binary || !running.alive())
+        {
             *held = Encoder::start_late(&binary);
         }
         let running = held.as_mut()?;
@@ -1171,7 +1378,10 @@ pub fn encode_sparse(text: &str) -> Option<Sparse> {
     let binary = binary()?;
     let mut held = sparse_slot().lock().ok()?;
     for attempt in 0..2 {
-        if held.as_mut().is_none_or(|running| !running.alive()) {
+        if held
+            .as_mut()
+            .is_none_or(|running| running.path != binary || !running.alive())
+        {
             *held = Encoder::start_sparse(&binary);
         }
         let running = held.as_mut()?;
@@ -1330,7 +1540,10 @@ pub fn rerank(question: &str, candidates: &[String]) -> Option<Vec<f32>> {
     // prompts at once made the last wait eight seconds for a two-second pass.
     let mut held = wait_for(rerank_slot(), RERANK_WAIT)?;
     for attempt in 0..2 {
-        if held.as_mut().is_none_or(|running| !running.alive()) {
+        if held
+            .as_mut()
+            .is_none_or(|running| running.path != binary || !running.alive())
+        {
             *held = Encoder::start_rerank(&binary);
         }
         let running = held.as_mut()?;
@@ -1347,7 +1560,13 @@ pub fn rerank(question: &str, candidates: &[String]) -> Option<Vec<f32>> {
 
 #[cfg(test)]
 pub fn reset_for_test() {
-    LAST_DENSE.store(0, Ordering::Relaxed);
+    // Drain any queued jobs from before the caller switched env vars, then
+    // lock each slot so any in-flight encode completes before LAST_DENSE resets.
+    if let Ok(mut queue) = pending().0.lock() {
+        for job in queue.drain(..) {
+            let _ = job.tx.send(None);
+        }
+    }
     LOAD_STARTED_MS.store(0, Ordering::Relaxed);
     LOAD_BUDGET_MS.store(0, Ordering::Relaxed);
     STARTING.store(false, Ordering::Relaxed);
@@ -1356,6 +1575,7 @@ pub fn reset_for_test() {
             *held = None;
         }
     }
+    LAST_DENSE.store(0, Ordering::Relaxed);
 }
 
 /// A load already underway, for a status test. `budget_ms` of zero means
@@ -2119,5 +2339,139 @@ exit 1\n",
         let ranked = apply_rerank(&hits, &scores).expect("length matches");
         assert_eq!(ranked[0]["id"], json!("b"));
         assert_eq!(ranked[1]["id"], json!("a"));
+    }
+
+    #[test]
+    fn capnp_probe_and_binary_framing_roundtrip_over_pipes() {
+        use packset_core::wire::{read_embed_request, write_embed_response, EmbedResp};
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let req_capture = dir.path().join("req.bin");
+        let resp1_fixture = dir.path().join("resp1.bin");
+        let resp2_fixture = dir.path().join("resp2.bin");
+        let mut r1 = Vec::new();
+        write_embed_response(
+            &mut r1,
+            &EmbedResp {
+                id: "0".into(),
+                payload: EmbedRespPayload::Vector(vec![0.25, 0.75]),
+            },
+        )
+        .unwrap();
+        std::fs::write(&resp1_fixture, &r1).unwrap();
+        let mut r2 = Vec::new();
+        write_embed_response(
+            &mut r2,
+            &EmbedResp {
+                id: "b".into(),
+                payload: EmbedRespPayload::Vectors(vec![vec![1.0, 2.0], vec![3.0, 4.0]]),
+            },
+        )
+        .unwrap();
+        std::fs::write(&resp2_fixture, &r2).unwrap();
+
+        let stub = dir.path().join("capnp-embed");
+        std::fs::write(
+            &stub,
+            format!(
+                r#"#!/usr/bin/env python3
+import pathlib, struct, sys
+
+if "--capnp-probe" in sys.argv[1:]:
+    print("capnp")
+    sys.exit(0)
+
+def read_exact(stream, n):
+    buf = b""
+    while len(buf) < n:
+        chunk = stream.read(n - len(buf))
+        if not chunk:
+            return None
+        buf += chunk
+    return buf
+
+def read_frame(stream):
+    hdr = read_exact(stream, 4)
+    if hdr is None:
+        return None
+    (seg_count_m1,) = struct.unpack("<I", hdr)
+    seg_count = seg_count_m1 + 1
+    lens_bytes = read_exact(stream, seg_count * 4)
+    lens = struct.unpack("<" + "I" * seg_count, lens_bytes)
+    pad = b"" if (seg_count % 2 == 1) else read_exact(stream, 4)
+    body = read_exact(stream, sum(lens) * 8)
+    return hdr + lens_bytes + pad + body
+
+resps = [
+    pathlib.Path(r"{r1}").read_bytes(),
+    pathlib.Path(r"{r2}").read_bytes(),
+]
+req_path = pathlib.Path(r"{req}")
+for reply in resps:
+    frame = read_frame(sys.stdin.buffer)
+    if frame is None:
+        break
+    with req_path.open("ab") as fh:
+        fh.write(frame)
+    sys.stdout.buffer.write(reply)
+    sys.stdout.buffer.flush()
+"#,
+                r1 = resp1_fixture.display(),
+                r2 = resp2_fixture.display(),
+                req = req_capture.display(),
+            ),
+        )
+        .unwrap();
+        let mut perm = std::fs::metadata(&stub).unwrap().permissions();
+        perm.set_mode(0o755);
+        std::fs::set_permissions(&stub, perm).unwrap();
+
+        assert!(supports_capnp(&stub));
+        let mut enc = Encoder::start(&stub, false).expect("spawn capnp stub");
+        assert!(enc.capnp);
+        let v = enc.encode_as("hello capnp", true).expect("single vector");
+        assert_eq!(v, vec![0.25, 0.75]);
+        let vs = enc
+            .encode_batch(&["one".into(), "two".into()], false)
+            .expect("batch vectors");
+        assert_eq!(vs, vec![vec![1.0, 2.0], vec![3.0, 4.0]]);
+        drop(enc);
+
+        let raw = std::fs::read(&req_capture).unwrap();
+        let mut cursor = std::io::Cursor::new(raw);
+        let first = read_embed_request(&mut cursor).unwrap().unwrap();
+        assert!(first.query);
+        assert_eq!(first.payload, EmbedReqPayload::Single("hello capnp".into()));
+        let second = read_embed_request(&mut cursor).unwrap().unwrap();
+        assert!(!second.query);
+        assert_eq!(
+            second.payload,
+            EmbedReqPayload::Batch(vec!["one".into(), "two".into()])
+        );
+    }
+
+    #[test]
+    fn supports_capnp_times_out_on_hung_probe() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let slow = dir.path().join("slow-embed");
+        std::fs::write(&slow, "#!/bin/sh\nsleep 5\necho capnp\n").unwrap();
+        let mut perm = std::fs::metadata(&slow).unwrap().permissions();
+        perm.set_mode(0o755);
+        std::fs::set_permissions(&slow, perm).unwrap();
+
+        let started = std::time::Instant::now();
+        assert!(!supports_capnp(&slow));
+        assert!(
+            started.elapsed() < Duration::from_secs(3),
+            "hung probe was not cut off: {:?}",
+            started.elapsed()
+        );
+        // Cached result returns immediately on the second call.
+        let cached = std::time::Instant::now();
+        assert!(!supports_capnp(&slow));
+        assert!(cached.elapsed() < Duration::from_millis(100));
     }
 }

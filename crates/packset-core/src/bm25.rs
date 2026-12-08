@@ -58,58 +58,156 @@ impl Scorer {
 /// Where one term appears: the document, and how often in it.
 type Posting = (u32, u32);
 
-/// An inverted index over one corpus, with the statistics BM25 needs.
+/// Postings per block-max upper-bound block (Ding & Suel, SIGIR 2011,
+/// doi:10.1145/2009916.2010048).
+const BLOCK_SIZE: usize = 64;
+
+/// L1-resident score accumulation window (4096 * 8 = 32 KiB).
+const ACC_BLOCK: usize = 4096;
+
+/// One vocabulary term: its posting list, collection frequency, and per-block
+/// upper bounds for safe block-max pruning.
 #[derive(Debug, Clone, Default)]
-pub struct Index {
-    postings: HashMap<String, Vec<Posting>>,
-    lengths: Vec<u32>,
-    total_length: u64,
-    /// Collection frequency per term, counting repeats: what a language model
-    /// smooths toward, where document frequency says how much a term narrows.
-    occurrences: HashMap<String, u64>,
+struct TermEntry {
+    postings: Vec<Posting>,
+    occurrences: u64,
+    block_max_tf: Vec<u32>,
+    block_min_len: Vec<u32>,
 }
 
-/// Term frequencies of one document, in first-seen order.
-fn term_counts(tokens: &[String]) -> Vec<(&str, u32)> {
-    let mut order: Vec<(&str, u32)> = Vec::new();
-    let mut at: HashMap<&str, usize> = HashMap::new();
-    for term in tokens {
-        match at.get(term.as_str()) {
-            Some(&i) => order[i].1 += 1,
-            None => {
-                at.insert(term.as_str(), order.len());
-                order.push((term.as_str(), 1));
+impl TermEntry {
+    fn push_posting(&mut self, ordinal: u32, count: u32, doc_len: u32) {
+        let idx = self.postings.len();
+        self.postings.push((ordinal, count));
+        self.occurrences += u64::from(count);
+        let blk = idx / BLOCK_SIZE;
+        if blk == self.block_max_tf.len() {
+            self.block_max_tf.push(count);
+            self.block_min_len.push(doc_len);
+        } else {
+            if count > self.block_max_tf[blk] {
+                self.block_max_tf[blk] = count;
+            }
+            if doc_len < self.block_min_len[blk] {
+                self.block_min_len[blk] = doc_len;
             }
         }
     }
-    order
+
+    fn rebuild_blocks_from(&mut self, from_blk: usize, lengths: &[u32]) {
+        let num_blocks = self.postings.len().div_ceil(BLOCK_SIZE);
+        self.block_max_tf.truncate(from_blk);
+        self.block_min_len.truncate(from_blk);
+        self.block_max_tf
+            .reserve(num_blocks.saturating_sub(from_blk));
+        self.block_min_len
+            .reserve(num_blocks.saturating_sub(from_blk));
+        for blk in from_blk..num_blocks {
+            let start = blk * BLOCK_SIZE;
+            let end = (start + BLOCK_SIZE).min(self.postings.len());
+            let mut max_tf = 0u32;
+            let mut min_len = u32::MAX;
+            for &(ord, tf) in &self.postings[start..end] {
+                if tf > max_tf {
+                    max_tf = tf;
+                }
+                let dlen = lengths.get(ord as usize).copied().unwrap_or(0);
+                if dlen < min_len {
+                    min_len = dlen;
+                }
+            }
+            self.block_max_tf.push(max_tf);
+            self.block_min_len.push(min_len);
+        }
+    }
+}
+
+/// An inverted index over one corpus, with the statistics BM25 needs.
+#[derive(Debug, Clone, Default)]
+pub struct Index {
+    terms: HashMap<String, TermEntry>,
+    lengths: Vec<u32>,
+    total_length: u64,
+}
+
+/// Term frequencies of one document, in first-seen order, reusing caller buffers.
+fn term_counts_into<'a>(
+    tokens: &'a [String],
+    order: &mut Vec<(&'a str, u32)>,
+    at: &mut HashMap<&'a str, usize>,
+) {
+    order.clear();
+    if tokens.len() <= 32 {
+        for term in tokens {
+            let s = term.as_str();
+            if let Some(entry) = order.iter_mut().find(|(k, _)| *k == s) {
+                entry.1 += 1;
+            } else {
+                order.push((s, 1));
+            }
+        }
+        return;
+    }
+    at.clear();
+    for term in tokens {
+        let s = term.as_str();
+        match at.get(s) {
+            Some(&i) => order[i].1 += 1,
+            None => {
+                at.insert(s, order.len());
+                order.push((s, 1));
+            }
+        }
+    }
 }
 
 impl Index {
     /// Build over tokenised documents; a document's ordinal is its position.
     #[must_use]
     pub fn build<'a>(documents: impl IntoIterator<Item = &'a [String]>) -> Self {
-        let mut index = Self::default();
-        for tokens in documents {
-            index.push(tokens);
+        let iter = documents.into_iter();
+        let (lower, _) = iter.size_hint();
+        let mut index = Self {
+            terms: HashMap::new(),
+            lengths: Vec::with_capacity(lower),
+            total_length: 0,
+        };
+        let mut counts: Vec<(&str, u32)> = Vec::with_capacity(32);
+        let mut scratch: HashMap<&str, usize> = HashMap::new();
+        for tokens in iter {
+            index.push_with_scratch(tokens, &mut counts, &mut scratch);
         }
         index
+    }
+
+    fn push_with_scratch<'a>(
+        &mut self,
+        tokens: &'a [String],
+        counts: &mut Vec<(&'a str, u32)>,
+        scratch: &mut HashMap<&'a str, usize>,
+    ) {
+        let ordinal = u32::try_from(self.lengths.len()).unwrap_or(u32::MAX);
+        let doc_len = u32::try_from(tokens.len()).unwrap_or(u32::MAX);
+        self.lengths.push(doc_len);
+        self.total_length += tokens.len() as u64;
+        term_counts_into(tokens, counts, scratch);
+        for &(term, count) in counts.iter() {
+            if let Some(entry) = self.terms.get_mut(term) {
+                entry.push_posting(ordinal, count, doc_len);
+            } else {
+                let mut entry = TermEntry::default();
+                entry.push_posting(ordinal, count, doc_len);
+                self.terms.insert(term.to_string(), entry);
+            }
+        }
     }
 
     /// Index one more document; its ordinal is the next position. A write
     /// that appends to a corpus extends the index rather than rebuilding it.
     pub fn push(&mut self, tokens: &[String]) {
-        let ordinal = u32::try_from(self.lengths.len()).unwrap_or(u32::MAX);
-        self.lengths
-            .push(u32::try_from(tokens.len()).unwrap_or(u32::MAX));
-        self.total_length += tokens.len() as u64;
-        for (term, count) in term_counts(tokens) {
-            self.postings
-                .entry(term.to_string())
-                .or_default()
-                .push((ordinal, count));
-            *self.occurrences.entry(term.to_string()).or_insert(0) += u64::from(count);
-        }
+        let mut counts = Vec::with_capacity(tokens.len().min(32));
+        let mut scratch = HashMap::new();
+        self.push_with_scratch(tokens, &mut counts, &mut scratch);
     }
 
     /// Re-index one document in place: the postings `old` gave it are taken
@@ -122,31 +220,43 @@ impl Index {
         if ordinal >= self.lengths.len() {
             return;
         }
-        for (term, count) in term_counts(old) {
-            if let Some(list) = self.postings.get_mut(term) {
-                list.retain(|(o, _)| *o != at);
-                if list.is_empty() {
-                    self.postings.remove(term);
+        let mut counts = Vec::new();
+        let mut scratch = HashMap::new();
+        term_counts_into(old, &mut counts, &mut scratch);
+        for &(term, count) in &counts {
+            let mut remove_term = false;
+            if let Some(entry) = self.terms.get_mut(term) {
+                if let Ok(slot) = entry.postings.binary_search_by_key(&at, |(o, _)| *o) {
+                    entry.postings.remove(slot);
+                    entry.rebuild_blocks_from(slot / BLOCK_SIZE, &self.lengths);
+                }
+                entry.occurrences = entry.occurrences.saturating_sub(u64::from(count));
+                if entry.postings.is_empty() {
+                    remove_term = true;
                 }
             }
-            if let Some(total) = self.occurrences.get_mut(term) {
-                *total = total.saturating_sub(u64::from(count));
-                if *total == 0 {
-                    self.occurrences.remove(term);
-                }
+            if remove_term {
+                self.terms.remove(term);
             }
         }
         self.total_length = self
             .total_length
             .saturating_sub(u64::from(self.lengths[ordinal]));
-        self.lengths[ordinal] = u32::try_from(new.len()).unwrap_or(u32::MAX);
+        let new_len = u32::try_from(new.len()).unwrap_or(u32::MAX);
+        self.lengths[ordinal] = new_len;
         self.total_length += new.len() as u64;
-        for (term, count) in term_counts(new) {
-            let list = self.postings.entry(term.to_string()).or_default();
-            // Postings stay ordered by ordinal, as a build leaves them.
-            let slot = list.partition_point(|(o, _)| *o < at);
-            list.insert(slot, (at, count));
-            *self.occurrences.entry(term.to_string()).or_insert(0) += u64::from(count);
+        term_counts_into(new, &mut counts, &mut scratch);
+        for &(term, count) in &counts {
+            if let Some(entry) = self.terms.get_mut(term) {
+                let slot = entry.postings.partition_point(|(o, _)| *o < at);
+                entry.postings.insert(slot, (at, count));
+                entry.occurrences += u64::from(count);
+                entry.rebuild_blocks_from(slot / BLOCK_SIZE, &self.lengths);
+            } else {
+                let mut entry = TermEntry::default();
+                entry.push_posting(at, count, new_len);
+                self.terms.insert(term.to_string(), entry);
+            }
         }
     }
 
@@ -166,18 +276,18 @@ impl Index {
     /// they were built from are not included; the caller holds those.
     #[must_use]
     pub fn resident_bytes(&self) -> usize {
-        let posts: usize = self
-            .postings
+        let terms: usize = self
+            .terms
             .iter()
-            .map(|(term, list)| term.len().saturating_add(24).saturating_add(list.len() * 8))
+            .map(|(term, entry)| {
+                term.len()
+                    .saturating_add(64)
+                    .saturating_add(entry.postings.len() * 8)
+                    .saturating_add(entry.block_max_tf.len() * 4)
+                    .saturating_add(entry.block_min_len.len() * 4)
+            })
             .sum();
-        let occurrences: usize = self
-            .occurrences
-            .keys()
-            .map(|term| term.len().saturating_add(32))
-            .sum();
-        posts
-            .saturating_add(occurrences)
+        terms
             .saturating_add(self.lengths.len() * 4)
             .saturating_add(64)
     }
@@ -185,7 +295,7 @@ impl Index {
     /// How often a term occurs across the corpus, counting repeats.
     #[must_use]
     pub fn occurrences_of(&self, term: &str) -> u64 {
-        self.occurrences.get(term).copied().unwrap_or(0)
+        self.terms.get(term).map_or(0, |e| e.occurrences)
     }
 
     /// Mean document length in tokens.
@@ -203,18 +313,8 @@ impl Index {
     #[must_use]
     pub fn idf(&self, term: &str) -> f64 {
         let n = self.lengths.len() as f64;
-        let df = self.postings.get(term).map_or(0, Vec::len) as f64;
+        let df = self.terms.get(term).map_or(0, |e| e.postings.len()) as f64;
         (1.0 + (n - df + 0.5) / (df + 0.5)).ln()
-    }
-
-    /// Length normalisation for one document.
-    fn norm(&self, ordinal: usize) -> f64 {
-        let average = self.average_length();
-        if average <= 0.0 {
-            return 1.0;
-        }
-        let length = f64::from(self.lengths.get(ordinal).copied().unwrap_or(0));
-        B.mul_add(length / average, 1.0 - B)
     }
 
     /// How likely the corpus was to say a term, over all its occurrences.
@@ -222,60 +322,25 @@ impl Index {
         if self.total_length == 0 {
             return 0.0;
         }
-        self.occurrences.get(term).copied().unwrap_or(0) as f64 / self.total_length as f64
+        self.occurrences_of(term) as f64 / self.total_length as f64
     }
 
-    /// One term's contribution to one document.
-    fn term_score(&self, term: &str, ordinal: usize, count: u32) -> f64 {
-        self.term_score_by(Scorer::Bm25, term, ordinal, count)
-    }
-
-    /// One term's contribution, in the family the caller named.
-    fn term_score_by(&self, scorer: Scorer, term: &str, ordinal: usize, count: u32) -> f64 {
-        let count = f64::from(count);
-        match scorer {
-            Scorer::Bm25 => {
-                self.idf(term) * (count * (K1 + 1.0))
-                    / (K1 * self.norm(ordinal)).mul_add(1.0, count)
-            }
-            // The floor is inside the idf weight: a term that narrows nothing
-            // earns nothing for appearing.
-            Scorer::Bm25Plus => {
-                self.idf(term)
-                    * ((count * (K1 + 1.0)) / (K1 * self.norm(ordinal)).mul_add(1.0, count) + DELTA)
-            }
-            // Per matching term, as Lucene and Anserini do, so the postings
-            // can answer it.
-            Scorer::Dirichlet => {
-                let background = self.background(term);
-                if background <= 0.0 {
-                    return 0.0;
-                }
-                let length = f64::from(self.lengths.get(ordinal).copied().unwrap_or(0));
-                (count / (MU * background)).ln_1p() + (MU / (length + MU)).ln()
-            }
+    /// Precomputed per-query constants for length normalization: `K1 * norm(d) = c1 * len(d) + c0`.
+    #[inline]
+    fn k1_norm_coeffs(&self) -> (f64, f64) {
+        let avg = self.average_length();
+        if avg > 0.0 {
+            (K1 * (1.0 - B), K1 * B / avg)
+        } else {
+            (K1, 0.0)
         }
     }
 
     /// Every document carrying a query term, with its score, ordinals ascending.
     #[must_use]
     pub fn score(&self, query: &[String]) -> Vec<(usize, f64)> {
-        let mut totals: HashMap<u32, f64> = HashMap::new();
-        for term in query {
-            let Some(postings) = self.postings.get(term.as_str()) else {
-                continue;
-            };
-            for (ordinal, count) in postings {
-                *totals.entry(*ordinal).or_insert(0.0) +=
-                    self.term_score(term, *ordinal as usize, *count);
-            }
-        }
-        let mut scored: Vec<(usize, f64)> = totals
-            .into_iter()
-            .map(|(ordinal, score)| (ordinal as usize, score))
-            .collect();
-        scored.sort_unstable_by_key(|(ordinal, _)| *ordinal);
-        scored
+        let weighted: Vec<(String, f64)> = query.iter().map(|t| (t.clone(), 1.0)).collect();
+        self.score_weighted_by(Scorer::Bm25, &weighted)
     }
 
     /// Score against a weighted query; the unweighted form has every weight one.
@@ -288,25 +353,475 @@ impl Index {
     /// same for all three; the formula is chosen per query.
     #[must_use]
     pub fn score_weighted_by(&self, scorer: Scorer, query: &[(String, f64)]) -> Vec<(usize, f64)> {
-        let mut totals: HashMap<u32, f64> = HashMap::new();
+        let mut out = Vec::new();
+        self.score_weighted_by_each(scorer, query, |ord, score| out.push((ord, score)));
+        out
+    }
+
+    /// Visit every document carrying a query term in ascending ordinal order
+    /// using an L1-resident chunked accumulator (zero hash table, zero sort).
+    pub fn score_weighted_by_each(
+        &self,
+        scorer: Scorer,
+        query: &[(String, f64)],
+        mut visit: impl FnMut(usize, f64),
+    ) {
+        if query.is_empty() || self.lengths.is_empty() {
+            return;
+        }
+        let n = self.lengths.len() as f64;
+        let total_len = self.total_length as f64;
+        let (c0, c1) = self.k1_norm_coeffs();
+
+        // Merge duplicate query terms so each posting list is traversed once.
+        let mut active: Vec<(&str, &TermEntry, f64, f64)> = Vec::with_capacity(query.len());
         for (term, weight) in query {
             if *weight <= 0.0 {
                 continue;
             }
-            let Some(postings) = self.postings.get(term.as_str()) else {
+            if let Some(existing) = active.iter_mut().find(|(t, _, _, _)| *t == term.as_str()) {
+                existing.2 += *weight;
+                continue;
+            }
+            let Some(entry) = self.terms.get(term.as_str()) else {
                 continue;
             };
-            for (ordinal, count) in postings {
-                *totals.entry(*ordinal).or_insert(0.0) +=
-                    weight * self.term_score_by(scorer, term, *ordinal as usize, *count);
+            if entry.postings.is_empty() {
+                continue;
+            }
+            let param = match scorer {
+                Scorer::Bm25 | Scorer::Bm25Plus => {
+                    let df = entry.postings.len() as f64;
+                    (1.0 + (n - df + 0.5) / (df + 0.5)).ln()
+                }
+                Scorer::Dirichlet => {
+                    if total_len <= 0.0 || entry.occurrences == 0 {
+                        continue;
+                    }
+                    // Precompute 1 / (MU * background) = total_len / (MU * occurrences).
+                    total_len / (MU * entry.occurrences as f64)
+                }
+            };
+            active.push((term.as_str(), entry, *weight, param));
+        }
+
+        if active.is_empty() {
+            return;
+        }
+
+        let lengths = self.lengths.as_slice();
+        // Fast path: single active query term needs no accumulator at all.
+        if active.len() == 1 {
+            let (_, entry, weight, param) = active[0];
+            match scorer {
+                Scorer::Bm25 => {
+                    let scale = weight * param * (K1 + 1.0);
+                    for &(ord, tf) in &entry.postings {
+                        let c = f64::from(tf);
+                        let len = f64::from(lengths[ord as usize]);
+                        let score = (scale * c) / (c1.mul_add(len, c0) + c);
+                        visit(ord as usize, score);
+                    }
+                }
+                Scorer::Bm25Plus => {
+                    let w_idf = weight * param;
+                    for &(ord, tf) in &entry.postings {
+                        let c = f64::from(tf);
+                        let len = f64::from(lengths[ord as usize]);
+                        let score = w_idf * ((c * (K1 + 1.0)) / (c1.mul_add(len, c0) + c) + DELTA);
+                        visit(ord as usize, score);
+                    }
+                }
+                Scorer::Dirichlet => {
+                    for &(ord, tf) in &entry.postings {
+                        let c = f64::from(tf);
+                        let len = f64::from(lengths[ord as usize]);
+                        let score = weight * ((c * param).ln_1p() + (MU / (len + MU)).ln());
+                        visit(ord as usize, score);
+                    }
+                }
+            }
+            return;
+        }
+
+        let mut cursors = vec![0usize; active.len()];
+        let mut acc = [0.0_f64; ACC_BLOCK];
+        let mut mask = [0_u64; ACC_BLOCK / 64];
+
+        loop {
+            let mut next_doc = u32::MAX;
+            for (t, &(_, entry, _, _)) in active.iter().enumerate() {
+                if let Some(&(doc, _)) = entry.postings.get(cursors[t]) {
+                    if doc < next_doc {
+                        next_doc = doc;
+                    }
+                }
+            }
+            if next_doc == u32::MAX {
+                break;
+            }
+            let base = (next_doc as usize) & !(ACC_BLOCK - 1);
+            let end = (base + ACC_BLOCK).min(lengths.len()) as u32;
+
+            match scorer {
+                Scorer::Bm25 => {
+                    for (t, &(_, entry, weight, idf)) in active.iter().enumerate() {
+                        let scale = weight * idf * (K1 + 1.0);
+                        let postings = entry.postings.as_slice();
+                        let mut pos = cursors[t];
+                        while pos < postings.len() {
+                            let (ord, tf) = postings[pos];
+                            if ord >= end {
+                                break;
+                            }
+                            let local = ord as usize - base;
+                            let c = f64::from(tf);
+                            let len = f64::from(lengths[ord as usize]);
+                            acc[local] += (scale * c) / (c1.mul_add(len, c0) + c);
+                            mask[local >> 6] |= 1_u64 << (local & 63);
+                            pos += 1;
+                        }
+                        cursors[t] = pos;
+                    }
+                }
+                Scorer::Bm25Plus => {
+                    for (t, &(_, entry, weight, idf)) in active.iter().enumerate() {
+                        let w_idf = weight * idf;
+                        let postings = entry.postings.as_slice();
+                        let mut pos = cursors[t];
+                        while pos < postings.len() {
+                            let (ord, tf) = postings[pos];
+                            if ord >= end {
+                                break;
+                            }
+                            let local = ord as usize - base;
+                            let c = f64::from(tf);
+                            let len = f64::from(lengths[ord as usize]);
+                            acc[local] +=
+                                w_idf * ((c * (K1 + 1.0)) / (c1.mul_add(len, c0) + c) + DELTA);
+                            mask[local >> 6] |= 1_u64 << (local & 63);
+                            pos += 1;
+                        }
+                        cursors[t] = pos;
+                    }
+                }
+                Scorer::Dirichlet => {
+                    for (t, &(_, entry, weight, inv_mu_bg)) in active.iter().enumerate() {
+                        let postings = entry.postings.as_slice();
+                        let mut pos = cursors[t];
+                        while pos < postings.len() {
+                            let (ord, tf) = postings[pos];
+                            if ord >= end {
+                                break;
+                            }
+                            let local = ord as usize - base;
+                            let c = f64::from(tf);
+                            let len = f64::from(lengths[ord as usize]);
+                            acc[local] +=
+                                weight * ((c * inv_mu_bg).ln_1p() + (MU / (len + MU)).ln());
+                            mask[local >> 6] |= 1_u64 << (local & 63);
+                            pos += 1;
+                        }
+                        cursors[t] = pos;
+                    }
+                }
+            }
+
+            for (w_idx, bits) in mask.iter_mut().enumerate() {
+                let mut w = *bits;
+                if w == 0 {
+                    continue;
+                }
+                *bits = 0;
+                let word_base = base + (w_idx << 6);
+                let local_base = w_idx << 6;
+                while w != 0 {
+                    let tz = w.trailing_zeros() as usize;
+                    w &= w - 1;
+                    let local = local_base + tz;
+                    let score = acc[local];
+                    acc[local] = 0.0;
+                    visit(word_base + tz, score);
+                }
             }
         }
-        let mut scored: Vec<(usize, f64)> = totals
+    }
+
+    /// Safe exact top-`k` pruning using Block-Max WAND over 64-posting blocks
+    /// (Ding & Suel, SIGIR 2011, doi:10.1145/2009916.2010048).
+    ///
+    /// `max_extra` is a sound upper bound on any additive boost the caller adds
+    /// to `relevance` (0.0 for pure lexical top-k). `visit(ordinal, relevance)`
+    /// processes the candidate (updating the caller's top-k structure) and
+    /// returns the current score threshold (or `f64::NEG_INFINITY` until the
+    /// top-k buffer is full). Any document whose exact total score could equal
+    /// or exceed the threshold is guaranteed to be visited.
+    pub fn score_top_k_weighted_by(
+        &self,
+        scorer: Scorer,
+        query: &[(String, f64)],
+        max_extra: f64,
+        mut visit: impl FnMut(usize, f64) -> f64,
+    ) {
+        if query.is_empty() || self.lengths.is_empty() {
+            return;
+        }
+        let n = self.lengths.len() as f64;
+        let total_len = self.total_length as f64;
+        let (c0, c1) = self.k1_norm_coeffs();
+        let lengths = self.lengths.as_slice();
+
+        #[inline]
+        fn score_one(
+            scorer: Scorer,
+            weight: f64,
+            param: f64,
+            tf: u32,
+            doc_len: u32,
+            c0: f64,
+            c1: f64,
+        ) -> f64 {
+            let c = f64::from(tf);
+            let len = f64::from(doc_len);
+            match scorer {
+                Scorer::Bm25 => (weight * param * (K1 + 1.0) * c) / (c1.mul_add(len, c0) + c),
+                Scorer::Bm25Plus => {
+                    weight * param * ((c * (K1 + 1.0)) / (c1.mul_add(len, c0) + c) + DELTA)
+                }
+                Scorer::Dirichlet => weight * ((c * param).ln_1p() + (MU / (len + MU)).ln()),
+            }
+        }
+
+        struct Cursor<'a> {
+            entry: &'a TermEntry,
+            weight: f64,
+            param: f64,
+            pos: usize,
+            doc: u32,
+            term_ub: f64,
+        }
+
+        impl Cursor<'_> {
+            #[inline]
+            fn block_last_doc(&self, blk: usize) -> u32 {
+                let end = ((blk + 1) * BLOCK_SIZE).min(self.entry.postings.len());
+                self.entry.postings[end - 1].0
+            }
+
+            #[inline]
+            fn block_ub(&self, scorer: Scorer, c0: f64, c1: f64, blk: usize) -> f64 {
+                score_one(
+                    scorer,
+                    self.weight,
+                    self.param,
+                    self.entry.block_max_tf[blk],
+                    self.entry.block_min_len[blk],
+                    c0,
+                    c1,
+                )
+                .max(0.0)
+            }
+
+            /// Return the block covering `target` (first block whose last doc >= target),
+            /// or `None` if all postings are strictly below `target`.
+            fn block_for(&self, target: u32) -> Option<(usize, u32)> {
+                let num_blocks = self.entry.block_max_tf.len();
+                let mut blk = self.pos / BLOCK_SIZE;
+                if blk >= num_blocks {
+                    return None;
+                }
+                let end_doc = self.block_last_doc(blk);
+                if end_doc >= target {
+                    return Some((blk, end_doc));
+                }
+                // Gallop across blocks to locate the block covering `target`.
+                let mut step = 1usize;
+                while blk + step < num_blocks && self.block_last_doc(blk + step) < target {
+                    blk += step;
+                    step <<= 1;
+                }
+                let mut lo = blk + 1;
+                let mut hi = (blk + step + 1).min(num_blocks);
+                while lo < hi {
+                    let mid = lo + (hi - lo) / 2;
+                    if self.block_last_doc(mid) < target {
+                        lo = mid + 1;
+                    } else {
+                        hi = mid;
+                    }
+                }
+                (lo < num_blocks).then(|| (lo, self.block_last_doc(lo)))
+            }
+
+            fn advance_to(&mut self, target: u32) {
+                let postings = self.entry.postings.as_slice();
+                if self.pos >= postings.len() || postings[self.pos].0 >= target {
+                    return;
+                }
+                let mut step = 1usize;
+                let mut lo = self.pos;
+                while lo + step < postings.len() && postings[lo + step].0 < target {
+                    lo += step;
+                    step <<= 1;
+                }
+                let hi = (lo + step + 1).min(postings.len());
+                self.pos = lo + postings[lo..hi].partition_point(|&(d, _)| d < target);
+                self.doc = postings.get(self.pos).map_or(u32::MAX, |&(d, _)| d);
+            }
+        }
+
+        let mut merged: Vec<(&str, &TermEntry, f64, f64)> = Vec::with_capacity(query.len());
+        for (term, weight) in query {
+            if *weight <= 0.0 {
+                continue;
+            }
+            if let Some(existing) = merged.iter_mut().find(|(t, _, _, _)| *t == term.as_str()) {
+                existing.2 += *weight;
+                continue;
+            }
+            let Some(entry) = self.terms.get(term.as_str()) else {
+                continue;
+            };
+            if entry.postings.is_empty() {
+                continue;
+            }
+            let param = match scorer {
+                Scorer::Bm25 | Scorer::Bm25Plus => {
+                    let df = entry.postings.len() as f64;
+                    (1.0 + (n - df + 0.5) / (df + 0.5)).ln()
+                }
+                Scorer::Dirichlet => {
+                    if total_len <= 0.0 || entry.occurrences == 0 {
+                        continue;
+                    }
+                    total_len / (MU * entry.occurrences as f64)
+                }
+            };
+            merged.push((term.as_str(), entry, *weight, param));
+        }
+        if merged.is_empty() {
+            return;
+        }
+
+        let mut cursors: Vec<Cursor<'_>> = merged
             .into_iter()
-            .map(|(ordinal, score)| (ordinal as usize, score))
+            .map(|(_, entry, weight, param)| {
+                let mut term_ub = 0.0_f64;
+                for blk in 0..entry.block_max_tf.len() {
+                    let ub = score_one(
+                        scorer,
+                        weight,
+                        param,
+                        entry.block_max_tf[blk],
+                        entry.block_min_len[blk],
+                        c0,
+                        c1,
+                    );
+                    if ub > term_ub {
+                        term_ub = ub;
+                    }
+                }
+                Cursor {
+                    doc: entry.postings[0].0,
+                    entry,
+                    weight,
+                    param,
+                    pos: 0,
+                    term_ub,
+                }
+            })
             .collect();
-        scored.sort_unstable_by_key(|(ordinal, _)| *ordinal);
-        scored
+
+        let mut threshold = f64::NEG_INFINITY;
+        let eps = 1e-12;
+
+        loop {
+            cursors.sort_unstable_by_key(|c| c.doc);
+            if cursors[0].doc == u32::MAX {
+                break;
+            }
+
+            // Find WAND pivot using whole-list upper bounds.
+            let mut acc_ub = max_extra;
+            let mut pivot_idx = None;
+            for (i, c) in cursors.iter().enumerate() {
+                if c.doc == u32::MAX {
+                    break;
+                }
+                acc_ub += c.term_ub;
+                if acc_ub + eps >= threshold {
+                    pivot_idx = Some(i);
+                    break;
+                }
+            }
+            let Some(mut p) = pivot_idx else {
+                break;
+            };
+            let pivot_doc = cursors[p].doc;
+            while p + 1 < cursors.len() && cursors[p + 1].doc == pivot_doc {
+                p += 1;
+            }
+
+            // Refine upper bound with the exact blocks covering `pivot_doc`.
+            let mut block_sum = max_extra;
+            let mut min_block_end = u32::MAX;
+            for c in &cursors[..=p] {
+                if let Some((blk, end_doc)) = c.block_for(pivot_doc) {
+                    block_sum += c.block_ub(scorer, c0, c1, blk);
+                    if end_doc < min_block_end {
+                        min_block_end = end_doc;
+                    }
+                }
+            }
+            if block_sum + eps < threshold {
+                // Safe block skip: no doc in [pivot_doc, min_block_end] using
+                // only terms in 0..=p can reach `threshold`.
+                let next_target = if min_block_end == u32::MAX {
+                    u32::MAX
+                } else {
+                    let mut target = min_block_end.saturating_add(1);
+                    if p + 1 < cursors.len() && cursors[p + 1].doc < target {
+                        target = cursors[p + 1].doc;
+                    }
+                    target.max(pivot_doc.saturating_add(1))
+                };
+                if let Some(best_to_move) = (0..=p).max_by(|&a, &b| {
+                    cursors[a]
+                        .term_ub
+                        .total_cmp(&cursors[b].term_ub)
+                        .then_with(|| {
+                            cursors[a]
+                                .entry
+                                .postings
+                                .len()
+                                .cmp(&cursors[b].entry.postings.len())
+                        })
+                }) {
+                    cursors[best_to_move].advance_to(next_target);
+                }
+                continue;
+            }
+
+            if cursors[0].doc == pivot_doc {
+                // All cursors in 0..=p sit at pivot_doc: score it exactly.
+                let doc_len = lengths[pivot_doc as usize];
+                let mut rel = 0.0_f64;
+                for c in &mut cursors[..=p] {
+                    let tf = c.entry.postings[c.pos].1;
+                    rel += score_one(scorer, c.weight, c.param, tf, doc_len, c0, c1);
+                    c.pos += 1;
+                    c.doc = c.entry.postings.get(c.pos).map_or(u32::MAX, |&(d, _)| d);
+                }
+                threshold = visit(pivot_doc as usize, rel);
+            } else {
+                // Advance cursors below pivot_doc up to pivot_doc.
+                for c in &mut cursors[..p] {
+                    if c.doc < pivot_doc {
+                        c.advance_to(pivot_doc);
+                    }
+                }
+            }
+        }
     }
 
     /// One term's share of [`Self::score_weighted_by`] for `ordinal`.
@@ -323,21 +838,38 @@ impl Index {
         if weight <= 0.0 {
             return 0.0;
         }
-        let Some(postings) = self.postings.get(term) else {
+        let Some(entry) = self.terms.get(term) else {
             return 0.0;
         };
         let Ok(at) = u32::try_from(ordinal) else {
             return 0.0;
         };
-        let pos = postings.partition_point(|(posted, _)| *posted < at);
-        let Some((_, count)) = postings
+        let pos = entry.postings.partition_point(|(posted, _)| *posted < at);
+        let Some((_, count)) = entry
+            .postings
             .get(pos)
             .copied()
             .filter(|(posted, _)| *posted == at)
         else {
             return 0.0;
         };
-        weight * self.term_score_by(scorer, term, ordinal, count)
+        let c = f64::from(count);
+        let len = f64::from(self.lengths.get(ordinal).copied().unwrap_or(0));
+        let (c0, c1) = self.k1_norm_coeffs();
+        let raw = match scorer {
+            Scorer::Bm25 => self.idf(term) * (c * (K1 + 1.0)) / (c1.mul_add(len, c0) + c),
+            Scorer::Bm25Plus => {
+                self.idf(term) * ((c * (K1 + 1.0)) / (c1.mul_add(len, c0) + c) + DELTA)
+            }
+            Scorer::Dirichlet => {
+                let background = self.background(term);
+                if background <= 0.0 {
+                    return 0.0;
+                }
+                (c / (MU * background)).ln_1p() + (MU / (len + MU)).ln()
+            }
+        };
+        weight * raw
     }
 
     /// RM3: the query expanded from its own first pass, with `alpha` of the
@@ -758,5 +1290,96 @@ mod tests {
         let indexed = index.score(&doc("parser"))[0].1;
         let foreign = index.score_foreign(&doc("parser"), &doc("the parser reads a header"));
         assert!((indexed - foreign).abs() < 1e-9, "{indexed} vs {foreign}");
+    }
+
+    /// Block-Max WAND (`score_top_k_weighted_by`) must return the exact same
+    /// top-k set and scores as exhaustive scoring across all three scorers,
+    /// multiple 64-doc blocks, additive boosts, duplicate query terms, and
+    /// mutated indices (`push` / `replace`).
+    #[test]
+    fn block_max_wand_matches_exhaustive_top_k() {
+        const VOCAB: &[&str] = &[
+            "lease", "token", "holder", "reclaim", "fence", "graph", "deed", "manifest", "satchel",
+            "proof", "window", "scorer", "ballot", "panel", "voter", "tracker", "issue", "blocker",
+            "parent", "claim",
+        ];
+        let mut state = 0x5EED_CAFE_u64;
+        let mut next = || {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            state
+        };
+        let mut docs: Vec<Vec<String>> = (0..1_200)
+            .map(|_| {
+                let len = 3 + (next() % 18) as usize;
+                (0..len)
+                    .map(|_| VOCAB[(next() % VOCAB.len() as u64) as usize].to_string())
+                    .collect()
+            })
+            .collect();
+        let mut index = Index::build(docs.iter().map(Vec::as_slice));
+        // Exercise incremental mutation paths (push + replace) on block bounds.
+        let replaced_doc = doc("lease token holder reclaim lease token");
+        index.replace(77, &docs[77], &replaced_doc);
+        docs[77] = replaced_doc;
+        let pushed_doc = doc("lease lease token holder reclaim");
+        index.push(&pushed_doc);
+        docs.push(pushed_doc);
+
+        let extras: Vec<f64> = (0..docs.len())
+            .map(|i| ((i * 37) % 100) as f64 / 100.0)
+            .collect();
+        let max_extra = 1.0_f64;
+
+        let queries: Vec<Vec<(String, f64)>> = vec![
+            vec![
+                ("lease".into(), 1.0),
+                ("token".into(), 1.0),
+                ("holder".into(), 1.0),
+                ("reclaim".into(), 1.0),
+            ],
+            vec![
+                ("lease".into(), 0.7),
+                ("lease".into(), 0.3),
+                ("satchel".into(), 1.5),
+            ],
+            vec![("manifest".into(), 1.0)],
+        ];
+
+        for scorer in [Scorer::Bm25, Scorer::Bm25Plus, Scorer::Dirichlet] {
+            for query in &queries {
+                let k = 15usize;
+                let mut exact: Vec<(usize, f64)> = index
+                    .score_weighted_by(scorer, query)
+                    .into_iter()
+                    .map(|(ord, rel)| (ord, rel + extras[ord]))
+                    .collect();
+                exact.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+                exact.truncate(k);
+
+                let mut top: Vec<(usize, f64)> = Vec::new();
+                index.score_top_k_weighted_by(scorer, query, max_extra, |ord, rel| {
+                    let score = rel + extras[ord];
+                    top.push((ord, score));
+                    top.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+                    top.truncate(k);
+                    if top.len() < k {
+                        f64::NEG_INFINITY
+                    } else {
+                        top.last().map_or(f64::NEG_INFINITY, |&(_, s)| s)
+                    }
+                });
+
+                assert_eq!(top.len(), exact.len(), "scorer={scorer:?} query={query:?}");
+                for ((lo, ls), (ro, rs)) in top.iter().zip(exact.iter()) {
+                    assert_eq!(lo, ro, "scorer={scorer:?} query={query:?}");
+                    assert!(
+                        (ls - rs).abs() < 1e-11,
+                        "scorer={scorer:?} ord={lo}: {ls} vs {rs}"
+                    );
+                }
+            }
+        }
     }
 }
