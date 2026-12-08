@@ -35,6 +35,8 @@ pub fn run() -> anyhow::Result<()> {
             "--fuse" => fuse = Some(next("--fuse")?),
             "--diversify" => diversify = Some(next("--diversify")?),
             "--decay" => decay = Some(next("--decay")?),
+            // `embed::enabled` reads this argument.
+            "--no-embed" => {}
             "-h" | "--help" => {
                 println!("{}", packsetd_usage());
                 return Ok(());
@@ -70,6 +72,9 @@ pub fn run() -> anyhow::Result<()> {
         panel.diversify.as_str(),
         panel.decay.as_str()
     );
+    if !crate::embed::enabled() {
+        eprintln!("packsetd: encoder off; search is lexical");
+    }
 
     let service = Arc::new(Service::open(Home::new(&root))?);
     // Every user on the host reaches loopback; the token is what keeps the
@@ -89,15 +94,32 @@ fn packsetd_usage() -> String {
          \n\
              -V, --version       the build this is\n\
              --host <addr>       {} only, which is the contract\n\
-             --port <n>          default {}, or PACKSET_PORT\n\
+             --port <n>          default {}, or PACKSET_PORT; 0 prints and writes the assigned port\n\
              --home <dir>        the pack home, or PACKSET_HOME\n\
              --fuse <name>       host fuse voter, or PACKSET_FUSE\n\
              --diversify <name>  host diversify voter, or PACKSET_DIVERSIFY\n\
              --decay <name>      host decay voter, or PACKSET_DECAY\n\
+             --no-embed          leave the encoder unstarted; INSIDE_EMBED=off\n\
          \n\
          Every request but GET /health carries the token in <home>/token as\n\
          Authorization: Bearer TOKEN. PACKSET_AUTH=off drops the check.",
         http::LOOPBACK,
         http::DEFAULT_PORT
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn help_names_the_encoder_switch_and_port_zero() {
+        let usage = packsetd_usage();
+        assert!(usage.contains("--no-embed"), "{usage}");
+        assert!(usage.contains("INSIDE_EMBED=off"), "{usage}");
+        assert!(
+            usage.contains("0 prints and writes the assigned port"),
+            "{usage}"
+        );
+    }
 }

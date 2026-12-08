@@ -1,7 +1,8 @@
 //! The dense projection as a kept child process (`packset-embed`), one per
 //! direction. An absent encoder is a supported state: every failure falls
-//! back to the lexical scorers. A vector is derivable from the text, never
-//! the store.
+//! back to the lexical scorers. `INSIDE_EMBED=off` and `--no-embed` are
+//! that state on purpose: no child is started. A vector is derivable from
+//! the text, never the store.
 
 use std::collections::HashMap;
 use std::io::{BufRead, BufReader, Write};
@@ -21,12 +22,44 @@ use serde_json::{json, Value};
 /// Environment variables naming the encoder.
 pub const BIN_VARS: &[&str] = &["PACKSET_EMBED"];
 
+/// Whether this seat runs the encoder.
+///
+/// On unless the seat turns it off. `INSIDE_EMBED` set to `off`, `0`,
+/// `none`, `false` or `no` is the environment form; `packsetd --no-embed`
+/// is the flag. Unset means on: a pack that has an encoder keeps the dense
+/// ballot.
+#[must_use]
+pub fn enabled() -> bool {
+    let raw = std::env::var("INSIDE_EMBED").unwrap_or_else(|_| "on".into());
+    !encoder_switched_off(no_embed_flag(), &raw)
+}
+
+/// `--no-embed` on this process. The arguments do not change after start.
+fn no_embed_flag() -> bool {
+    static FLAG: OnceLock<bool> = OnceLock::new();
+    *FLAG.get_or_init(|| std::env::args().any(|arg| arg == "--no-embed"))
+}
+
+/// The one switch, split so a test can name the flag without the process
+/// having been started with it.
+fn encoder_switched_off(no_embed_flag: bool, env_raw: &str) -> bool {
+    no_embed_flag
+        || matches!(
+            env_raw.trim().to_ascii_lowercase().as_str(),
+            "0" | "off" | "none" | "false" | "no"
+        )
+}
+
 /// The encoder binary this seat would run: `PACKSET_EMBED`, else beside the
 /// writer, else on `PATH`. An explicit variable always wins over the kept
 /// discovery below, so a seat or test that names an encoder never sees
-/// the cache.
+/// the cache. A seat that switched the encoder off has nothing to run:
+/// this returns before either lookup, so no caller starts a child.
 #[must_use]
 pub fn binary() -> Option<PathBuf> {
+    if !enabled() {
+        return None;
+    }
     for var in BIN_VARS {
         if let Some(raw) = std::env::var_os(var) {
             let path = PathBuf::from(raw);
@@ -127,6 +160,7 @@ const ENCODER_STDERR_BYTES: usize = 1024;
 
 /// A running encoder: one child, Cap'n Proto binary frames or JSON lines.
 struct Encoder {
+    path: PathBuf,
     child: Child,
     stdin: ChildStdin,
     stdout: BufReader<std::process::ChildStdout>,
@@ -265,6 +299,7 @@ fn spawn(binary: &Path, args: &[&str]) -> Option<Encoder> {
     let stdout = child.stdout.take()?;
     let stderr = child.stderr.take()?;
     let mut running = Encoder::from_child_io_mode(child, stdin, stdout, capnp);
+    running.path = binary.to_path_buf();
     running.stderr_thread = Some(std::thread::spawn(move || collect_stderr(stderr)));
     Some(running)
 }
@@ -282,6 +317,7 @@ impl Encoder {
         capnp: bool,
     ) -> Self {
         Self {
+            path: PathBuf::new(),
             child,
             stdin,
             stdout: BufReader::new(stdout),
@@ -866,7 +902,10 @@ fn encode_now(texts: &[String], query: bool) -> Option<Vec<Vec<f32>>> {
     let mut held = lock_dense()?;
     let mut noted = String::new();
     for _ in 0..2 {
-        if held.as_mut().is_none_or(|running| !running.alive()) {
+        if held
+            .as_mut()
+            .is_none_or(|running| running.path != binary || !running.alive())
+        {
             *held = Encoder::start(&binary, query);
         }
         let note = {
@@ -952,7 +991,10 @@ pub fn encode_late(text: &str) -> Option<(Vec<Vec<f32>>, Vec<f32>, Sparse)> {
     let binary = binary()?;
     let mut held = late_slot().lock().ok()?;
     for attempt in 0..2 {
-        if held.as_mut().is_none_or(|running| !running.alive()) {
+        if held
+            .as_mut()
+            .is_none_or(|running| running.path != binary || !running.alive())
+        {
             *held = Encoder::start_late(&binary);
         }
         let running = held.as_mut()?;
@@ -984,7 +1026,10 @@ pub fn encode_sparse(text: &str) -> Option<Sparse> {
     let binary = binary()?;
     let mut held = sparse_slot().lock().ok()?;
     for attempt in 0..2 {
-        if held.as_mut().is_none_or(|running| !running.alive()) {
+        if held
+            .as_mut()
+            .is_none_or(|running| running.path != binary || !running.alive())
+        {
             *held = Encoder::start_sparse(&binary);
         }
         let running = held.as_mut()?;
@@ -1122,6 +1167,11 @@ pub fn rerank(question: &str, candidates: &[String]) -> Option<Vec<f32>> {
     if candidates.is_empty() {
         return Some(Vec::new());
     }
+    // The cross-encoder is the same child as the dense ballot. The switch
+    // that leaves the encoder unstarted leaves this stage unstarted too.
+    if !enabled() {
+        return None;
+    }
     let binary = binary()?;
     // One cross-encoder answers one question at a time. A search that finds
     // it busy for longer than a moment keeps its first-stage order and says
@@ -1129,7 +1179,10 @@ pub fn rerank(question: &str, candidates: &[String]) -> Option<Vec<f32>> {
     // prompts at once made the last wait eight seconds for a two-second pass.
     let mut held = wait_for(rerank_slot(), RERANK_WAIT)?;
     for attempt in 0..2 {
-        if held.as_mut().is_none_or(|running| !running.alive()) {
+        if held
+            .as_mut()
+            .is_none_or(|running| running.path != binary || !running.alive())
+        {
             *held = Encoder::start_rerank(&binary);
         }
         let running = held.as_mut()?;
@@ -1146,12 +1199,19 @@ pub fn rerank(question: &str, candidates: &[String]) -> Option<Vec<f32>> {
 
 #[cfg(test)]
 pub fn reset_for_test() {
-    LAST_DENSE.store(0, Ordering::Relaxed);
+    // Drain any queued jobs from before the caller switched env vars, then
+    // lock each slot so any in-flight encode completes before LAST_DENSE resets.
+    if let Ok(mut queue) = pending().0.lock() {
+        for job in queue.drain(..) {
+            let _ = job.tx.send(None);
+        }
+    }
     for slot in [dense_slot(), rerank_slot(), late_slot(), sparse_slot()] {
         if let Ok(mut held) = slot.lock() {
             *held = None;
         }
     }
+    LAST_DENSE.store(0, Ordering::Relaxed);
 }
 
 /// Held while a test points `PACKSET_EMBED` at a stub, so two tests cannot
@@ -1827,5 +1887,70 @@ for reply in resps:
         let cached = std::time::Instant::now();
         assert!(!supports_capnp(&slow));
         assert!(cached.elapsed() < Duration::from_millis(100));
+    }
+
+    #[test]
+    fn the_encoder_switch_is_the_flag_or_the_off_spellings() {
+        assert!(encoder_switched_off(true, "on"));
+        assert!(encoder_switched_off(true, "yes"));
+        assert!(encoder_switched_off(false, "off"));
+        assert!(encoder_switched_off(false, "OFF"));
+        assert!(encoder_switched_off(false, " 0 "));
+        assert!(encoder_switched_off(false, "none"));
+        assert!(encoder_switched_off(false, "false"));
+        assert!(encoder_switched_off(false, "no"));
+        assert!(!encoder_switched_off(false, "on"));
+        assert!(!encoder_switched_off(false, ""));
+        assert!(!encoder_switched_off(false, "yes"));
+    }
+
+    #[test]
+    fn a_switched_off_encoder_is_not_started() {
+        let _held = EMBED.lock().unwrap_or_else(|e| e.into_inner());
+        let old_embed = std::env::var_os("PACKSET_EMBED");
+        let old_inside = std::env::var_os("INSIDE_EMBED");
+        let dir = tempfile::tempdir().unwrap();
+        let sentinel = dir.path().join("started");
+        let stub = dir.path().join("stub-embed");
+        std::fs::write(
+            &stub,
+            format!(
+                "#!/bin/sh\nprintf started > '{}'\nexit 1\n",
+                sentinel.display()
+            ),
+        )
+        .unwrap();
+        use std::os::unix::fs::PermissionsExt;
+        let mut perm = std::fs::metadata(&stub).unwrap().permissions();
+        perm.set_mode(0o755);
+        std::fs::set_permissions(&stub, perm).unwrap();
+        // SAFETY: EMBED is held, so no other test reads these variables.
+        unsafe {
+            std::env::set_var("PACKSET_EMBED", &stub);
+            std::env::set_var("INSIDE_EMBED", "off");
+        }
+        reset_for_test();
+        let encoded = encode_query("a question the encoder must not see");
+        let scored = rerank("a question", &["one claim".to_string()]);
+        let on = enabled();
+        unsafe {
+            match old_embed {
+                Some(value) => std::env::set_var("PACKSET_EMBED", value),
+                None => std::env::remove_var("PACKSET_EMBED"),
+            }
+            match old_inside {
+                Some(value) => std::env::set_var("INSIDE_EMBED", value),
+                None => std::env::remove_var("INSIDE_EMBED"),
+            }
+        }
+        reset_for_test();
+        drop(_held);
+        assert!(!on, "status would read the encoder as on");
+        assert!(encoded.is_none());
+        assert!(scored.is_none());
+        assert!(
+            !sentinel.exists(),
+            "the encoder child was started with the switch off"
+        );
     }
 }
