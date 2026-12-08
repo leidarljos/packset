@@ -1038,10 +1038,11 @@ pub fn take_query_ranked_lexical() -> bool {
 /// A query vector when an encoder is up and the slot frees within
 /// [`QUERY_ENCODER_WAIT`].
 ///
-/// A down encoder is left for a later start: the search ranks by words
-/// and a child is started aside. A live encoder that another request has
-/// is waited on for [`QUERY_ENCODER_WAIT`], plus one 10 ms poll when the
-/// slot stays busy. Past that budget the wait ends,
+/// A query after a failed encode (`LAST_DENSE` is 2) ranks by words and
+/// starts nothing. A query that finds the slot empty, with no child yet,
+/// ranks by words and starts one aside. A live encoder that another
+/// request has is waited on for [`QUERY_ENCODER_WAIT`], plus one 10 ms
+/// poll when the slot stays busy. Past that budget the wait ends,
 /// [`query_encoder_waits_shed`] counts the give-up, and the search names
 /// `rank` `lexical`. Scoring still uses the asked-for cut. Document
 /// encodes wait in [`lock_dense`] until the slot frees.
@@ -1638,9 +1639,10 @@ pub fn reset_for_test() {
     LOAD_BUDGET_MS.store(0, Ordering::Relaxed);
     STARTING.store(false, Ordering::Relaxed);
     for slot in [dense_slot(), rerank_slot(), late_slot(), sparse_slot()] {
-        if let Ok(mut held) = slot.lock() {
-            *held = None;
-        }
+        let mut held = slot.lock().unwrap_or_else(|err| err.into_inner());
+        *held = None;
+        drop(held);
+        slot.clear_poison();
     }
     LAST_DENSE.store(0, Ordering::Relaxed);
 }
@@ -1677,8 +1679,9 @@ pub(crate) static EMBED: Mutex<()> = Mutex::new(());
 /// the gate after `PACKSET_EMBED`, `INSIDE_EMBED`, the slot child,
 /// `LAST_DENSE`, and `LAST_ENCODER_FAILURE` are restored.
 ///
-/// [`pass`] admits one other thread. That thread encodes while the owning
-/// test's guard stays entered.
+/// [`pass`] admits each thread that calls it. `PASS` is thread-local, so
+/// each caller is admitted on its own and encodes while the owning test's
+/// guard stays entered.
 #[cfg(test)]
 mod slot_gate {
     use std::cell::Cell;
@@ -2367,12 +2370,38 @@ for line in sys.stdin:
         assert_eq!(found, Some(plant));
     }
 
+    /// A scoped thread panics while it has `rerank_slot` locked.
+    /// `reset_for_test` stores `None` and `clear_poison` runs after that
+    /// guard drops, so the next `lock` is `Ok` and the slot is empty.
+    #[test]
+    fn reset_clears_a_poisoned_slot() {
+        let _held = EMBED.lock().unwrap_or_else(|err| err.into_inner());
+        let gate = enter_test_slot();
+        let caught = std::panic::catch_unwind(|| {
+            std::thread::scope(|scope| {
+                scope.spawn(|| {
+                    let _guard = rerank_slot().lock().unwrap_or_else(|err| err.into_inner());
+                    panic!("poison the slot");
+                });
+            });
+        });
+        assert!(caught.is_err(), "the slot holder returned");
+        reset_for_test();
+        let locked = rerank_slot().lock();
+        assert!(locked.is_ok(), "the slot lock stayed poisoned");
+        assert!(locked.expect("rerank slot").is_none());
+        drop(gate);
+    }
+
     /// Concurrent cold starts share one child. Four searches ask at once,
     /// the stub sleeps before it answers, and one pid is written. A second
-    /// child would be a second model. Serialised on `EMBED`.
+    /// child would be a second model. The test thread enters the gate before
+    /// `PACKSET_EMBED` is set, and each worker calls `slot_gate::pass` before
+    /// the barrier, so the four `encode_now` calls meet in `lock_dense`.
     #[test]
     fn concurrent_cold_starts_share_one_encoder() {
         let _held = EMBED.lock().unwrap_or_else(|e| e.into_inner());
+        let gate = enter_test_slot();
         let old_embed = std::env::var_os("PACKSET_EMBED");
         let dir = tempfile::tempdir().unwrap();
         let pids = dir.path().join("pids");
@@ -2407,6 +2436,7 @@ for line in sys.stdin:
         for i in 0..4 {
             let barrier = std::sync::Arc::clone(&barrier);
             handles.push(std::thread::spawn(move || {
+                let _pass = super::slot_gate::pass();
                 barrier.wait();
                 encode_now(&[format!("spread {i}")], true)
             }));
@@ -2424,6 +2454,7 @@ for line in sys.stdin:
                 None => std::env::remove_var("PACKSET_EMBED"),
             }
         }
+        drop(gate);
         drop(_held);
         assert_eq!(answered, 4, "a search was not answered");
         let lines = std::fs::read_to_string(&pids).unwrap();
