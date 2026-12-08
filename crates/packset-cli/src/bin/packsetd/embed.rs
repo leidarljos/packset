@@ -2370,13 +2370,28 @@ for line in sys.stdin:
         assert_eq!(found, Some(plant));
     }
 
-    /// A scoped thread panics while it has `rerank_slot` locked.
-    /// `reset_for_test` stores `None` and `clear_poison` runs after that
-    /// guard drops, so the next `lock` is `Ok` and the slot is empty.
+    /// A scoped thread panics while `rerank_slot` stores a live child.
+    /// `reset_for_test` stores `None`, drops the slot guard, then calls
+    /// `clear_poison`, so the next `lock` is `Ok` and the slot is empty.
+    /// The pid is `Encoder`'s `child` id, read before the value moves into
+    /// the slot. After `reset_for_test`, `kill` with signal 0 returns `-1`
+    /// and sets `errno` to `ESRCH`.
     #[test]
     fn reset_clears_a_poisoned_slot() {
         let _held = EMBED.lock().unwrap_or_else(|err| err.into_inner());
         let gate = enter_test_slot();
+        let dir = tempfile::tempdir().unwrap();
+        let stub = dir.path().join("packset-embed");
+        crate::test_support::write_executable(
+            &stub,
+            "#!/usr/bin/env python3\nimport sys\nsys.stdin.read()\n",
+        );
+        let started = Encoder::start(&stub, true).expect("the stub starts");
+        let pid = started.child.id();
+        {
+            let mut slot = rerank_slot().lock().unwrap_or_else(|err| err.into_inner());
+            *slot = Some(started);
+        }
         let caught = std::panic::catch_unwind(|| {
             std::thread::scope(|scope| {
                 scope.spawn(|| {
@@ -2390,6 +2405,13 @@ for line in sys.stdin:
         let locked = rerank_slot().lock();
         assert!(locked.is_ok(), "the slot lock stayed poisoned");
         assert!(locked.expect("rerank slot").is_none());
+        // SAFETY: `kill` with signal 0 reports whether `pid` names a process.
+        let rc = unsafe { libc::kill(pid.cast_signed(), 0) };
+        let errno = std::io::Error::last_os_error().raw_os_error();
+        assert!(
+            rc == -1 && errno == Some(libc::ESRCH),
+            "child {pid} stayed after `reset_for_test` (rc {rc}, errno {errno:?})"
+        );
         drop(gate);
     }
 
@@ -2398,6 +2420,8 @@ for line in sys.stdin:
     /// child would be a second model. The test thread enters the gate before
     /// `PACKSET_EMBED` is set, and each worker calls `slot_gate::pass` before
     /// the barrier, so the four `encode_now` calls meet in `lock_dense`.
+    /// A probe calls `enter_test_slot` and reads `PACKSET_EMBED` while its
+    /// guard is live. That read is the value saved before the stub assignment.
     #[test]
     fn concurrent_cold_starts_share_one_encoder() {
         let _held = EMBED.lock().unwrap_or_else(|e| e.into_inner());
@@ -2427,8 +2451,17 @@ for line in sys.stdin:
                 log = pids.display()
             ),
         );
-        // SAFETY: EMBED is held, so no other test reads this variable.
+        // SAFETY: `EMBED` is held, so no other test reads this variable.
+        // The probe blocks in `enter_test_slot` and reads `PACKSET_EMBED`
+        // after `drop(gate)`, which runs once this variable is restored.
         unsafe { std::env::set_var("PACKSET_EMBED", &stub) };
+        let (probe_tx, probe_rx) = std::sync::mpsc::channel();
+        let probe = std::thread::spawn(move || {
+            let guard = enter_test_slot();
+            let seen = std::env::var_os("PACKSET_EMBED");
+            drop(guard);
+            probe_tx.send(seen).expect("the probe channel stays open");
+        });
         *dense_slot().lock().unwrap_or_else(|e| e.into_inner()) = None;
         LAST_DENSE.store(0, Ordering::Relaxed);
         let barrier = std::sync::Arc::new(std::sync::Barrier::new(4));
@@ -2448,13 +2481,21 @@ for line in sys.stdin:
             }
         }
         *dense_slot().lock().unwrap_or_else(|e| e.into_inner()) = None;
+        // SAFETY: `EMBED` is held. The probe reads `PACKSET_EMBED` after
+        // `drop(gate)`, and this restore runs before that drop.
         unsafe {
-            match old_embed {
+            match &old_embed {
                 Some(v) => std::env::set_var("PACKSET_EMBED", v),
                 None => std::env::remove_var("PACKSET_EMBED"),
             }
         }
         drop(gate);
+        probe.join().expect("the probe thread returned");
+        let seen = probe_rx.recv().expect("the probe sent `PACKSET_EMBED`");
+        assert_eq!(
+            seen, old_embed,
+            "the probe read the stub path from `PACKSET_EMBED`"
+        );
         drop(_held);
         assert_eq!(answered, 4, "a search was not answered");
         let lines = std::fs::read_to_string(&pids).unwrap();
