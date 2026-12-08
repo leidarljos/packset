@@ -3,11 +3,27 @@
 //! Reads `PACKSET_URL` or `INSIDE_MEMORY_URL`. search/get against packsetd; no SQLite.
 //! Does not open LMDB.
 
+use packset_core::wire::{
+    decode_http_envelope, encode_http_request_json, is_capnp_media, CAPNP_CONTENT_TYPE,
+};
 use serde::{Deserialize, Serialize};
 use std::env;
 use std::error::Error as StdError;
+use std::io::Read;
 use std::path::PathBuf;
 use std::time::Duration;
+
+/// Preferred Accept header for `/v1/*` endpoints: binary Cap'n Proto first,
+/// JSON fallback for older daemons.
+const ACCEPT_HEADER: &str = "application/x-capnp, application/json;q=0.9";
+
+/// Whether this client sends request bodies as Cap'n Proto (`PACKSET_WIRE=json`
+/// forces JSON; unset or `capnp` uses Cap'n Proto with transparent fallback).
+fn send_capnp_bodies() -> bool {
+    !env::var("PACKSET_WIRE")
+        .ok()
+        .is_some_and(|v| v.trim().eq_ignore_ascii_case("json"))
+}
 
 /// How long one request may take: `PACKSET_TIMEOUT_MS`, else thirty seconds.
 /// A write that waits behind others on a busy seat is late, not failed. The
@@ -149,7 +165,17 @@ fn send(
     body: Option<&serde_json::Value>,
     budget: Duration,
 ) -> Result<ureq::Response, Attempt> {
-    dispatch(req, body, budget, Refused::Retry)
+    dispatch_with_accept(req, body, budget, Refused::Retry, false)
+}
+
+/// Send an API request negotiating Cap'n Proto on both request and response,
+/// transparently falling back to JSON request bodies against older writers.
+fn send_api(
+    req: ureq::Request,
+    body: Option<&serde_json::Value>,
+    budget: Duration,
+) -> Result<ureq::Response, Attempt> {
+    dispatch_with_accept(req, body, budget, Refused::Retry, true)
 }
 
 fn dispatch(
@@ -158,6 +184,36 @@ fn dispatch(
     budget: Duration,
     refused: Refused,
 ) -> Result<ureq::Response, Attempt> {
+    dispatch_with_accept(req, body, budget, refused, false)
+}
+
+fn dispatch_api(
+    req: ureq::Request,
+    body: Option<&serde_json::Value>,
+    budget: Duration,
+    refused: Refused,
+) -> Result<ureq::Response, Attempt> {
+    dispatch_with_accept(req, body, budget, refused, true)
+}
+
+fn dispatch_with_accept(
+    req: ureq::Request,
+    body: Option<&serde_json::Value>,
+    budget: Duration,
+    refused: Refused,
+    negotiate_capnp: bool,
+) -> Result<ureq::Response, Attempt> {
+    let base_req = if negotiate_capnp {
+        req.set("Accept", ACCEPT_HEADER)
+    } else {
+        req
+    };
+    let capnp_bytes = if negotiate_capnp && send_capnp_bodies() {
+        body.and_then(|json| encode_http_request_json(json).ok())
+    } else {
+        None
+    };
+    let mut use_capnp_body = capnp_bytes.is_some();
     let deadline = std::time::SystemTime::now() + budget;
     let deadline_ms = deadline
         .duration_since(std::time::UNIX_EPOCH)
@@ -170,7 +226,7 @@ fn dispatch(
     loop {
         asked = asked.saturating_add(1);
         let left = budget.saturating_sub(waited).max(Duration::from_millis(1));
-        let mut attempt = req.clone().timeout(left);
+        let mut attempt = base_req.clone().timeout(left);
         if !deadline_ms.is_empty() {
             attempt = attempt.set("X-Packset-Deadline", &deadline_ms);
         }
@@ -179,9 +235,12 @@ fn dispatch(
                 attempt = attempt.set("Authorization", &format!("Bearer {token}"));
             }
         }
-        let answered = match body {
-            Some(json) => attempt.send_json(json),
-            None => attempt.call(),
+        let answered = match (body, use_capnp_body, capnp_bytes.as_deref()) {
+            (Some(_), true, Some(bytes)) => attempt
+                .set("Content-Type", CAPNP_CONTENT_TYPE)
+                .send_bytes(bytes),
+            (Some(json), _, _) => attempt.send_json(json),
+            (None, _, _) => attempt.call(),
         };
         match answered {
             Err(ureq::Error::Status(code, response)) if code == 503 || code == 429 => {
@@ -195,19 +254,29 @@ fn dispatch(
                     None => return Err(Attempt::Plain(busy_line(response))),
                 }
             }
+            // A legacy daemon that only parses JSON rejects an `application/x-capnp`
+            // body with 400 and a non-capnp Content-Type; retry once as JSON.
+            Err(ureq::Error::Status(400, ref resp))
+                if use_capnp_body
+                    && body.is_some()
+                    && !is_capnp_media(resp.header("Content-Type"))
+                    && waited < budget =>
+            {
+                use_capnp_body = false;
+            }
             Err(err) if connect_refused(&err) => {
                 if matches!(refused, Refused::Once) {
-                    return Err(Attempt::Plain(not_running(req.url())));
+                    return Err(Attempt::Plain(not_running(base_req.url())));
                 }
                 if !started_daemon {
-                    started_daemon = autostart(req.url());
+                    started_daemon = autostart(base_req.url());
                 }
                 // Nothing on this port is going to appear. The budget would
                 // only hold the sentence back. A writer this call just
                 // spawned still gets the waits, and so does a refusal from
                 // a host other than loopback.
-                if !started_daemon && loopback_port(req.url()).is_some() {
-                    return Err(Attempt::Plain(not_running(req.url())));
+                if !started_daemon && loopback_port(base_req.url()).is_some() {
+                    return Err(Attempt::Plain(not_running(base_req.url())));
                 }
                 match pause_for(wait, None, waited, budget, jitter_salt(asked)) {
                     Some(pause) => {
@@ -215,11 +284,23 @@ fn dispatch(
                         waited = waited.saturating_add(pause.charge);
                         wait = (wait * BUSY_GROWTH).min(BUSY_WAIT_CAP);
                     }
-                    None => return Err(Attempt::Plain(not_running(req.url()))),
+                    None => return Err(Attempt::Plain(not_running(base_req.url()))),
                 }
             }
             other => return other.map_err(|err| Attempt::Ureq(Box::new(err))),
         }
+    }
+}
+
+/// Decode a Cap'n Proto or JSON HTTP response into a JSON value.
+fn decode_response_value(resp: ureq::Response) -> Result<serde_json::Value, Error> {
+    if is_capnp_media(resp.header("Content-Type")) {
+        let mut bytes = Vec::new();
+        resp.into_reader().read_to_end(&mut bytes)?;
+        let (_, val) = decode_http_envelope(&bytes).map_err(Error::Bad)?;
+        Ok(val)
+    } else {
+        Ok(resp.into_json()?)
     }
 }
 
@@ -228,16 +309,30 @@ fn dispatch(
 /// The body may already start with `packsetd is busy`. That prefix is
 /// kept once. A second copy is the same sentence said twice.
 fn busy_line(response: ureq::Response) -> String {
-    let text = response.into_string().unwrap_or_default();
-    let reason = serde_json::from_str::<serde_json::Value>(&text)
-        .ok()
-        .and_then(|value| {
-            value
-                .get("error")
-                .and_then(|reason| reason.as_str())
-                .map(str::to_string)
-        })
-        .unwrap_or(text);
+    let reason = if is_capnp_media(response.header("Content-Type")) {
+        let mut bytes = Vec::new();
+        let _ = response.into_reader().read_to_end(&mut bytes);
+        decode_http_envelope(&bytes)
+            .ok()
+            .and_then(|(_, value)| {
+                value
+                    .get("error")
+                    .and_then(|reason| reason.as_str())
+                    .map(str::to_string)
+            })
+            .unwrap_or_default()
+    } else {
+        let text = response.into_string().unwrap_or_default();
+        serde_json::from_str::<serde_json::Value>(&text)
+            .ok()
+            .and_then(|value| {
+                value
+                    .get("error")
+                    .and_then(|reason| reason.as_str())
+                    .map(str::to_string)
+            })
+            .unwrap_or(text)
+    };
     one_busy_line(reason.trim())
 }
 
@@ -734,11 +829,20 @@ fn from_status(url: &str, code: u16, reason: &str) -> Error {
 fn refused(url: &str, e: Box<ureq::Error>) -> Error {
     match *e {
         ureq::Error::Status(code, response) => {
-            let text = response.into_string().unwrap_or_default();
-            let reason = serde_json::from_str::<serde_json::Value>(&text)
-                .ok()
-                .and_then(|v| v.get("error").and_then(|r| r.as_str()).map(str::to_string))
-                .unwrap_or(text);
+            let reason = if is_capnp_media(response.header("Content-Type")) {
+                let mut bytes = Vec::new();
+                let _ = response.into_reader().read_to_end(&mut bytes);
+                decode_http_envelope(&bytes)
+                    .ok()
+                    .and_then(|(_, v)| v.get("error").and_then(|r| r.as_str()).map(str::to_string))
+                    .unwrap_or_default()
+            } else {
+                let text = response.into_string().unwrap_or_default();
+                serde_json::from_str::<serde_json::Value>(&text)
+                    .ok()
+                    .and_then(|v| v.get("error").and_then(|r| r.as_str()).map(str::to_string))
+                    .unwrap_or(text)
+            };
             from_status(url, code, &reason)
         }
         other => Error::Http(Box::new(other)),
@@ -811,19 +915,17 @@ impl PacksetClient {
     pub fn workspace_for_cwd(&self, cwd: &std::path::Path) -> String {
         let abs = cwd.canonicalize().unwrap_or_else(|_| cwd.to_path_buf());
         let url = format!("{}/v1/identity", self.base);
-        let body = send(
+        let val = send_api(
             authorize(ureq::get(&url)).query("cwd", abs.to_string_lossy().as_ref()),
             None,
             timeout(),
         )
         .ok()
-        .and_then(|r| r.into_string().ok());
-        if let Some(body) = body {
-            if let Ok(val) = serde_json::from_str::<serde_json::Value>(&body) {
-                if let Some(ws) = val.get("workspace").and_then(|v| v.as_str()) {
-                    if !ws.is_empty() {
-                        return ws.to_string();
-                    }
+        .and_then(|r| decode_response_value(r).ok());
+        if let Some(val) = val {
+            if let Some(ws) = val.get("workspace").and_then(|v| v.as_str()) {
+                if !ws.is_empty() {
+                    return ws.to_string();
                 }
             }
         }
@@ -869,7 +971,7 @@ impl PacksetClient {
     pub fn get_atom(&self, workspace: &str, id: &str) -> Result<serde_json::Value, Error> {
         let encoded = path_seg(id);
         let url = format!("{}/v1/atoms/{encoded}", self.base);
-        let resp = match send(
+        let resp = match send_api(
             authorize(ureq::get(&url)).query("workspace", workspace),
             None,
             timeout(),
@@ -880,7 +982,7 @@ impl PacksetClient {
             }
             Err(e) => return Err(into_error(&url, e)),
         };
-        Ok(resp.into_json()?)
+        decode_response_value(resp)
     }
 
     pub fn list_atoms(&self, workspace: &str) -> Result<Vec<serde_json::Value>, Error> {
@@ -891,7 +993,7 @@ impl PacksetClient {
     ///
     /// # Errors
     ///
-    /// The request's, or a body that is not JSON.
+    /// The request's, or a body that is not JSON or Cap'n Proto.
     pub fn atoms_as_of(
         &self,
         workspace: &str,
@@ -902,9 +1004,8 @@ impl PacksetClient {
         if let Some(at) = as_of {
             req = req.query("as_of", at);
         }
-        let mut body: serde_json::Value = send(req, None, timeout())
-            .map_err(|e| into_error(&url, e))?
-            .into_json()?;
+        let resp = send_api(req, None, timeout()).map_err(|e| into_error(&url, e))?;
+        let mut body = decode_response_value(resp)?;
         let atoms = body
             .get_mut("atoms")
             .map(serde_json::Value::take)
@@ -931,9 +1032,8 @@ impl PacksetClient {
         if let Some(at) = as_of {
             req = req.query("as_of", at);
         }
-        let mut body: serde_json::Value = send(req, None, timeout())
-            .map_err(|e| into_error(&url, e))?
-            .into_json()?;
+        let resp = send_api(req, None, timeout()).map_err(|e| into_error(&url, e))?;
+        let mut body = decode_response_value(resp)?;
         let atoms = body
             .get_mut("atoms")
             .map(serde_json::Value::take)
@@ -949,7 +1049,7 @@ impl PacksetClient {
     ///
     /// # Errors
     ///
-    /// The request's, or a body that is not JSON.
+    /// The request's, or a body that is not JSON or Cap'n Proto.
     pub fn search_as_of(
         &self,
         workspace: &str,
@@ -1020,9 +1120,9 @@ impl PacksetClient {
         if let Some(rank) = rank.map(str::trim).filter(|s| !s.is_empty()) {
             req = req.query("rank", rank);
         }
-        let body: serde_json::Value = dispatch(req, None, budget, Refused::Once)
-            .map_err(|e| into_error(&url, e))?
-            .into_json()?;
+        let resp =
+            dispatch_api(req, None, budget, Refused::Once).map_err(|e| into_error(&url, e))?;
+        let body = decode_response_value(resp)?;
         let hits = body
             .get("hits")
             .cloned()
@@ -1048,48 +1148,47 @@ impl PacksetClient {
     ///
     /// # Errors
     ///
-    /// The request's, or a body that is not JSON.
+    /// The request's, or a body that is not JSON or Cap'n Proto.
     pub fn status(&self, workspace: Option<&str>) -> Result<serde_json::Value, Error> {
         let url = format!("{}/v1/status", self.base);
         let mut req = authorize(ureq::get(&url));
         if let Some(workspace) = workspace {
             req = req.query("workspace", workspace);
         }
-        Ok(send(req, None, timeout())
-            .map_err(|e| into_error(&url, e))?
-            .into_json()?)
+        let resp = send_api(req, None, timeout()).map_err(|e| into_error(&url, e))?;
+        decode_response_value(resp)
     }
 
     /// The set a workspace is pinned to.
     ///
     /// # Errors
     ///
-    /// The request's, or a body that is not JSON.
+    /// The request's, or a body that is not JSON or Cap'n Proto.
     pub fn pin(&self, workspace: &str) -> Result<serde_json::Value, Error> {
         let url = format!("{}/v1/pin", self.base);
-        Ok(send(
+        let resp = send_api(
             authorize(ureq::get(&url)).query("workspace", workspace),
             None,
             timeout(),
         )
-        .map_err(|e| into_error(&url, e))?
-        .into_json()?)
+        .map_err(|e| into_error(&url, e))?;
+        decode_response_value(resp)
     }
 
     /// Pin a workspace to a set.
     ///
     /// # Errors
     ///
-    /// The request's, or a body that is not JSON.
+    /// The request's, or a body that is not JSON or Cap'n Proto.
     pub fn set_pin(&self, workspace: &str, name: &str) -> Result<serde_json::Value, Error> {
         let url = format!("{}/v1/pin", self.base);
-        Ok(send(
+        let resp = send_api(
             authorize(ureq::put(&url)),
             Some(&serde_json::json!({ "workspace": workspace, "set": name, "name": name })),
             timeout(),
         )
-        .map_err(|e| into_error(&url, e))?
-        .into_json()?)
+        .map_err(|e| into_error(&url, e))?;
+        decode_response_value(resp)
     }
 
     /// The deed accessions a workspace's live atoms cite, sorted.
@@ -1099,16 +1198,16 @@ impl PacksetClient {
     ///
     /// # Errors
     ///
-    /// The request's, or a body that is not JSON.
+    /// The request's, or a body that is not JSON or Cap'n Proto.
     pub fn accessions(&self, workspace: &str) -> Result<Vec<String>, Error> {
         let url = format!("{}/v1/accessions", self.base);
-        let body: serde_json::Value = send(
+        let resp = send_api(
             authorize(ureq::get(&url)).query("workspace", workspace),
             None,
             timeout(),
         )
-        .map_err(|e| into_error(&url, e))?
-        .into_json()?;
+        .map_err(|e| into_error(&url, e))?;
+        let body = decode_response_value(resp)?;
         let found = body
             .get("accessions")
             .cloned()
@@ -1122,7 +1221,7 @@ impl PacksetClient {
     ///
     /// # Errors
     ///
-    /// The request's, or a body that is not JSON.
+    /// The request's, or a body that is not JSON or Cap'n Proto.
     pub fn atoms(&self, workspace: &str) -> Result<Vec<serde_json::Value>, Error> {
         self.atoms_as_of(workspace, None)
     }
@@ -1132,22 +1231,22 @@ impl PacksetClient {
     ///
     /// # Errors
     ///
-    /// The request's, or a body that is not JSON.
+    /// The request's, or a body that is not JSON or Cap'n Proto.
     pub fn atoms_of_kind(
         &self,
         workspace: &str,
         kind: &str,
     ) -> Result<Vec<serde_json::Value>, Error> {
         let url = format!("{}/v1/atoms", self.base);
-        let body: serde_json::Value = send(
+        let resp = send_api(
             authorize(ureq::get(&url))
                 .query("workspace", workspace)
                 .query("kind", kind),
             None,
             timeout(),
         )
-        .map_err(|e| into_error(&url, e))?
-        .into_json()?;
+        .map_err(|e| into_error(&url, e))?;
+        let body = decode_response_value(resp)?;
         Ok(body
             .get("atoms")
             .and_then(serde_json::Value::as_array)
@@ -1159,22 +1258,22 @@ impl PacksetClient {
     ///
     /// # Errors
     ///
-    /// The request's, or a body that is not JSON.
+    /// The request's, or a body that is not JSON or Cap'n Proto.
     pub fn citers(
         &self,
         workspace: &str,
         accession: &str,
     ) -> Result<Vec<serde_json::Value>, Error> {
         let url = format!("{}/v1/citers", self.base);
-        let body: serde_json::Value = send(
+        let resp = send_api(
             authorize(ureq::get(&url))
                 .query("workspace", workspace)
                 .query("accession", accession),
             None,
             timeout(),
         )
-        .map_err(|e| into_error(&url, e))?
-        .into_json()?;
+        .map_err(|e| into_error(&url, e))?;
+        let body = decode_response_value(resp)?;
         let found = body
             .get("atoms")
             .cloned()
@@ -1195,7 +1294,7 @@ impl PacksetClient {
     /// # Errors
     ///
     /// [`Error::Bad`] when the workspace does not hold that atom, else the
-    /// request's or a body that is not JSON.
+    /// request's or a body that is not JSON or Cap'n Proto.
     pub fn delete_atom(
         &self,
         workspace: &str,
@@ -1210,14 +1309,14 @@ impl PacksetClient {
         if let Some(accession) = why {
             body["why"] = serde_json::Value::String(accession.to_string());
         }
-        let resp = match send(authorize(ureq::post(&url)), Some(&body), timeout()) {
+        let resp = match send_api(authorize(ureq::post(&url)), Some(&body), timeout()) {
             Ok(resp) => resp,
             Err(Attempt::Ureq(e)) if matches!(*e, ureq::Error::Status(404, _)) => {
                 return Err(Error::Bad(format!("no atom {id}")));
             }
             Err(e) => return Err(into_error(&url, e)),
         };
-        Ok(resp.into_json()?)
+        decode_response_value(resp)
     }
 
     /// Move one atom along the review clock: recalled, or lapsed.
@@ -1228,7 +1327,7 @@ impl PacksetClient {
         recalled: bool,
     ) -> Result<serde_json::Value, Error> {
         let url = format!("{}/v1/grade", self.base);
-        let body: serde_json::Value = send(
+        let resp = send_api(
             authorize(ureq::post(&url)),
             Some(&serde_json::json!({
                 "workspace": workspace,
@@ -1237,37 +1336,34 @@ impl PacksetClient {
             })),
             timeout(),
         )
-        .map_err(|e| into_error(&url, e))?
-        .into_json()?;
-        Ok(body)
+        .map_err(|e| into_error(&url, e))?;
+        decode_response_value(resp)
     }
 
     /// The link graph's communities, largest first.
     /// The claims the link graph turns on, highest first.
     pub fn hubs(&self, workspace: &str, limit: usize) -> Result<serde_json::Value, Error> {
         let url = format!("{}/v1/hubs", self.base);
-        let body: serde_json::Value = send(
+        let resp = send_api(
             authorize(ureq::get(&url))
                 .query("workspace", workspace)
                 .query("limit", &limit.to_string()),
             None,
             timeout(),
         )
-        .map_err(|e| into_error(&url, e))?
-        .into_json()?;
-        Ok(body)
+        .map_err(|e| into_error(&url, e))?;
+        decode_response_value(resp)
     }
 
     pub fn islands(&self, workspace: &str) -> Result<serde_json::Value, Error> {
         let url = format!("{}/v1/islands", self.base);
-        let body: serde_json::Value = send(
+        let resp = send_api(
             authorize(ureq::get(&url)).query("workspace", workspace),
             None,
             timeout(),
         )
-        .map_err(|e| into_error(&url, e))?
-        .into_json()?;
-        Ok(body)
+        .map_err(|e| into_error(&url, e))?;
+        decode_response_value(resp)
     }
 
     /// Claims that fired together: their links gain weight.
@@ -1280,7 +1376,7 @@ impl PacksetClient {
     ///
     /// # Errors
     ///
-    /// The request's, or a body that is not JSON.
+    /// The request's, or a body that is not JSON or Cap'n Proto.
     pub fn fire_as(
         &self,
         workspace: &str,
@@ -1288,16 +1384,15 @@ impl PacksetClient {
         lens: Option<&str>,
     ) -> Result<serde_json::Value, Error> {
         let url = format!("{}/v1/fire", self.base);
-        let body: serde_json::Value = send(
+        let resp = send_api(
             authorize(ureq::post(&url)),
             Some(
                 &serde_json::json!({"workspace": workspace, "ids": ids, "as": lens.unwrap_or("")}),
             ),
             timeout(),
         )
-        .map_err(|e| into_error(&url, e))?
-        .into_json()?;
-        Ok(body)
+        .map_err(|e| into_error(&url, e))?;
+        decode_response_value(resp)
     }
 
     /// Consolidate the workspace: every claim that replaces an earlier one
@@ -1305,14 +1400,13 @@ impl PacksetClient {
     /// false reports the pairs and writes nothing.
     pub fn consolidate(&self, workspace: &str, apply: bool) -> Result<serde_json::Value, Error> {
         let url = format!("{}/v1/consolidate", self.base);
-        let body: serde_json::Value = send(
+        let resp = send_api(
             authorize(ureq::post(&url)),
             Some(&serde_json::json!({"workspace": workspace, "apply": apply})),
             timeout(),
         )
-        .map_err(|e| into_error(&url, e))?
-        .into_json()?;
-        Ok(body)
+        .map_err(|e| into_error(&url, e))?;
+        decode_response_value(resp)
     }
 
     /// Sweep a workspace for neglect: reviews left due past twice their
@@ -1320,17 +1414,16 @@ impl PacksetClient {
     ///
     /// # Errors
     ///
-    /// The request's, or a body that is not JSON.
+    /// The request's, or a body that is not JSON or Cap'n Proto.
     pub fn sweep(&self, workspace: &str) -> Result<serde_json::Value, Error> {
         let url = format!("{}/v1/sweep", self.base);
-        let body: serde_json::Value = send(
+        let resp = send_api(
             authorize(ureq::post(&url)),
             Some(&serde_json::json!({"workspace": workspace})),
             timeout(),
         )
-        .map_err(|e| into_error(&url, e))?
-        .into_json()?;
-        Ok(body)
+        .map_err(|e| into_error(&url, e))?;
+        decode_response_value(resp)
     }
 
     /// Drop a scratch workspace's live atoms, no deed; its tombstones stay.
@@ -1339,17 +1432,16 @@ impl PacksetClient {
     ///
     /// # Errors
     ///
-    /// The request's, or a body that is not JSON.
+    /// The request's, or a body that is not JSON or Cap'n Proto.
     pub fn forget_workspace(&self, workspace: &str) -> Result<serde_json::Value, Error> {
         let url = format!("{}/v1/forget", self.base);
-        let body: serde_json::Value = send(
+        let resp = send_api(
             authorize(ureq::post(&url)),
             Some(&serde_json::json!({"workspace": workspace})),
             timeout(),
         )
-        .map_err(|e| into_error(&url, e))?
-        .into_json()?;
-        Ok(body)
+        .map_err(|e| into_error(&url, e))?;
+        decode_response_value(resp)
     }
 
     /// The memories a cue activates, strongest first; with `fire`, the top
@@ -1369,7 +1461,7 @@ impl PacksetClient {
     ///
     /// # Errors
     ///
-    /// The request's, or a body that is not JSON.
+    /// The request's, or a body that is not JSON or Cap'n Proto.
     pub fn activate_as(
         &self,
         workspace: &str,
@@ -1377,6 +1469,24 @@ impl PacksetClient {
         limit: u32,
         fire: bool,
         lens: Option<&str>,
+    ) -> Result<serde_json::Value, Error> {
+        self.activate_mode(workspace, q, limit, fire, lens, None)
+    }
+
+    /// [`Self::activate_as`] with an explicit activation mode (`"spread"` or
+    /// `"ppr"` for Personalized PageRank).
+    ///
+    /// # Errors
+    ///
+    /// The request's, or a body that is not JSON or Cap'n Proto.
+    pub fn activate_mode(
+        &self,
+        workspace: &str,
+        q: &str,
+        limit: u32,
+        fire: bool,
+        lens: Option<&str>,
+        mode: Option<&str>,
     ) -> Result<serde_json::Value, Error> {
         let url = format!("{}/v1/activate", self.base);
         let mut req = authorize(ureq::get(&url))
@@ -1387,10 +1497,11 @@ impl PacksetClient {
         if let Some(name) = lens.filter(|n| !n.trim().is_empty()) {
             req = req.query("as", name);
         }
-        let body: serde_json::Value = send(req, None, timeout())
-            .map_err(|e| into_error(&url, e))?
-            .into_json()?;
-        Ok(body)
+        if let Some(mode) = mode.filter(|m| !m.trim().is_empty()) {
+            req = req.query("mode", mode);
+        }
+        let resp = send_api(req, None, timeout()).map_err(|e| into_error(&url, e))?;
+        decode_response_value(resp)
     }
 
     /// The live atoms of one named set in a workspace: a persona's own
@@ -1398,22 +1509,22 @@ impl PacksetClient {
     ///
     /// # Errors
     ///
-    /// The request's, or a body that is not JSON.
+    /// The request's, or a body that is not JSON or Cap'n Proto.
     pub fn atoms_in_set(
         &self,
         workspace: &str,
         set: &str,
     ) -> Result<Vec<serde_json::Value>, Error> {
         let url = format!("{}/v1/pack", self.base);
-        let body: serde_json::Value = send(
+        let resp = send_api(
             authorize(ureq::get(&url))
                 .query("workspace", workspace)
                 .query("set", set),
             None,
             timeout(),
         )
-        .map_err(|e| into_error(&url, e))?
-        .into_json()?;
+        .map_err(|e| into_error(&url, e))?;
+        let body = decode_response_value(resp)?;
         Ok(body
             .get("atoms")
             .and_then(serde_json::Value::as_array)
@@ -1423,10 +1534,9 @@ impl PacksetClient {
 
     pub fn post_atom(&self, atom: &serde_json::Value) -> Result<serde_json::Value, Error> {
         let url = format!("{}/v1/atoms", self.base);
-        let body: serde_json::Value = send(authorize(ureq::post(&url)), Some(atom), timeout())
-            .map_err(|e| into_error(&url, e))?
-            .into_json()?;
-        Ok(body)
+        let resp = send_api(authorize(ureq::post(&url)), Some(atom), timeout())
+            .map_err(|e| into_error(&url, e))?;
+        decode_response_value(resp)
     }
 }
 
@@ -2068,5 +2178,135 @@ mod tests {
         assert_eq!(body["ok"], true, "{body}");
         assert!(stamp > before, "{stamp} <= {before}");
         assert!(stamp < before + 60_000, "{stamp} is not this budget");
+    }
+
+    #[test]
+    fn set_pin_sends_set_field_and_decodes_capnp_response() {
+        use packset_core::wire::{decode_http_request_map, encode_http_envelope};
+        use std::io::{BufRead, BufReader, Read, Write};
+        let _env = ENV_LOCK.lock().unwrap();
+        let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let client = PacksetClient::new(format!("http://{}", listener.local_addr().unwrap()));
+        let handle = std::thread::spawn(move || {
+            let (stream, _) = listener.accept().unwrap();
+            let mut reader = BufReader::new(&stream);
+            let mut length = 0usize;
+            let mut content_type = String::new();
+            let mut accept = String::new();
+            let mut line = String::new();
+            while reader.read_line(&mut line).is_ok_and(|n| n > 2) {
+                let lower = line.to_ascii_lowercase();
+                if let Some(v) = lower.strip_prefix("content-length:") {
+                    length = v.trim().parse().unwrap_or(0);
+                } else if let Some(v) = lower.strip_prefix("content-type:") {
+                    content_type = v.trim().to_string();
+                } else if let Some(v) = lower.strip_prefix("accept:") {
+                    accept = v.trim().to_string();
+                }
+                line.clear();
+            }
+            let mut body = vec![0u8; length];
+            reader.read_exact(&mut body).unwrap();
+            assert!(is_capnp_media(Some(&content_type)), "{content_type}");
+            assert!(is_capnp_media(Some(&accept)), "{accept}");
+            let map = decode_http_request_map(&body).unwrap();
+            assert_eq!(map.get("workspace").and_then(|v| v.as_str()), Some("seat"));
+            assert_eq!(map.get("set").and_then(|v| v.as_str()), Some("review"));
+            let reply = encode_http_envelope(
+                200,
+                "/v1/pin",
+                &serde_json::json!({"workspace": "seat", "set": "review"}),
+            )
+            .unwrap();
+            let head = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: {CAPNP_CONTENT_TYPE}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                reply.len()
+            );
+            (&stream).write_all(head.as_bytes()).unwrap();
+            (&stream).write_all(&reply).unwrap();
+        });
+        let got = client.set_pin("seat", "review").unwrap();
+        handle.join().unwrap();
+        assert_eq!(got["set"], "review");
+    }
+
+    #[test]
+    fn capnp_error_and_legacy_json_fallback_work() {
+        use packset_core::wire::encode_http_envelope;
+        use std::io::{BufRead, BufReader, Read, Write};
+        let _env = ENV_LOCK.lock().unwrap();
+
+        // 1. Cap'n Proto error envelope is decoded cleanly by refused().
+        let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let client = PacksetClient::new(format!("http://{}", listener.local_addr().unwrap()));
+        let handle = std::thread::spawn(move || {
+            let (stream, _) = listener.accept().unwrap();
+            let mut reader = BufReader::new(&stream);
+            let mut line = String::new();
+            while reader.read_line(&mut line).is_ok_and(|n| n > 2) {
+                line.clear();
+            }
+            let reply =
+                encode_http_envelope(400, "/v1/search", &serde_json::json!({"error": "bad rank"}))
+                    .unwrap();
+            let head = format!(
+                "HTTP/1.1 400 Bad Request\r\nContent-Type: {CAPNP_CONTENT_TYPE}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                reply.len()
+            );
+            (&stream).write_all(head.as_bytes()).unwrap();
+            (&stream).write_all(&reply).unwrap();
+        });
+        let err = client.search("seat", "q", 5).unwrap_err().to_string();
+        handle.join().unwrap();
+        assert!(err.contains("400") && err.contains("bad rank"), "{err}");
+
+        // 2. Legacy JSON-only server returning 400 on capnp body gets retried as JSON.
+        let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let client = PacksetClient::new(format!("http://{}", listener.local_addr().unwrap()));
+        let handle = std::thread::spawn(move || {
+            for attempt in 0..2 {
+                let (stream, _) = listener.accept().unwrap();
+                let mut reader = BufReader::new(&stream);
+                let mut length = 0usize;
+                let mut content_type = String::new();
+                let mut line = String::new();
+                while reader.read_line(&mut line).is_ok_and(|n| n > 2) {
+                    let lower = line.to_ascii_lowercase();
+                    if let Some(v) = lower.strip_prefix("content-length:") {
+                        length = v.trim().parse().unwrap_or(0);
+                    } else if let Some(v) = lower.strip_prefix("content-type:") {
+                        content_type = v.trim().to_string();
+                    }
+                    line.clear();
+                }
+                let mut body = vec![0u8; length];
+                reader.read_exact(&mut body).unwrap();
+                if attempt == 0 {
+                    assert!(is_capnp_media(Some(&content_type)));
+                    let err_body = r#"{"error":"invalid json"}"#;
+                    let resp = format!(
+                        "HTTP/1.1 400 Bad Request\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{err_body}",
+                        err_body.len()
+                    );
+                    (&stream).write_all(resp.as_bytes()).unwrap();
+                } else {
+                    assert!(
+                        content_type.starts_with("application/json"),
+                        "{content_type}"
+                    );
+                    let parsed: serde_json::Value = serde_json::from_slice(&body).unwrap();
+                    assert_eq!(parsed["set"], "ops");
+                    let ok_body = r#"{"workspace":"seat","set":"ops"}"#;
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{ok_body}",
+                        ok_body.len()
+                    );
+                    (&stream).write_all(resp.as_bytes()).unwrap();
+                }
+            }
+        });
+        let got = client.set_pin("seat", "ops").unwrap();
+        handle.join().unwrap();
+        assert_eq!(got["set"], "ops");
     }
 }

@@ -1229,7 +1229,7 @@ pub fn rank_trust(atom: &Map<String, Value>, missing: f64) -> f64 {
 pub fn is_due(atom: &Map<String, Value>, now: &str) -> bool {
     match atom.get("due_at") {
         None | Some(Value::Null) => false,
-        Some(Value::String(s)) if s.is_empty() => false,
+        Some(Value::String(s)) => !s.is_empty() && s.as_str() <= now,
         Some(other) => value_text(other).as_str() <= now,
     }
 }
@@ -2536,7 +2536,7 @@ The build failed. Look at the log. It is the writer.";
         );
         let seat = lesson(
             "The probe gauge reads zeta after the eta valve opens.",
-            Some(json!(["seat:claude", "horizon:transient"])),
+            Some(json!(["seat:alpha", "horizon:transient"])),
         );
         assert!(
             replaces(&seat, &old),

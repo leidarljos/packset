@@ -123,7 +123,7 @@ fn old_pack(home: &Path, count: usize, dims: usize) {
     for i in 0..count {
         let id = format!("{i:032x}");
         let record = format!(
-            r#"{{"schema":"inside.atom/v1","kind":"lesson","level":"explicit","text":"The parser number {i} settled the header question.","workspace":"w","origin":"user-declared","entities":["parser","n{i}"],"id":"{id}","ts":"{REWRITTEN}","valid_from":"{WRITTEN}","tombstone":false,"links":[],"due_at":"2026-12-01T00:00:00.000Z","review":{{"reps":0,"interval_s":86400,"ease":2.5,"stability":1.0,"difficulty":5.0,"last":"{WRITTEN}"}},"embedding":{vector}}}"#
+            r#"{{"schema":"inside.atom/v1","kind":"lesson","level":"explicit","text":"The parser number {i} settled the header question.","workspace":"w","origin":"user-declared","entities":["parser","n{i}"],"id":"{id}","ts":"{REWRITTEN}","valid_from":"{WRITTEN}","tombstone":false,"links":[],"due_at":"2099-12-01T00:00:00.000Z","review":{{"reps":0,"interval_s":86400,"ease":2.5,"stability":1.0,"difficulty":5.0,"last":"{WRITTEN}"}},"embedding":{vector}}}"#
         );
         db.put(&mut wtxn, format!("w\0{id}").as_bytes(), record.as_bytes())
             .unwrap();

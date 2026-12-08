@@ -69,15 +69,37 @@ pub fn sort_atoms(atoms: &[Record], now: &str) -> Vec<Record> {
     let mut out = atoms.to_vec();
     out.sort_by(|a, b| {
         let due = record::is_due(b, now).cmp(&record::is_due(a, now));
+        let ta = trust_of(a);
+        let tb = trust_of(b);
+        let ra = retrievability_of(a, now);
+        let rb = retrievability_of(b, now);
         due.then_with(|| {
-            trust_of(b)
-                .partial_cmp(&trust_of(a))
-                .unwrap_or(std::cmp::Ordering::Equal)
+            (if tb.is_finite() {
+                tb
+            } else {
+                f64::NEG_INFINITY
+            })
+            .total_cmp(
+                &(if ta.is_finite() {
+                    ta
+                } else {
+                    f64::NEG_INFINITY
+                }),
+            )
         })
         .then_with(|| {
-            retrievability_of(b, now)
-                .partial_cmp(&retrievability_of(a, now))
-                .unwrap_or(std::cmp::Ordering::Equal)
+            (if rb.is_finite() {
+                rb
+            } else {
+                f64::NEG_INFINITY
+            })
+            .total_cmp(
+                &(if ra.is_finite() {
+                    ra
+                } else {
+                    f64::NEG_INFINITY
+                }),
+            )
         })
         .then_with(|| ts_of(b).cmp(ts_of(a)))
         .then_with(|| id_of(a).cmp(id_of(b)))

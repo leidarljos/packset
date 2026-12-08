@@ -20,6 +20,7 @@ homepage = "https://leidarljos.github.io/packset/"
 
 [workspace.dependencies]
 anyhow = "1"
+capnp = "0.27"
 # Snowball, which is Porter's suffix stripping as its author later revised it.
 rust-stemmers = "1"
 snapper-fmt = { version = "0.11.9", default-features = false }

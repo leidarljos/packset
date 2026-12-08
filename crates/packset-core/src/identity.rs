@@ -63,27 +63,45 @@ pub fn normalize_remote(url: &str) -> Result<String, String> {
     if raw.is_empty() {
         return Err("empty git remote".into());
     }
-    for scheme in ["http://", "https://", "ssh://"] {
+    for scheme in ["http://", "https://", "ssh://", "git://"] {
         if let Some(rest) = raw.strip_prefix(scheme) {
-            let rest = rest.split_once('@').map_or(rest, |(_, after)| after);
-            let (host, path) = rest.split_once('/').ok_or_else(|| bad(raw))?;
-            let host = host.split_once(':').map_or(host, |(h, _)| h);
-            return Ok(format!(
-                "git:{host}/{}",
-                path.trim_start_matches('/').trim_end_matches(".git")
-            ));
+            let (authority, path) = rest.split_once('/').ok_or_else(|| bad(raw))?;
+            let host_port = authority
+                .rsplit_once('@')
+                .map_or(authority, |(_, after)| after);
+            let host = host_port
+                .split_once(':')
+                .map_or(host_port, |(h, _)| h)
+                .to_ascii_lowercase();
+            let clean_path = path
+                .trim_matches('/')
+                .strip_suffix(".git")
+                .unwrap_or_else(|| path.trim_matches('/'))
+                .trim_end_matches('/');
+            if host.is_empty() || clean_path.is_empty() {
+                return Err(bad(raw));
+            }
+            return Ok(format!("git:{host}/{clean_path}"));
         }
     }
-    // scp-like: [user@]host:path
-    let rest = raw.split_once('@').map_or(raw, |(_, after)| after);
-    let (host, path) = rest
+    // scp-like: [user@]host:path (strip user@ only inside the host prefix, not the path)
+    let (host_part, path) = raw
         .split_once(':')
-        .or_else(|| rest.split_once('/'))
+        .or_else(|| raw.split_once('/'))
         .ok_or_else(|| bad(raw))?;
-    if host.is_empty() || path.is_empty() {
+    let host = host_part
+        .rsplit_once('@')
+        .map_or(host_part, |(_, after)| after)
+        .to_ascii_lowercase();
+    let clean_path = path
+        .trim_matches('/')
+        .strip_suffix(".git")
+        .unwrap_or_else(|| path.trim_matches('/'))
+        .trim_end_matches('/');
+    if host.is_empty() || clean_path.is_empty() {
         return Err(bad(raw));
     }
-    Ok(format!("git:{host}/{}", path.trim_end_matches(".git")))
+    Ok(format!("git:{host}/{clean_path}"))
 }
 
 fn bad(raw: &str) -> String {
@@ -167,6 +185,22 @@ mod tests {
         assert!(normalize_remote("").is_err());
         assert!(normalize_remote("   ").is_err());
         assert!(normalize_remote("just-a-word").is_err());
+    }
+
+    #[test]
+    fn at_sign_in_path_does_not_strip_the_host() {
+        assert_eq!(
+            normalize_remote("https://example.com/@org/widgets.git").unwrap(),
+            "git:example.com/@org/widgets"
+        );
+        assert_eq!(
+            normalize_remote("git@example.com:@org/widgets.git").unwrap(),
+            "git:example.com/@org/widgets"
+        );
+        assert_eq!(
+            normalize_remote("git://EXAMPLE.COM/acme/widgets.git/").unwrap(),
+            "git:example.com/acme/widgets"
+        );
     }
 
     #[test]

@@ -37,6 +37,7 @@ path = "src/bin/packset-mcp/main.rs"
 
 [dependencies]
 anyhow.workspace = true
+capnp.workspace = true
 libc = "0.2"
 packset-client.workspace = true
 serde.workspace = true

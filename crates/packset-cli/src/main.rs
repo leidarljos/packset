@@ -148,7 +148,12 @@ fn run() -> anyhow::Result<()> {
             Ok(())
         }
         "stop" => stop(port),
-        "status" => status(port, args.switch("--all"), args.first()),
+        "status" => status(
+            port,
+            args.switch("--all"),
+            args.switch("--capnp"),
+            args.first(),
+        ),
         "port" => {
             println!("{port}");
             Ok(())
@@ -176,7 +181,7 @@ fn run() -> anyhow::Result<()> {
         "fire" => fire(&args),
         "grade" => grade(&args),
         "pin" => pin(args.first()),
-        "accessions" => accessions(args.first()),
+        "accessions" => accessions(args.first(), args.switch("--capnp")),
         "atoms" => atoms(&args),
         "export" => export(&args),
         "citers" => citers(args.first(), args.second()),
@@ -222,10 +227,14 @@ fn spec(verb: &str) -> Option<Spec> {
         },
         "stop" | "port" | "url" | "which" | "migrate-home" => NOTHING,
         "status" => Spec {
-            switches: &["--all"],
+            switches: &["--all", "--capnp"],
             ..ONE_WORKSPACE
         },
-        "due" | "sweep" | "forget" | "islands" | "hubs" | "pin" | "accessions" => ONE_WORKSPACE,
+        "due" | "sweep" | "forget" | "islands" | "hubs" | "pin" => ONE_WORKSPACE,
+        "accessions" => Spec {
+            switches: &["--capnp"],
+            ..ONE_WORKSPACE
+        },
         "retract" => Spec {
             values: &["--workspace", "--why"],
             switches: &[],
@@ -240,13 +249,13 @@ fn spec(verb: &str) -> Option<Spec> {
         },
         "search" => Spec {
             values: &["--workspace", "--as-of", "--rank"],
-            switches: &["--rerank"],
+            switches: &["--rerank", "--capnp"],
             most: None,
             text: true,
         },
         "island" => Spec {
             values: &["--workspace"],
-            switches: &["--fire"],
+            switches: &["--fire", "--ppr"],
             most: None,
             text: true,
         },
@@ -264,6 +273,7 @@ fn spec(verb: &str) -> Option<Spec> {
         },
         "atoms" => Spec {
             values: &["--as-of"],
+            switches: &["--capnp"],
             ..ONE_WORKSPACE
         },
         "export" => Spec {
@@ -443,21 +453,21 @@ fn usage() -> String {
          retract ID [--workspace WS] [--why ACCESSION]  withdraw one claim; the deed that showed it wrong, or none\n\
          start [--owned]        the writer alone. With --owned this process stays, and the writer exits when it does\n\
          stop                   stop the writer\n\
-         status [--all | WORKSPACE]  counts by kind, pin, index; --all over every workspace\n\
+         status [--all | WORKSPACE] [--capnp]  counts by kind, pin, index; --all over every workspace\n\
          port | url | which\n\
          migrate-home           move ~/.ljos/memory to $XDG_DATA_HOME/packset; the writer must be stopped\n\
          remember [--workspace WS] TEXT   one lesson\n\
          prefer [--workspace WS] TEXT     one standing preference\n\
-         search [--workspace WS] [--as-of TS] [--rerank] [--rank MODE] QUERY  ranked claims live now, or at TS\n\
+         search [--workspace WS] [--as-of TS] [--rerank] [--rank MODE] [--capnp] QUERY  ranked claims live now, or at TS\n\
          due [WORKSPACE]        claims whose review clock has run out\n\
          islands [WORKSPACE]    the link graph's clusters, largest first\n\
          hubs [WORKSPACE]       the claims the link graph turns on, highest first\n\
-         island [--workspace WS] [--fire] CUE   the memories a cue activates\n\
+         island [--workspace WS] [--fire] [--ppr] CUE   the memories a cue activates (or PPR)\n\
          fire [--workspace WS] ID ID...   these claims fired together; their links gain weight\n\
          grade ID [--lapsed] [WS]  mark a review recalled, or lapsed\n\
          pin [NAME]             read, or set, the pinned set\n\
-         accessions [WORKSPACE] deed accessions live atoms cite\n\
-         atoms [--as-of TS] [WS] live-now atoms, or those live at TS\n\
+         accessions [--capnp] [WORKSPACE] deed accessions live atoms cite\n\
+         atoms [--as-of TS] [--capnp] [WS] live-now atoms, or those live at TS\n\
          citers ACCESSION [WS]  the live atoms citing one accession\n\
          export --into DIR [WS] atoms to a satchel; the count on stderr; cited accessions on stdout"
         .to_string()
@@ -1017,6 +1027,15 @@ fn print_url(port: u16) {
     println!("INSIDE_MEMORY_URL=http://127.0.0.1:{port}");
 }
 
+fn write_capnp_stdout(path: &str, value: &serde_json::Value) -> anyhow::Result<()> {
+    let bytes = packset_core::wire::encode_http_envelope(200, path, value)
+        .map_err(|e| anyhow::anyhow!(e))?;
+    let mut out = std::io::stdout().lock();
+    out.write_all(&bytes)?;
+    out.flush()?;
+    Ok(())
+}
+
 /// The directory this ensure will open. The same resolution the writer uses.
 fn pack_home() -> PathBuf {
     packset_core::home::resolve().unwrap_or_else(|| PathBuf::from(".").join("packset"))
@@ -1100,7 +1119,7 @@ fn embed_switched_off(raw: &str) -> bool {
     )
 }
 
-fn status(port: u16, all: bool, given: Option<&str>) -> anyhow::Result<()> {
+fn status(port: u16, all: bool, capnp: bool, given: Option<&str>) -> anyhow::Result<()> {
     let client = client()?;
     // A named PACKSET_URL points the read at that writer; the loopback
     // port gates only when the URL did not name one.
@@ -1131,6 +1150,9 @@ fn status(port: u16, all: bool, given: Option<&str>) -> anyhow::Result<()> {
     // for another home answers /health and then refuses the token; saying
     // up before that refusal looks like the pack opened.
     let detail = client.status(scope.as_deref())?;
+    if capnp {
+        return write_capnp_stdout("/v1/status", &detail);
+    }
     // The up line is for a person. Stdout stays the object, so
     // `packset status seat | jq .embedder` reads it.
     eprintln!("packset: up on {} ({})", client.base(), health.trim());
@@ -1296,6 +1318,9 @@ fn search(args: &Args) -> anyhow::Result<()> {
         args.switch("--rerank"),
         args.value("--rank"),
     )?;
+    if args.switch("--capnp") {
+        return write_capnp_stdout("/v1/search", &serde_json::json!({ "hits": found.hits }));
+    }
     // The stage is what the howto says this command reports. A search that
     // did not ask for one keeps the workspace line and the rows.
     if args.switch("--rerank") {
@@ -1397,7 +1422,7 @@ fn retract(args: &Args) -> anyhow::Result<()> {
 fn due(given: Option<&str>) -> anyhow::Result<()> {
     let workspace = workspace(given)?;
     let now = packset_core::clock::utcnow();
-    let held = client()?.atoms_as_of(&workspace, None)?;
+    let held = client()?.atoms_without_vectors(&workspace, None)?;
     let mut atoms: Vec<serde_json::Value> = held
         .iter()
         .filter(|a| {
@@ -1436,10 +1461,7 @@ fn due(given: Option<&str>) -> anyhow::Result<()> {
 /// One line per island: size, then the first claim in it.
 /// One line per hub: score, links, id, text.
 fn hubs(given: Option<&str>) -> anyhow::Result<()> {
-    let workspace = match given {
-        Some(w) => w.to_string(),
-        None => client()?.workspace(),
-    };
+    let workspace = workspace(given)?;
     let body = client()?.hubs(&workspace, 10)?;
     for hub in body["hubs"].as_array().into_iter().flatten() {
         println!(
@@ -1543,12 +1565,14 @@ fn fire(args: &Args) -> anyhow::Result<()> {
 /// Stdout stays the table, so a miss does not look like a row.
 fn island(args: &Args) -> anyhow::Result<()> {
     let firing = args.switch("--fire");
+    let ppr = args.switch("--ppr");
     let cue = args.positional.join(" ").trim().to_string();
     if cue.is_empty() {
         anyhow::bail!("island: pass the cue, the task or question at hand");
     }
     let workspace = workspace(args.value("--workspace"))?;
-    let body = client()?.activate(&workspace, &cue, 24, firing)?;
+    let mode = ppr.then_some("ppr");
+    let body = client()?.activate_mode(&workspace, &cue, 24, firing, None, mode)?;
     let rows = body["island"].as_array().map(Vec::as_slice).unwrap_or(&[]);
     if rows.is_empty() {
         eprintln!("{}", island_empty_line(&workspace, &cue, &body));
@@ -1624,12 +1648,15 @@ fn nothing_live_line(ts: &str) -> String {
     format!("packset: nothing was live at {ts}")
 }
 
-/// Live-now atoms, or those live at `--as-of`, one JSON object a line.
+/// Live-now atoms, or those live at `--as-of`, one JSON object a line (or Cap'n Proto with `--capnp`).
 fn atoms(args: &Args) -> anyhow::Result<()> {
     let workspace = workspace(args.first())?;
     let as_of = args.value("--as-of");
     eprintln!("packset: workspace {workspace}");
     let found = client()?.atoms_as_of(&workspace, as_of)?;
+    if args.switch("--capnp") {
+        return write_capnp_stdout("/v1/atoms", &serde_json::json!({ "atoms": found }));
+    }
     if found.is_empty() {
         if let Some(ts) = as_of.filter(|ts| !ts.is_empty()) {
             eprintln!("{}", nothing_live_line(ts));
@@ -1641,9 +1668,16 @@ fn atoms(args: &Args) -> anyhow::Result<()> {
     Ok(())
 }
 
-fn accessions(given: Option<&str>) -> anyhow::Result<()> {
+fn accessions(given: Option<&str>, capnp: bool) -> anyhow::Result<()> {
     let workspace = workspace(given)?;
-    for accession in client()?.accessions(&workspace)? {
+    let list = client()?.accessions(&workspace)?;
+    if capnp {
+        return write_capnp_stdout(
+            "/v1/accessions",
+            &serde_json::json!({ "workspace": workspace, "accessions": list }),
+        );
+    }
+    for accession in list {
         println!("{accession}");
     }
     Ok(())
@@ -1864,8 +1898,9 @@ mod tests {
         assert_eq!(args.positional, ["fusion"]);
         assert!(args.value("--as-of").is_none());
         // A known flag after the words is still the flag.
-        let args = run_args("island", &["the", "cue", "--fire"]);
+        let args = run_args("island", &["the", "cue", "--fire", "--ppr"]);
         assert!(args.switch("--fire"));
+        assert!(args.switch("--ppr"));
         assert_eq!(args.positional, ["the", "cue"]);
     }
 
@@ -1931,10 +1966,19 @@ mod tests {
     fn status_all_is_the_global_count() {
         let args = run_args("status", &["--all"]);
         assert!(args.switch("--all"));
+        assert!(!args.switch("--capnp"));
         assert!(args.first().is_none());
-        let args = run_args("status", &["seat"]);
+        let args = run_args("status", &["--capnp", "seat"]);
         assert!(!args.switch("--all"));
+        assert!(args.switch("--capnp"));
         assert_eq!(args.first(), Some("seat"));
+    }
+
+    #[test]
+    fn capnp_switch_is_accepted_on_read_verbs() {
+        assert!(run_args("search", &["--capnp", "fusion"]).switch("--capnp"));
+        assert!(run_args("atoms", &["--capnp", "seat"]).switch("--capnp"));
+        assert!(run_args("accessions", &["--capnp", "seat"]).switch("--capnp"));
     }
 
     #[test]

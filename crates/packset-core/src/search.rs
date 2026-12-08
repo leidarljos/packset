@@ -59,14 +59,16 @@ impl Rank {
 /// The half-life added to a lexical ballot. Relevance mode adds none:
 /// one day of age is enough to put a fresh lookalike ahead of the
 /// lesson that shares its words, and the cut at k then drops the lesson.
-fn age_weight(ts: Option<&str>, now: &str, rank: Rank) -> f64 {
+#[inline]
+fn age_weight_ms(ts: Option<&str>, now_ms: Option<i64>, rank: Rank) -> f64 {
     match rank {
         Rank::Relevance => 0.0,
-        Rank::Fused => recency(ts, now),
+        Rank::Fused => recency_ms(ts, now_ms),
     }
 }
 
 /// Words carrying no signal, dropped from a query and from the text.
+/// Kept sorted for O(log N) lookup.
 pub const STOP: &[&str] = &[
     "a", "an", "and", "are", "as", "at", "be", "been", "being", "but", "by", "can", "could", "do",
     "does", "for", "from", "if", "in", "is", "it", "its", "me", "my", "no", "not", "of", "on",
@@ -75,6 +77,12 @@ pub const STOP: &[&str] = &[
     "you", "your",
 ];
 
+#[inline]
+fn is_stopword(token: &str) -> bool {
+    // Longest stopword in STOP is 6 bytes ("please", "should").
+    token.len() <= 6 && STOP.binary_search(&token).is_ok()
+}
+
 /// One atom.
 pub type Record = Map<String, Value>;
 
@@ -82,14 +90,14 @@ pub type Record = Map<String, Value>;
 /// `PACKSET_STEM=off` turns it off. Measured in the README's retrieval table.
 #[must_use]
 fn stemming() -> bool {
-    !matches!(
-        std::env::var("PACKSET_STEM")
-            .unwrap_or_default()
-            .trim()
-            .to_ascii_lowercase()
-            .as_str(),
-        "off" | "0" | "no" | "false"
-    )
+    let Ok(val) = std::env::var("PACKSET_STEM") else {
+        return true;
+    };
+    let trimmed = val.trim();
+    !(trimmed.eq_ignore_ascii_case("off")
+        || trimmed == "0"
+        || trimmed.eq_ignore_ascii_case("no")
+        || trimmed.eq_ignore_ascii_case("false"))
 }
 
 /// The stemmer, built once. Snowball's English, which is Porter's suffix
@@ -104,17 +112,18 @@ fn is_connector(byte: u8) -> bool {
     matches!(byte, b'_' | b'-' | b'.' | b'/')
 }
 
-/// Fold one token to its stem. Applied to both index and query, or neither.
-#[must_use]
-pub fn fold(token: &str) -> String {
-    if !stemming() {
-        return token.to_string();
-    }
-    // A digit or a connector marks an identifier, version or accession.
-    if token.bytes().any(|b| b.is_ascii_digit() || is_connector(b)) {
+#[inline]
+fn fold_with(token: &str, do_stem: bool) -> String {
+    if !do_stem || token.bytes().any(|b| b.is_ascii_digit() || is_connector(b)) {
         return token.to_string();
     }
     stemmer().stem(token).into_owned()
+}
+
+/// Fold one token to its stem. Applied to both index and query, or neither.
+#[must_use]
+pub fn fold(token: &str) -> String {
+    fold_with(token, stemming())
 }
 
 /// A camelCase or letter/digit boundary falls just before `index`.
@@ -222,13 +231,14 @@ struct Piece {
 /// form of a word finds the other. [`Piece::surface`] is what was written,
 /// and search uses it to keep that spelling above a stem-only hit.
 fn pieces(text: &str) -> Vec<Piece> {
+    let do_stem = stemming();
     let mut out = Vec::new();
     for_each_span(text, |span| {
         let parts = identifier_parts(span);
         if parts.len() > 1 {
             let joined = span.to_ascii_lowercase();
             // The joined form is a name, so it is not stemmed.
-            if !STOP.contains(&joined.as_str()) {
+            if !is_stopword(&joined) {
                 out.push(Piece {
                     folded: joined.clone(),
                     surface: joined,
@@ -239,9 +249,9 @@ fn pieces(text: &str) -> Vec<Piece> {
             let lower = part.to_ascii_lowercase();
             // Stopwords are dropped before folding. The list is the words
             // as written, and a stemmer would not leave them matching it.
-            if !STOP.contains(&lower.as_str()) {
+            if !is_stopword(&lower) {
                 out.push(Piece {
-                    folded: fold(&lower),
+                    folded: fold_with(&lower, do_stem),
                     surface: lower,
                 });
             }
@@ -315,10 +325,10 @@ pub fn edits(a: &str, b: &str) -> usize {
     if a.len().abs_diff(b.len()) > 1 {
         return 2;
     }
-    let (short, long) = if a.len() > b.len() { (b, a) } else { (a, b) };
-    if short.len() == long.len() {
-        return short.iter().zip(long).filter(|(x, y)| x != y).count();
+    if a.len() == b.len() {
+        return a.iter().zip(b).filter(|(x, y)| x != y).count();
     }
+    let (short, long) = if a.len() > b.len() { (b, a) } else { (a, b) };
     let (mut i, mut j, mut diffs) = (0usize, 0usize, 0usize);
     while i < short.len() && j < long.len() {
         if short[i] == long[j] {
@@ -333,6 +343,42 @@ pub fn edits(a: &str, b: &str) -> usize {
         }
     }
     diffs + (long.len() - j)
+}
+
+/// Fast-path check for `edits(a, b) <= 1` with early exit on the 2nd mismatch.
+#[inline]
+fn edits_within_one(a: &str, b: &str) -> bool {
+    let (a, b) = (a.as_bytes(), b.as_bytes());
+    if a.len() == b.len() {
+        let mut diffs = 0usize;
+        for (&x, &y) in a.iter().zip(b) {
+            if x != y {
+                diffs += 1;
+                if diffs > 1 {
+                    return false;
+                }
+            }
+        }
+        return true;
+    }
+    if a.len().abs_diff(b.len()) > 1 {
+        return false;
+    }
+    let (short, long) = if a.len() > b.len() { (b, a) } else { (a, b) };
+    let (mut i, mut j, mut diffs) = (0usize, 0usize, 0usize);
+    while i < short.len() && j < long.len() {
+        if short[i] == long[j] {
+            i += 1;
+            j += 1;
+            continue;
+        }
+        diffs += 1;
+        j += 1;
+        if diffs > 1 {
+            return false;
+        }
+    }
+    diffs + (long.len() - j) <= 1
 }
 
 /// How well one query token answers to one text token.
@@ -355,26 +401,38 @@ pub fn token_score(query: &str, hay: &str) -> f64 {
         let coverage = query.len() as f64 / hay.len() as f64;
         return PREFIX_CAP * coverage;
     }
-    if hay.contains(query) {
+    if hay.len() > query.len() && hay.contains(query) {
         return 2.0;
     }
-    if edits(query, hay) <= 1 {
+    if edits_within_one(query, hay) {
         return 1.5;
     }
     0.0
 }
 
-/// Half-life decay on a timestamp. A missing one counts as current.
-#[must_use]
-pub fn recency(ts: Option<&str>, now: &str) -> f64 {
+/// Half-life decay on a timestamp against a pre-parsed `now_ms`.
+#[inline]
+fn recency_ms(ts: Option<&str>, now_ms: Option<i64>) -> f64 {
     let Some(ts) = ts.filter(|t| !t.is_empty()) else {
         return 1.0;
     };
-    if clock::parse_millis(ts).is_none() {
+    let Some(a) = clock::parse_millis(ts) else {
+        return 1.0;
+    };
+    let days = match now_ms {
+        Some(b) => ((b - a) as f64 / 86_400_000.0).max(0.0),
+        None => 0.0,
+    };
+    if days == 0.0 {
         return 1.0;
     }
-    let days = clock::elapsed_days(ts, now);
     0.5f64.powf(days / RECENCY_HALF_LIFE_DAYS)
+}
+
+/// Half-life decay on a timestamp. A missing one counts as current.
+#[must_use]
+pub fn recency(ts: Option<&str>, now: &str) -> f64 {
+    recency_ms(ts, clock::parse_millis(now))
 }
 
 /// The best each query token can do against the text, summed.
@@ -387,13 +445,73 @@ pub fn text_score(query_tokens: &[String], text: &str) -> f64 {
 /// does against any token of the text, summed.
 #[must_use]
 pub fn tokens_score(query_tokens: &[String], hay: &[String]) -> f64 {
+    tokens_score_bounded(query_tokens, hay, 0.0)
+}
+
+/// Exact [`tokens_score`] that aborts early as soon as the maximum possible
+/// score from the remaining query tokens cannot reach `min_rel`.
+#[inline]
+fn tokens_score_bounded(query_tokens: &[String], hay: &[String], min_rel: f64) -> f64 {
     if hay.is_empty() {
         return 0.0;
     }
-    query_tokens
-        .iter()
-        .map(|q| hay.iter().map(|h| token_score(q, h)).fold(0.0f64, f64::max))
-        .sum()
+    let q_count = query_tokens.len();
+    if min_rel > 0.0 && (q_count as f64) * 4.0 + 1e-12 < min_rel {
+        return 0.0;
+    }
+    let mut sum = 0.0_f64;
+    for (i, q) in query_tokens.iter().enumerate() {
+        let rem_max = ((q_count - 1 - i) as f64) * 4.0;
+        let need = min_rel - sum - rem_max;
+        if need > 4.0 + 1e-12 {
+            return 0.0;
+        }
+        let qs = q.as_str();
+        if qs.is_empty() {
+            if sum + rem_max + 1e-12 < min_rel {
+                return 0.0;
+            }
+            continue;
+        }
+        let qlen = qs.len();
+        if qlen < SHORT_EXACT {
+            if hay.iter().any(|h| h.as_str() == qs) {
+                sum += 4.0;
+            }
+            if sum + rem_max + 1e-12 < min_rel {
+                return 0.0;
+            }
+            continue;
+        }
+        let check_prefix = need <= 3.0 + 1e-12;
+        let check_contains = need <= 2.0 + 1e-12;
+        let check_edits = need <= 1.5 + 1e-12;
+        let mut best = 0.0_f64;
+        for h in hay {
+            let hs = h.as_str();
+            if hs == qs {
+                best = 4.0;
+                break;
+            }
+            if check_prefix && best < 3.0 && hs.starts_with(qs) {
+                best = 3.0;
+                continue;
+            }
+            if check_contains && best < 2.0 && hs.len() > qlen && hs.contains(qs) {
+                best = 2.0;
+                continue;
+            }
+            if check_edits && best < 1.5 && qlen.abs_diff(hs.len()) <= 1 && edits_within_one(qs, hs)
+            {
+                best = 1.5;
+            }
+        }
+        sum += best;
+        if sum + rem_max + 1e-12 < min_rel {
+            return 0.0;
+        }
+    }
+    sum
 }
 
 /// Share of a term's weight kept when the record carries another form of
@@ -535,9 +653,17 @@ impl PartialOrd for Candidate<'_> {
 impl Ord for Candidate<'_> {
     /// Greater is better: higher score, then the [`Tie`] that goes first.
     fn cmp(&self, other: &Self) -> std::cmp::Ordering {
-        self.score
-            .partial_cmp(&other.score)
-            .unwrap_or(std::cmp::Ordering::Equal)
+        let a = if self.score.is_finite() {
+            self.score
+        } else {
+            f64::NEG_INFINITY
+        };
+        let b = if other.score.is_finite() {
+            other.score
+        } else {
+            f64::NEG_INFINITY
+        };
+        a.total_cmp(&b)
             .then_with(|| other.tie.order(self.tie))
             .then_with(|| other.ordinal.cmp(&self.ordinal))
     }
@@ -564,6 +690,24 @@ impl<'a> TopK<'a> {
                 self.heap.pop();
                 self.heap.push(std::cmp::Reverse(candidate));
             }
+        }
+    }
+
+    /// Weakest surviving score once the top-k buffer is full, else `-inf`.
+    #[inline]
+    fn threshold(&self) -> f64 {
+        if self.heap.len() < self.k {
+            f64::NEG_INFINITY
+        } else {
+            self.heap
+                .peek()
+                .map_or(f64::NEG_INFINITY, |std::cmp::Reverse(c)| {
+                    if c.score.is_finite() {
+                        c.score
+                    } else {
+                        f64::NEG_INFINITY
+                    }
+                })
         }
     }
 
@@ -648,10 +792,9 @@ impl<'a> Tie<'a> {
 /// Score descending, then [`Tie`]: a total order.
 fn sort_hits(hits: &mut [Value]) {
     hits.sort_by(|a, b| {
-        let sa = a["score"].as_f64().unwrap_or(0.0);
-        let sb = b["score"].as_f64().unwrap_or(0.0);
-        sb.partial_cmp(&sa)
-            .unwrap_or(std::cmp::Ordering::Equal)
+        let sa = a["score"].as_f64().filter(|v| v.is_finite()).unwrap_or(0.0);
+        let sb = b["score"].as_f64().filter(|v| v.is_finite()).unwrap_or(0.0);
+        sb.total_cmp(&sa)
             .then_with(|| Tie::of_hit(a).order(Tie::of_hit(b)))
     });
 }
@@ -745,10 +888,32 @@ pub fn search_linear_with_ranked<R: Borrow<Record>>(
     let mut hits = file_hits("user", user, &asked, 0.5);
     hits.extend(file_hits("memory", memory, &asked, 0.25));
 
+    let now_ms = clock::parse_millis(now);
+    let max_age = match rank {
+        Rank::Relevance => 0.0,
+        Rank::Fused => 1.0,
+    };
     let mut best = TopK::new(limit);
     let mut owned: Vec<String>;
     for (ordinal, atom) in atoms.iter().enumerate() {
         let atom: &Record = atom.borrow();
+        let thresh = best.threshold();
+        // Safe exact lower bound on relevance needed to beat `thresh`: an atom
+        // without an explicit `trust` field has trust <= 1.0, age <= max_age,
+        // and without `due_at` cannot get the +2.0 due bonus.
+        let min_rel = if thresh.is_finite() && atom.get("trust").is_none() {
+            let max_due = if atom.get("due_at").is_none() {
+                0.0
+            } else {
+                2.0
+            };
+            (thresh - 0.1 - max_due - max_age).max(0.0)
+        } else {
+            0.0
+        };
+        if min_rel > (asked.len() as f64) * 4.0 + 1e-12 {
+            continue;
+        }
         if !serves(atom, set, kind, now) {
             continue;
         }
@@ -761,15 +926,15 @@ pub fn search_linear_with_ranked<R: Borrow<Record>>(
             }
         };
         let relevance = lexical_term_score(&asked, hay, &have);
-        let due = record::is_due(atom, now);
         if relevance == 0.0 {
             continue;
         }
+        let due = record::is_due(atom, now);
         let ts = atom.get("ts").and_then(Value::as_str);
         best.offer(Candidate {
             score: relevance
                 + 0.1 * trust_of(atom)
-                + age_weight(ts, now, rank)
+                + age_weight_ms(ts, now_ms, rank)
                 + if due { 2.0 } else { 0.0 },
             tie: Tie::of_atom(atom),
             ordinal,
@@ -939,7 +1104,7 @@ fn bm25_hits<R: Borrow<Record>>(
         kind,
         now,
     } = *ask;
-    if query.is_empty() || index.is_empty() {
+    if limit == 0 || query.is_empty() || index.is_empty() {
         return Vec::new();
     }
 
@@ -970,14 +1135,25 @@ fn bm25_hits<R: Borrow<Record>>(
 
     // Only the best `limit` atoms are built; nothing below them can reach the
     // final cut past the cards.
+    let now_ms = clock::parse_millis(now);
+    let max_age = match rank {
+        Rank::Relevance => 0.0,
+        Rank::Fused => 1.0,
+    };
     let mut best = TopK::new(limit);
-    for (ordinal, mut relevance) in index.score_weighted_by(scorer, query) {
+    index.score_weighted_by_each(scorer, query, |ordinal, mut relevance| {
         let Some(atom) = atoms.get(ordinal) else {
-            continue;
+            return;
         };
         let atom: &Record = atom.borrow();
+        // Safe exact fast-skip: when an atom carries no explicit `trust` key,
+        // `trust_of(atom)` is guaranteed <= 1.0 and `age_weight` <= `max_age`.
+        let thresh = best.threshold();
+        if thresh.is_finite() && relevance + 0.1 + max_age < thresh && atom.get("trust").is_none() {
+            return;
+        }
         if !serves(atom, set, kind, now) {
-            continue;
+            return;
         }
         if plain {
             let have = atom_pieces(atom);
@@ -987,19 +1163,115 @@ fn bm25_hits<R: Borrow<Record>>(
             relevance = (relevance - penalty).max(0.0);
         }
         if relevance == 0.0 {
-            continue;
+            return;
         }
         let ts = atom.get("ts").and_then(Value::as_str);
         best.offer(Candidate {
-            score: relevance + 0.1 * trust_of(atom) + age_weight(ts, now, rank),
+            score: relevance + 0.1 * trust_of(atom) + age_weight_ms(ts, now_ms, rank),
             tie: Tie::of_atom(atom),
             ordinal,
         });
-    }
+    });
     for candidate in best.into_sorted() {
         hits.push(atom_hit(atoms[candidate.ordinal].borrow(), candidate.score));
     }
 
+    sort_hits(&mut hits);
+    hits.truncate(limit);
+    hits
+}
+
+/// [`search_bm25_ranked`] accelerated with Block-Max WAND pruning when the
+/// caller already knows a sound upper bound `max_trust` across `ask.atoms`.
+#[must_use]
+pub fn search_bm25_ranked_bounded<R: Borrow<Record>>(
+    ask: &Ask<'_, R>,
+    index: &crate::bm25::Index,
+    rank: Rank,
+    max_trust: f64,
+) -> Vec<Value> {
+    let asked = pieces(ask.query);
+    if ask.limit == 0 || asked.is_empty() || index.is_empty() {
+        return Vec::new();
+    }
+    let query: Vec<(String, f64)> = asked
+        .iter()
+        .map(|piece| (piece.folded.clone(), 1.0))
+        .collect();
+    let plain = plain_word_query(&asked, &query);
+    let Ask {
+        user,
+        memory,
+        atoms,
+        query: _,
+        limit,
+        set,
+        kind,
+        now,
+    } = *ask;
+    let scorer = crate::bm25::Scorer::default();
+    let mut hits: Vec<Value> = Vec::new();
+    for (field, text, bias) in [("user", user, 0.5), ("memory", memory, 0.25)] {
+        for para in paragraphs(text) {
+            let doc = tokens(&para);
+            let mut relevance = index.score_foreign_weighted_by(scorer, &query, &doc);
+            if plain && relevance > 0.0 {
+                let have = pieces(&para);
+                let penalty = stem_penalty(&have, &asked, &query, |term, weight| {
+                    index.score_foreign_weighted_by(scorer, &[(term.to_string(), weight)], &doc)
+                });
+                relevance = (relevance - penalty).max(0.0);
+            }
+            if relevance == 0.0 {
+                continue;
+            }
+            hits.push(json!({
+                "field": field,
+                "id": Value::Null,
+                "kind": field,
+                "text": para,
+                "score": relevance + bias,
+            }));
+        }
+    }
+    let now_ms = clock::parse_millis(now);
+    let max_age = match rank {
+        Rank::Relevance => 0.0,
+        Rank::Fused => 1.0,
+    };
+    let max_extra = 0.1 * max_trust.max(1.0) + max_age;
+    let mut best = TopK::new(limit);
+    index.score_top_k_weighted_by(scorer, &query, max_extra, |ordinal, mut relevance| {
+        if let Some(atom) = atoms.get(ordinal) {
+            let atom: &Record = atom.borrow();
+            let thresh = best.threshold();
+            if !(thresh.is_finite()
+                && relevance + 0.1 + max_age < thresh
+                && atom.get("trust").is_none())
+                && serves(atom, set, kind, now)
+            {
+                if plain {
+                    let have = atom_pieces(atom);
+                    let penalty = stem_penalty(&have, &asked, &query, |term, weight| {
+                        index.term_share(scorer, ordinal, term, weight)
+                    });
+                    relevance = (relevance - penalty).max(0.0);
+                }
+                if relevance > 0.0 {
+                    let ts = atom.get("ts").and_then(Value::as_str);
+                    best.offer(Candidate {
+                        score: relevance + 0.1 * trust_of(atom) + age_weight_ms(ts, now_ms, rank),
+                        tie: Tie::of_atom(atom),
+                        ordinal,
+                    });
+                }
+            }
+        }
+        best.threshold()
+    });
+    for candidate in best.into_sorted() {
+        hits.push(atom_hit(atoms[candidate.ordinal].borrow(), candidate.score));
+    }
     sort_hits(&mut hits);
     hits.truncate(limit);
     hits
@@ -1024,25 +1296,139 @@ pub fn sparse_dot(left: &[(u32, f32)], right: &[(u32, f32)]) -> f64 {
     total
 }
 
-/// Cosine between two vectors, zero when either is empty. Normalised here:
-/// a stored vector is not assumed unit length.
+/// Cosine between two vectors, zero when either is empty or non-finite.
+/// Normalised here: a stored vector is not assumed unit length.
 #[must_use]
 pub fn cosine(left: &[f32], right: &[f32]) -> f64 {
     if left.len() != right.len() || left.is_empty() {
         return 0.0;
     }
-    let mut dot = 0.0f64;
-    let mut left_norm = 0.0f64;
-    let mut right_norm = 0.0f64;
-    for (a, b) in left.iter().zip(right) {
-        dot += f64::from(*a) * f64::from(*b);
-        left_norm += f64::from(*a) * f64::from(*a);
-        right_norm += f64::from(*b) * f64::from(*b);
+    // Accumulate across four independent lanes so LLVM can auto-vectorize with
+    // SIMD FMA. Because f32::MAX^2 (~1.15e77) is far below f64::MAX (~1.8e308),
+    // any NaN or Inf input strictly produces a non-finite norm checked below.
+    let mut d0 = 0.0_f64;
+    let mut d1 = 0.0_f64;
+    let mut d2 = 0.0_f64;
+    let mut d3 = 0.0_f64;
+    let mut l0 = 0.0_f64;
+    let mut l1 = 0.0_f64;
+    let mut l2 = 0.0_f64;
+    let mut l3 = 0.0_f64;
+    let mut r0 = 0.0_f64;
+    let mut r1 = 0.0_f64;
+    let mut r2 = 0.0_f64;
+    let mut r3 = 0.0_f64;
+    let lc = left.chunks_exact(4);
+    let rc = right.chunks_exact(4);
+    let lrem = lc.remainder();
+    let rrem = rc.remainder();
+    for (a, b) in lc.zip(rc) {
+        let (a0, a1, a2, a3) = (
+            f64::from(a[0]),
+            f64::from(a[1]),
+            f64::from(a[2]),
+            f64::from(a[3]),
+        );
+        let (b0, b1, b2, b3) = (
+            f64::from(b[0]),
+            f64::from(b[1]),
+            f64::from(b[2]),
+            f64::from(b[3]),
+        );
+        d0 += a0 * b0;
+        d1 += a1 * b1;
+        d2 += a2 * b2;
+        d3 += a3 * b3;
+        l0 += a0 * a0;
+        l1 += a1 * a1;
+        l2 += a2 * a2;
+        l3 += a3 * a3;
+        r0 += b0 * b0;
+        r1 += b1 * b1;
+        r2 += b2 * b2;
+        r3 += b3 * b3;
     }
-    if left_norm <= 0.0 || right_norm <= 0.0 {
+    let mut dot = (d0 + d1) + (d2 + d3);
+    let mut left_norm = (l0 + l1) + (l2 + l3);
+    let mut right_norm = (r0 + r1) + (r2 + r3);
+    for (&a, &b) in lrem.iter().zip(rrem) {
+        let (a, b) = (f64::from(a), f64::from(b));
+        dot += a * b;
+        left_norm += a * a;
+        right_norm += b * b;
+    }
+    if !dot.is_finite()
+        || !left_norm.is_finite()
+        || !right_norm.is_finite()
+        || left_norm <= 0.0
+        || right_norm <= 0.0
+    {
         return 0.0;
     }
-    dot / (left_norm.sqrt() * right_norm.sqrt())
+    let out = dot / (left_norm.sqrt() * right_norm.sqrt());
+    if out.is_finite() {
+        out
+    } else {
+        0.0
+    }
+}
+
+/// Cosine when `left`'s L2 norm (`left_norm`) has already been verified finite and > 0.
+#[inline]
+fn cosine_with_left_norm(left: &[f32], left_norm: f64, right: &[f32]) -> f64 {
+    if left.len() != right.len() {
+        return 0.0;
+    }
+    let mut d0 = 0.0_f64;
+    let mut d1 = 0.0_f64;
+    let mut d2 = 0.0_f64;
+    let mut d3 = 0.0_f64;
+    let mut r0 = 0.0_f64;
+    let mut r1 = 0.0_f64;
+    let mut r2 = 0.0_f64;
+    let mut r3 = 0.0_f64;
+    let lc = left.chunks_exact(4);
+    let rc = right.chunks_exact(4);
+    let lrem = lc.remainder();
+    let rrem = rc.remainder();
+    for (a, b) in lc.zip(rc) {
+        let (a0, a1, a2, a3) = (
+            f64::from(a[0]),
+            f64::from(a[1]),
+            f64::from(a[2]),
+            f64::from(a[3]),
+        );
+        let (b0, b1, b2, b3) = (
+            f64::from(b[0]),
+            f64::from(b[1]),
+            f64::from(b[2]),
+            f64::from(b[3]),
+        );
+        d0 += a0 * b0;
+        d1 += a1 * b1;
+        d2 += a2 * b2;
+        d3 += a3 * b3;
+        r0 += b0 * b0;
+        r1 += b1 * b1;
+        r2 += b2 * b2;
+        r3 += b3 * b3;
+    }
+    let mut dot = (d0 + d1) + (d2 + d3);
+    let mut right_norm_sq = (r0 + r1) + (r2 + r3);
+    for (&a, &b) in lrem.iter().zip(rrem) {
+        let (a, b) = (f64::from(a), f64::from(b));
+        dot += a * b;
+        right_norm_sq += b * b;
+    }
+    if !dot.is_finite() || !right_norm_sq.is_finite() || right_norm_sq <= 0.0 {
+        return 0.0;
+    }
+    let out = dot / (left_norm * right_norm_sq.sqrt());
+    if out.is_finite() {
+        out
+    } else {
+        0.0
+    }
 }
 
 /// The vector an atom carries, if it carries one.
@@ -1113,6 +1499,11 @@ where
     if query.is_empty() {
         return Vec::new();
     }
+    let query_norm_sq: f64 = query.iter().map(|&v| f64::from(v) * f64::from(v)).sum();
+    if !query_norm_sq.is_finite() || query_norm_sq <= 0.0 {
+        return Vec::new();
+    }
+    let query_norm = query_norm_sq.sqrt();
     let mut best = TopK::new(limit);
     for (ordinal, atom) in atoms.iter().enumerate() {
         let atom: &Record = atom.borrow();
@@ -1122,7 +1513,7 @@ where
         let Some(vector) = vector_at(ordinal) else {
             continue;
         };
-        let relevance = cosine(query, &vector);
+        let relevance = cosine_with_left_norm(query, query_norm, &vector);
         if relevance <= 0.0 {
             continue;
         }
@@ -1143,9 +1534,8 @@ where
             let mut hit = atom_hit(atom, c.score);
             // The plain cosine, without the tenth of trust added to the
             // score: one scale a client can set a floor on.
-            if let Some(vector) = vector_at(c.ordinal) {
-                hit["cosine"] = json!((cosine(query, &vector) * 10_000.0).round() / 10_000.0);
-            }
+            let plain = c.score - 0.1 * trust_of(atom);
+            hit["cosine"] = json!((plain * 10_000.0).round() / 10_000.0);
             hit
         })
         .collect();
@@ -2200,6 +2590,8 @@ fn fuse_scores(
         // other one reads position alone.
         Fuse::CombSum => crate::comb::combsum_merge(scored),
         Fuse::CombMnz => crate::comb::combmnz_merge(scored),
+        Fuse::Dbsf => crate::comb::dbsf_merge(scored),
+        Fuse::Convex => crate::comb::convex_merge(scored),
         Fuse::Dowdall => crate::dowdall::dowdall_merge(ballots, k),
         Fuse::Kemeny => crate::kemeny::kemeny_merge(ballots, k),
         Fuse::Schulze => crate::schulze::schulze_merge(ballots, k),

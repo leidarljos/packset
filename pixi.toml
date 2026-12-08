@@ -1,0 +1,21 @@
+[workspace]
+name = "packset"
+channels = ["conda-forge"]
+platforms = ["linux-64", "linux-aarch64", "osx-arm64"]
+
+# rust-toolchain.toml pins 1.89.0; this pins the same series. cargo,
+# clippy and rustfmt come from the rust package; the compilers, cmake,
+# pkg-config and openssl are what the native build scripts call.
+[dependencies]
+rust = "1.89.*"
+c-compiler = "*"
+cxx-compiler = "*"
+cmake = "*"
+pkg-config = "*"
+openssl = "*"
+
+[tasks]
+build = "cargo build --locked --release -p packset"
+test = "cargo test --locked --workspace --exclude packset-milli --exclude packset-embed --no-fail-fast"
+clippy = "cargo clippy --locked --workspace --exclude packset-milli --exclude packset-embed --all-targets -- -D warnings"
+fmt-check = "cargo fmt --all --check"

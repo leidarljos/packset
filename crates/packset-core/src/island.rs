@@ -638,6 +638,120 @@ pub fn activate(graph: &Graph, seeds: &[(usize, f64)], hops: usize) -> Vec<(usiz
     out
 }
 
+/// Default damping factor for Personalized PageRank associative retrieval
+/// (HippoRAG 2, Gutierrez et al., ICML 2025, PMLR 267:21497-21515, uses
+/// damping `0.5` so query seeds stay anchored against leaf/hub drift).
+pub const PPR_DAMPING: f64 = 0.5;
+/// Default iteration budget for Personalized PageRank power iteration.
+pub const PPR_MAX_ITER: usize = 100;
+/// Default L1 convergence tolerance for Personalized PageRank.
+pub const PPR_TOL: f64 = 1e-9;
+
+/// HippoRAG 2 associative retrieval by weighted Personalized PageRank (PPR)
+/// over the link graph (Gutierrez et al., ICML 2025, PMLR 267:21497-21515).
+///
+/// The seed weights define a normalized teleportation distribution `p` over
+/// the nodes. Each power-iteration step computes
+/// `r_{t+1} = (1 - d) p + d (M^T r_t + dangling * p)`,
+/// where `M` is the row-stochastic weighted adjacency matrix and dangling
+/// probability mass teleports back to the query seeds `p`. Unlike fixed-hop
+/// spreading activation, PPR captures multi-hop associative paths globally
+/// while staying anchored to the query seeds and normalizing stationary mass
+/// to sum to one. Returns nodes with positive stationary probability,
+/// strongest first.
+#[must_use]
+pub fn ppr_activate(
+    graph: &Graph,
+    seeds: &[(usize, f64)],
+    damping: f64,
+    max_iter: usize,
+    tol: f64,
+) -> Vec<(usize, f64)> {
+    let n = graph.len();
+    if n == 0 || seeds.is_empty() {
+        return Vec::new();
+    }
+    let mut teleport = vec![0.0_f64; n];
+    let mut seed_sum = 0.0_f64;
+    for &(node, weight) in seeds {
+        if node < n && weight.is_finite() && weight > 0.0 {
+            teleport[node] += weight;
+            seed_sum += weight;
+        }
+    }
+    if seed_sum <= 0.0 {
+        return Vec::new();
+    }
+    for p in &mut teleport {
+        *p /= seed_sum;
+    }
+
+    let d = if damping.is_finite() {
+        damping.clamp(0.0, 1.0)
+    } else {
+        PPR_DAMPING
+    };
+    let tol = if tol.is_finite() && tol > 0.0 {
+        tol
+    } else {
+        PPR_TOL
+    };
+    let totals: Vec<f64> = graph
+        .adjacency
+        .iter()
+        .map(|edges| edges.iter().map(|(_, w)| (*w).max(0.0)).sum::<f64>())
+        .collect();
+
+    let mut score = teleport.clone();
+    let mut next = vec![0.0_f64; n];
+    for _ in 0..max_iter.max(1) {
+        for (dst, &tp) in next.iter_mut().zip(&teleport) {
+            *dst = (1.0 - d) * tp;
+        }
+        let mut dangling = 0.0_f64;
+        for (i, edges) in graph.adjacency.iter().enumerate() {
+            let si = score[i];
+            if si == 0.0 {
+                continue;
+            }
+            let tot = totals[i];
+            if tot <= 0.0 {
+                dangling += si;
+                continue;
+            }
+            let scale = d * si / tot;
+            for &(j, w) in edges {
+                if w > 0.0 {
+                    next[j] += scale * w;
+                }
+            }
+        }
+        if dangling > 0.0 {
+            let bonus = d * dangling;
+            for (dst, &tp) in next.iter_mut().zip(&teleport) {
+                *dst += bonus * tp;
+            }
+        }
+        let diff: f64 = next.iter().zip(&score).map(|(a, b)| (a - b).abs()).sum();
+        std::mem::swap(&mut score, &mut next);
+        if diff < tol {
+            break;
+        }
+    }
+
+    let mut out: Vec<(usize, f64)> = score
+        .into_iter()
+        .enumerate()
+        .filter(|(_, s)| *s > 0.0)
+        .collect();
+    out.sort_by(|a, b| {
+        b.1.partial_cmp(&a.1)
+            .unwrap_or(std::cmp::Ordering::Equal)
+            .then_with(|| a.0.cmp(&b.0))
+    });
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -830,5 +944,45 @@ mod tests {
         let graph = Graph::from_atoms(&atoms);
         assert_eq!(islands(&graph), vec![vec![0]]);
         assert_eq!(activate(&graph, &[(0, 1.0)], 3), vec![(0, 1.0)]);
+    }
+
+    #[test]
+    fn ppr_activate_captures_multi_hop_bridge_and_sums_to_one() {
+        // Chain: s0 - n1 - n2 - n3 - target (4 hops away, beyond 2-hop spreading)
+        // plus an isolated node `off` that should get zero PPR probability.
+        let atom = |id: &str, links: &[&str]| -> Record {
+            json!({"id": id, "links": links})
+                .as_object()
+                .cloned()
+                .unwrap()
+        };
+        let atoms = vec![
+            atom("s0", &["n1"]),
+            atom("n1", &["s0", "n2"]),
+            atom("n2", &["n1", "n3"]),
+            atom("n3", &["n2", "target"]),
+            atom("target", &["n3"]),
+            atom("off", &[]),
+        ];
+        let graph = Graph::from_atoms(&atoms);
+        let ppr = ppr_activate(&graph, &[(0, 1.0)], PPR_DAMPING, PPR_MAX_ITER, PPR_TOL);
+        let total: f64 = ppr.iter().map(|(_, s)| *s).sum();
+        assert!((total - 1.0).abs() < 1e-6, "ppr total {total}");
+        assert_eq!(graph.id(ppr[0].0), "s0");
+        // Reaches `target` at 4 hops where 2-hop activate cannot.
+        assert!(ppr.iter().any(|(i, _)| graph.id(*i) == "target"), "{ppr:?}");
+        assert!(
+            !ppr.iter().any(|(i, _)| graph.id(*i) == "off"),
+            "isolated unseeded node must stay at zero: {ppr:?}"
+        );
+        // Closer nodes rank above farther ones on a uniform chain.
+        let score = |id: &str| {
+            ppr.iter()
+                .find(|(i, _)| graph.id(*i) == id)
+                .map_or(0.0, |(_, s)| *s)
+        };
+        assert!(score("n1") > score("n2"));
+        assert!(score("n2") > score("n3"));
+        assert!(score("n3") > score("target"));
     }
 }
