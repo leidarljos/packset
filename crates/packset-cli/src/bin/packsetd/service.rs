@@ -3255,7 +3255,8 @@ impl Service {
 
     /// [`Self::search`] with an explicit rank. `Rank::Relevance` chooses
     /// the top k by lexical, BM25 and cosine, with no half-life and no
-    /// retrievability.
+    /// retrievability. A query that waits out `QUERY_ENCODER_WAIT` still
+    /// scores with that cut and reports `rank` `lexical`.
     ///
     /// # Errors
     ///
@@ -3390,18 +3391,24 @@ impl Service {
         // A seat with no encoder reads the pack unless it named the binary.
         //
         // The projection is a child process. It runs beside the encoder
-        // attempt. A down or busy encoder is not waited on: this request
-        // is ranked by words, and a child that is not already up is started
-        // aside rather than in the request.
+        // attempt. A down encoder is left for a later start. The wait is
+        // `QUERY_ENCODER_WAIT` when a document batch has the live encoder,
+        // and when `encode_if_up` is encoding one query on that same slot.
+        // Past that budget this request ranks by words and `rank` is
+        // `lexical`. Scoring still uses the asked-for cut. An encoder that
+        // is already up encodes in this request. A cold encoder is started
+        // aside, and this request ranks by words.
         let projection_may_count =
             as_of.is_none() && (crate::milli::named() || crate::embed::binary().is_some());
-        let (ranked_meaning, projected_early) = std::thread::scope(|scope_| {
+        let (ranked_meaning, projected_early, ranked_lexical) = std::thread::scope(|scope_| {
             let projecting = projection_may_count.then(|| {
                 scope_.spawn(|| crate::milli::search(corpus, query, first_limit, &dir, scope, kind))
             });
             // The dense ballot is the encoder's, when one is already up
-            // and free. `INSIDE_EMBED=off` and `--no-embed` leave it out.
-            // A miss leaves the two word rankings.
+            // and free within `QUERY_ENCODER_WAIT`. `INSIDE_EMBED=off` and
+            // `--no-embed` leave it out. A miss leaves the two word rankings.
+            // This thread may still carry the flag from an earlier search.
+            crate::embed::clear_query_ranked_lexical();
             let meaning = if crate::embed::enabled() {
                 crate::embed::try_encode_query(query)
                     .map(|vector| {
@@ -3422,7 +3429,8 @@ impl Service {
                 None
             };
             let projected = projecting.and_then(|handle| handle.join().ok()).flatten();
-            (meaning, projected)
+            let ranked_lexical = crate::embed::take_query_ranked_lexical();
+            (meaning, projected, ranked_lexical)
         });
         let meaning = ranked_meaning.clone();
         let projected = if as_of.is_some() || (ranked_meaning.is_none() && !crate::milli::named()) {
@@ -3507,7 +3515,7 @@ impl Service {
             "engine": engine,
             "as_of": as_of,
             "rerank": stage,
-            "rank": rank.as_str(),
+            "rank": if ranked_lexical { "lexical" } else { rank.as_str() },
         }))
     }
 

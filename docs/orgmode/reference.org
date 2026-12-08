@@ -45,7 +45,9 @@ with a dash.
 =packset search --rank relevance= chooses the top k by lexical, BM25 and
 cosine. The fourteen-day half-life and the retrievability scale stay on
 the default, which is =rank=fused= when it is named. The answer echoes
-=rank=. =GET /v1/status= lists =search.ranks=. An older writer omits
+=rank=. A query that gives the encoder slot up after its one-second wait
+echoes =lexical= and still scores with the cut it was asked for.
+=GET /v1/status= lists =search.ranks=. An older writer omits
 =search=, and a client keeps the default order then. A hit carries
 =rerank_score=, the cross-encoder's number, or null when the stage
 did not score it.
@@ -61,7 +63,7 @@ carry the port the kernel assigned.
 | Request | Does |
 |---+---|
 | =GET /health= | =packsetd ok=, or =packsetd ok, busy= when work is waiting. No token |
-| =GET /stats= | queue depth, shed counts and the current limits, as JSON. =line= is =ok=, or =busy, retrying= when work is waiting or writes are being turned away. No token |
+| =GET /stats= | queue depth, shed counts (=query_encoder_waits_shed=) and the current limits, as JSON. =line= is =ok=, or =busy, retrying= when work is waiting or writes are being turned away. No token |
 | =GET /v1/status?workspace== | counts, pin, index and dense state; =live_cap=, =forgotten_by_reason= (=neglect=, =the live cap=, or the reason a forget gave), and =search.ranks= (the top-k cuts this writer honours; an older writer omits =search=). While the encoder is loading, =embedder.answering= is null and =embedder.remaining_ms= is set; the field is absent once the encoder is answering or unavailable |
 | =GET /v1/workspaces= | names with live counts |
 | =POST /v1/atoms= | store one claim; returns the stored record, or the live duplicate; a post that names a live id writes over it and, like an update, cannot raise its =origin= or =source.basis=. A post that names an id a tombstone still holds is stored under a fresh id, with one =warning= naming the retired id; the tombstone keeps that id |
@@ -70,7 +72,7 @@ carry the port the kernel assigned.
 | =POST /v1/atoms/update= | merge fields into one live claim |
 | =POST /v1/atoms/delete= | tombstone. =why= as a deed accession is stored as =retracted_by=. Plain text is stored as =why_text=, and the answer carries one =warning= line. The claim is retracted either way |
 | =POST /v1/grade= | =recalled= true or false; moves =due_at= |
-| =GET /v1/search?workspace=&q=&limit=&as_of=&rerank=&rank== | ranked hits, the engine, the stage, and =rank= (=fused= or =relevance=); =rank=relevance= chooses the top k by lexical, BM25 and cosine, with no half-life and no retrievability; a hit the encoder named carries =dense_rank= (cosine plus a tenth of trust, not age) and =cosine= |
+| =GET /v1/search?workspace=&q=&limit=&as_of=&rerank=&rank== | ranked hits, the engine, the stage, and =rank= (=fused= or =relevance=, or =lexical= when the query gave the encoder slot up after its wait); =rank=relevance= chooses the top k by lexical, BM25 and cosine, with no half-life and no retrievability; a hit the encoder named carries =dense_rank= (cosine plus a tenth of trust, not age) and =cosine= |
 | =GET /v1/islands?workspace== | the link graph's communities, largest first |
 | =GET /v1/hubs?workspace=&limit== | the claims the link graph turns on, highest first, with their scores |
 | =GET /v1/activate?workspace=&q=&limit=&fire=&as== | the cluster a cue activates: top hits as seeds, two hops along the links, as =island=; =seeds=, =agreed_seeds= (two scorers agreed), =weak= (no seed both scorers agreed on), =fired= and =held= (the same cue fired within the hour, so nothing moved), =as=; =fire=1= wires the top eight; =as=NAME= reads and writes that persona's weights (=link_weights_by=), the shared ones untouched |

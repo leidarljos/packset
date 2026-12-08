@@ -1371,6 +1371,7 @@ mod tests {
         assert!(stats["cache_bytes"].is_number());
         assert_eq!(stats["shed"]["write"], json!(0));
         assert_eq!(stats["shed"]["deadline"], json!(0));
+        assert!(stats["query_encoder_waits_shed"].is_number());
         let metrics: serde_json::Value = ureq::get(&format!("http://{LOOPBACK}:{port}/metrics"))
             .call()
             .unwrap()
@@ -1386,6 +1387,10 @@ mod tests {
             stats["queues"]["write"]["latency_us"]
         );
         assert!(metrics["cache_bytes"].is_number());
+        assert_eq!(
+            metrics["query_encoder_waits_shed"],
+            stats["query_encoder_waits_shed"]
+        );
     }
 
     #[test]
