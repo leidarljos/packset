@@ -2979,6 +2979,27 @@ impl Service {
         fire: bool,
         lens: Option<&str>,
     ) -> anyhow::Result<Value> {
+        self.activate_as_mode(workspace, query, limit, panel, fire, lens, false)
+    }
+
+    /// [`Self::activate_as`] selecting either fixed-hop spreading activation
+    /// (`use_ppr = false`, default) or HippoRAG 2 Personalized PageRank
+    /// (`use_ppr = true`).
+    ///
+    /// # Errors
+    ///
+    /// The search's or the store's.
+    #[allow(clippy::too_many_arguments)]
+    pub fn activate_as_mode(
+        &self,
+        workspace: &str,
+        query: &str,
+        limit: usize,
+        panel: &packset_core::Panel,
+        fire: bool,
+        lens: Option<&str>,
+        use_ppr: bool,
+    ) -> anyhow::Result<Value> {
         let seeds = self.search(
             workspace,
             query,
@@ -3029,7 +3050,17 @@ impl Service {
             })
             .unwrap_or(0);
         let weak = agreed < 2;
-        let lit = packset_core::island::activate(&graph, &weighted, ACTIVATION_HOPS);
+        let lit = if use_ppr {
+            packset_core::island::ppr_activate(
+                &graph,
+                &weighted,
+                packset_core::island::PPR_DAMPING,
+                packset_core::island::PPR_MAX_ITER,
+                packset_core::island::PPR_TOL,
+            )
+        } else {
+            packset_core::island::activate(&graph, &weighted, ACTIVATION_HOPS)
+        };
         let strongest = lit.first().map_or(1.0, |(_, a)| *a);
         let island: Vec<Value> = lit
             .iter()
@@ -3080,6 +3111,7 @@ impl Service {
             "weak": weak,
             "dense": crate::embed::binary().is_some(),
             "hops": ACTIVATION_HOPS,
+            "mode": if use_ppr { "ppr" } else { "spread" },
             "fired": fired,
             "held": held,
             "as": lens.unwrap_or(""),

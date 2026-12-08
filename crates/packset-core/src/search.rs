@@ -2078,6 +2078,8 @@ fn fuse_scores(
         // other one reads position alone.
         Fuse::CombSum => crate::comb::combsum_merge(scored),
         Fuse::CombMnz => crate::comb::combmnz_merge(scored),
+        Fuse::Dbsf => crate::comb::dbsf_merge(scored),
+        Fuse::Convex => crate::comb::convex_merge(scored),
         Fuse::Dowdall => crate::dowdall::dowdall_merge(ballots, k),
         Fuse::Kemeny => crate::kemeny::kemeny_merge(ballots, k),
         Fuse::Schulze => crate::schulze::schulze_merge(ballots, k),

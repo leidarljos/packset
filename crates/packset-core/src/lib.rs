@@ -27,6 +27,7 @@ pub mod jury;
 pub mod kemeny;
 pub mod mab;
 pub mod mmr;
+pub mod pack;
 #[rustfmt::skip]
 #[allow(
     clippy::all,
@@ -52,17 +53,24 @@ pub use atom::{entity_jaccard, is_due, is_live, is_live_at, SCHEMA as ATOM_SCHEM
 pub use borda::{borda_merge, Ballot};
 pub use cheap::{allowed as cheap_allowed, CheapJob, CheapWhen};
 pub use clock::utcnow;
-pub use comb::{combmnz_merge, combsum_merge, ScoredBallot};
+pub use comb::{
+    combmnz_merge, combsum_merge, convex_merge, convex_merge_weighted, dbsf_merge, ScoredBallot,
+};
 pub use copeland::copeland_merge;
-pub use decay::temporal_decay;
+pub use decay::{
+    fsrs6_next_stability, fsrs6_same_day_stability, retrievability_fsrs6,
+    retrievability_fsrs6_with, temporal_decay, Fsrs6Params,
+};
 pub use dowdall::dowdall_merge;
 pub use dpp::dpp_rerank;
 pub use extract::{admit_seat_write, claim_from_user, is_tool_dump, SeatWrite};
 pub use identity::{normalize_remote, workspace_slug};
+pub use island::{ppr_activate, PPR_DAMPING, PPR_MAX_ITER, PPR_TOL};
 pub use jury::may_report;
 pub use kemeny::kemeny_merge;
 pub use mab::{ProtocolReport, COMPETENCIES as MAB_COMPETENCIES};
 pub use mmr::mmr_rerank;
+pub use pack::{budget_pack, BudgetItem, PackedBudget};
 pub use panel::{shipped_panel_report, Decay, Diversify, Fuse, Panel, UnknownVoter};
 pub use paper_a::{PaperATable, BENCHES as PAPER_A_BENCHES};
 pub use prose::{refuse as prose_refuse, ProseError, Role as ProseRole};

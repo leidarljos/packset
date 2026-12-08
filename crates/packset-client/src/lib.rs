@@ -964,6 +964,24 @@ impl PacksetClient {
         fire: bool,
         lens: Option<&str>,
     ) -> Result<serde_json::Value, Error> {
+        self.activate_mode(workspace, q, limit, fire, lens, None)
+    }
+
+    /// [`Self::activate_as`] with an explicit activation mode (`"spread"` or
+    /// `"ppr"` for Personalized PageRank).
+    ///
+    /// # Errors
+    ///
+    /// The request's, or a body that is not JSON or Cap'n Proto.
+    pub fn activate_mode(
+        &self,
+        workspace: &str,
+        q: &str,
+        limit: u32,
+        fire: bool,
+        lens: Option<&str>,
+        mode: Option<&str>,
+    ) -> Result<serde_json::Value, Error> {
         let url = format!("{}/v1/activate", self.base);
         let mut req = authorize(ureq::get(&url))
             .query("workspace", workspace)
@@ -972,6 +990,9 @@ impl PacksetClient {
             .query("fire", if fire { "1" } else { "0" });
         if let Some(name) = lens.filter(|n| !n.trim().is_empty()) {
             req = req.query("as", name);
+        }
+        if let Some(mode) = mode.filter(|m| !m.trim().is_empty()) {
+            req = req.query("mode", mode);
         }
         let resp = send_api(req, None, timeout()).map_err(|e| refused(&url, e))?;
         decode_response_value(resp)

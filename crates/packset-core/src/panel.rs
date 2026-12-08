@@ -10,7 +10,7 @@ use std::env;
 use std::hash::Hash;
 
 use crate::borda::{borda_merge, Ballot};
-use crate::comb::{combmnz_merge, combsum_merge, ScoredBallot};
+use crate::comb::{combmnz_merge, combsum_merge, convex_merge, dbsf_merge, ScoredBallot};
 use crate::copeland::copeland_merge;
 use crate::decay::temporal_decay;
 use crate::dowdall::dowdall_merge;
@@ -51,6 +51,8 @@ pub enum Fuse {
     CombSum,
     #[default]
     CombMnz,
+    Dbsf,
+    Convex,
     Dowdall,
     Kemeny,
     Schulze,
@@ -81,6 +83,8 @@ pub enum Decay {
     /// lexical order; on a corpus with no review history it changes nothing.
     #[default]
     Fsrs,
+    /// FSRS-6 forgetting curve with trainable exponent `w20 = 0.1542`.
+    Fsrs6,
 }
 
 /// Host sequence. Clients do not choose this.
@@ -130,6 +134,8 @@ impl Fuse {
             "rrf" => Ok(Self::Rrf),
             "combsum" => Ok(Self::CombSum),
             "combmnz" => Ok(Self::CombMnz),
+            "dbsf" => Ok(Self::Dbsf),
+            "convex" => Ok(Self::Convex),
             "dowdall" => Ok(Self::Dowdall),
             "kemeny" => Ok(Self::Kemeny),
             "schulze" => Ok(Self::Schulze),
@@ -145,6 +151,8 @@ impl Fuse {
             Self::Rrf => "rrf",
             Self::CombSum => "combsum",
             Self::CombMnz => "combmnz",
+            Self::Dbsf => "dbsf",
+            Self::Convex => "convex",
             Self::Dowdall => "dowdall",
             Self::Kemeny => "kemeny",
             Self::Schulze => "schulze",
@@ -179,6 +187,7 @@ impl Decay {
             "off" => Ok(Self::Off),
             "on" => Ok(Self::On),
             "fsrs" | "retrievability" => Ok(Self::Fsrs),
+            "fsrs6" => Ok(Self::Fsrs6),
             other => Err(UnknownVoter::Decay(other.to_string())),
         }
     }
@@ -188,6 +197,7 @@ impl Decay {
             Self::Off => "off",
             Self::On => "on",
             Self::Fsrs => "fsrs",
+            Self::Fsrs6 => "fsrs6",
         }
     }
 }
@@ -242,6 +252,14 @@ impl Panel {
                         .max(crate::decay::RETRIEVABILITY_FLOOR)
                 }
             }
+            Decay::Fsrs6 => {
+                if matches!(source, "global" | "workspace" | "user" | "evergreen") {
+                    1.0
+                } else {
+                    crate::decay::retrievability_fsrs6(age_days, stability_days)
+                        .max(crate::decay::RETRIEVABILITY_FLOOR)
+                }
+            }
         }
     }
 
@@ -256,7 +274,9 @@ impl Panel {
                 out.truncate(k);
                 out
             }
-            Fuse::CombSum | Fuse::CombMnz => self.fuse_scored(&ranks_as_scored(ballots), k),
+            Fuse::CombSum | Fuse::CombMnz | Fuse::Dbsf | Fuse::Convex => {
+                self.fuse_scored(&ranks_as_scored(ballots), k)
+            }
             Fuse::Dowdall => dowdall_merge(ballots, k),
             Fuse::Kemeny => kemeny_merge(ballots, k),
             Fuse::Schulze => schulze_merge(ballots, k),
@@ -265,7 +285,7 @@ impl Panel {
         }
     }
 
-    /// Fuse scored lists. CombSUM / CombMNZ use the raw scores;
+    /// Fuse scored lists. CombSUM / CombMNZ / DBSF / Convex use the raw scores;
     /// rank voters keep list order and ignore the numbers.
     pub fn fuse_scored<T>(&self, ballots: &[ScoredBallot<T>], k: usize) -> Vec<T>
     where
@@ -279,6 +299,16 @@ impl Panel {
             }
             Fuse::CombMnz => {
                 let mut out = combmnz_merge(ballots);
+                out.truncate(k);
+                out
+            }
+            Fuse::Dbsf => {
+                let mut out = dbsf_merge(ballots);
+                out.truncate(k);
+                out
+            }
+            Fuse::Convex => {
+                let mut out = convex_merge(ballots);
                 out.truncate(k);
                 out
             }
@@ -367,8 +397,8 @@ mod tests {
         };
         let names: Vec<String> = (0..9).map(|n| format!("id{n}")).collect();
         let voters = [
-            "borda", "rrf", "combsum", "combmnz", "dowdall", "kemeny", "schulze", "copeland",
-            "tideman",
+            "borda", "rrf", "combsum", "combmnz", "dbsf", "convex", "dowdall", "kemeny", "schulze",
+            "copeland", "tideman",
         ];
         for round in 0..200 {
             let ballots: Vec<Vec<String>> = (0..3 + (round % 3))
@@ -699,6 +729,13 @@ mod tests {
             crate::decay::RETRIEVABILITY_FLOOR
         );
         assert_eq!(fsrs.decay_weight("user", 1e6, 1.0), 1.0);
+        let fsrs6 = Panel::named("dbsf", "mmr", "fsrs6").unwrap();
+        assert_eq!(fsrs6.fuse, Fuse::Dbsf);
+        assert_eq!(fsrs6.decay, Decay::Fsrs6);
+        assert_eq!(Decay::Fsrs6.as_str(), "fsrs6");
+        assert!((fsrs6.decay_weight("atoms", 3.0, 3.0) - 0.9).abs() < 1e-9);
+        assert_eq!(fsrs6.decay_weight("user", 1e6, 1.0), 1.0);
+        assert_eq!(Fuse::parse("convex").unwrap(), Fuse::Convex);
     }
 
     #[test]

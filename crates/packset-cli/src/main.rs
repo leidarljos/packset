@@ -207,7 +207,7 @@ fn spec(verb: &str) -> Option<Spec> {
         },
         "island" => Spec {
             values: &["--workspace"],
-            switches: &["--fire"],
+            switches: &["--fire", "--ppr"],
             most: None,
             text: true,
         },
@@ -412,7 +412,7 @@ fn usage() -> String {
          due [WORKSPACE]        claims whose review clock has run out\n\
          islands [WORKSPACE]    the link graph's clusters, largest first\n\
          hubs [WORKSPACE]       the claims the link graph turns on, highest first\n\
-         island [--workspace WS] [--fire] CUE   the memories a cue activates\n\
+         island [--workspace WS] [--fire] [--ppr] CUE   the memories a cue activates (or PPR)\n\
          fire [--workspace WS] ID ID...   these claims fired together; their links gain weight\n\
          grade ID [--lapsed] [WS]  mark a review recalled, or lapsed\n\
          pin [NAME]             read, or set, the pinned set\n\
@@ -1001,12 +1001,14 @@ fn fire(args: &Args) -> anyhow::Result<()> {
 /// The memories a cue activates: activation, seed mark, id, text.
 fn island(args: &Args) -> anyhow::Result<()> {
     let firing = args.switch("--fire");
+    let ppr = args.switch("--ppr");
     let cue = args.positional.join(" ").trim().to_string();
     if cue.is_empty() {
         anyhow::bail!("island: pass the cue, the task or question at hand");
     }
     let workspace = workspace(args.value("--workspace"))?;
-    let body = client()?.activate(&workspace, &cue, 24, firing)?;
+    let mode = ppr.then_some("ppr");
+    let body = client()?.activate_mode(&workspace, &cue, 24, firing, None, mode)?;
     for atom in body["island"].as_array().into_iter().flatten() {
         println!(
             "{:.3}\t{}\t{}\t{}",
@@ -1293,8 +1295,9 @@ mod tests {
         assert_eq!(args.positional, ["fusion"]);
         assert!(args.value("--as-of").is_none());
         // A known flag after the words is still the flag.
-        let args = run_args("island", &["the", "cue", "--fire"]);
+        let args = run_args("island", &["the", "cue", "--fire", "--ppr"]);
         assert!(args.switch("--fire"));
+        assert!(args.switch("--ppr"));
         assert_eq!(args.positional, ["the", "cue"]);
     }
 

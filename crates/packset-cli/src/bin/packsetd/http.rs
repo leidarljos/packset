@@ -506,7 +506,17 @@ fn route(
                     .get("as")
                     .map(String::as_str)
                     .filter(|s| !s.trim().is_empty());
-                answer(service.activate_as(&workspace, &q, limit, panel, fire, lens))
+                let use_ppr = match query.get("mode").map(|s| s.trim()) {
+                    None | Some("" | "spread") => false,
+                    Some("ppr") => true,
+                    Some(other) => {
+                        return Answer::err(
+                            400,
+                            format!("unknown activation mode `{other}` (expected spread or ppr)"),
+                        );
+                    }
+                };
+                answer(service.activate_as_mode(&workspace, &q, limit, panel, fire, lens, use_ppr))
             }
         },
         (Method::Get, "/v1/search") => match required(query, "workspace") {
@@ -1330,8 +1340,10 @@ mod tests {
         assert!(added.body.get("embedding").is_none());
         let id = added.body["id"].as_str().unwrap().to_string();
         assert!(
-            svc.store().live("w").unwrap()[0]
-                .as_ref()
+            svc.store()
+                .get("w", &id)
+                .unwrap()
+                .unwrap()
                 .contains_key("embedding"),
             "the store keeps it"
         );
