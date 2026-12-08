@@ -5,7 +5,7 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs::{self, File};
 use std::path::Path;
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 
 use heed::types::Bytes;
@@ -258,12 +258,13 @@ pub struct LiveSnapshot {
     pub installed: bool,
 }
 
-/// Clears the writing flag when the publish lock is dropped.
-struct Writing<'a>(&'a AtomicBool);
+/// Tracks active writers holding [`Store::publish`] and decrements the
+/// count when dropped.
+struct Writing<'a>(&'a AtomicUsize);
 
 impl Drop for Writing<'_> {
     fn drop(&mut self) {
-        self.0.store(false, Ordering::Release);
+        self.0.fetch_sub(1, Ordering::AcqRel);
     }
 }
 
@@ -647,9 +648,9 @@ pub struct Store {
     /// `Arc` and does not take that writer's lock, so the write in
     /// progress serves the set already published.
     live: RwLock<HashMap<String, Snapshot>>,
-    /// Set for as long as a writer holds [`Self::publish`], so a reader
-    /// can serve the published set instead of waiting on the lock.
-    writing: AtomicBool,
+    /// Non-zero for as long as a writer holds or awaits [`Self::publish`], so
+    /// a reader can serve the published set instead of waiting on the lock.
+    writing: AtomicUsize,
     /// The inverted index over one workspace's live atoms, per generation,
     /// kept beside the snapshot its ordinals index.
     terms: RwLock<HashMap<String, Searchable>>,
@@ -762,7 +763,7 @@ impl Store {
             publish: RwLock::new(()),
             last_release: AtomicU64::new(0),
             live: RwLock::new(HashMap::new()),
-            writing: AtomicBool::new(false),
+            writing: AtomicUsize::new(0),
             terms: RwLock::new(HashMap::new()),
             terms_build: Mutex::new(()),
             counts: RwLock::new(HashMap::new()),
@@ -1867,9 +1868,9 @@ impl Store {
     }
 
     /// Remember that a writer holds [`Self::publish`]. Dropped after the
-    /// lock, so a reader observes the flag for the whole hold.
+    /// lock, so a reader observes the count for the whole hold.
     fn mark_writing(&self) -> Writing<'_> {
-        self.writing.store(true, Ordering::Release);
+        self.writing.fetch_add(1, Ordering::AcqRel);
         Writing(&self.writing)
     }
 
@@ -1916,25 +1917,6 @@ impl Store {
         })
     }
 
-    /// Scan `workspace` without waiting on a writer and without installing
-    /// the result. LMDB readers do not block on the writer's transaction.
-    fn scan_live_unpinned(&self, workspace: &str) -> anyhow::Result<LiveSnapshot> {
-        let generation = self.generation.load(Ordering::Acquire);
-        let now = packset_core::clock::utcnow();
-        let (stored, vectors) = self.load_kept(workspace, |atom| shown_at(atom, &now))?;
-        let (by_id, max_trust) = index_stored(&stored);
-        let (shown, _dangling) = shown_from(&stored);
-        Ok(LiveSnapshot {
-            atoms: Arc::new(shown),
-            by_id: Arc::new(by_id),
-            max_trust,
-            vectors: Arc::new(vectors),
-            originals: Arc::new(HashMap::new()),
-            generation,
-            installed: false,
-        })
-    }
-
     /// [`Self::live`] with the generation the set belongs to, and the
     /// vectors lifted out of that same set.
     ///
@@ -1952,13 +1934,15 @@ impl Store {
         }
         // A writer holds the publish lock across its commit. Waiting for
         // that lock is how a burst of readers used to stall behind one
-        // remember. Serve the set the writer last swapped in, or scan
-        // without installing, and do not take the lock.
-        if self.writing.load(Ordering::Acquire) {
-            if let Some(found) = self.published_live(workspace) {
-                return Ok(found);
-            }
-            return self.scan_live_unpinned(workspace);
+        // remember. Serve the set the writer last swapped in without taking
+        // the lock; a cold workspace with nothing published yet falls through
+        // to `rebuild_live` so an unpinned scan cannot observe a commit ahead
+        // of a snapshot another reader is installing.
+        if let Some(found) = (self.writing.load(Ordering::Acquire) > 0)
+            .then(|| self.published_live(workspace))
+            .flatten()
+        {
+            return Ok(found);
         }
         self.rebuild_live(workspace)
     }
