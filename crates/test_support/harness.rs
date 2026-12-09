@@ -20,15 +20,24 @@ use std::thread;
 use std::time::Duration;
 
 const PORT_FLOOR: u16 = 10_000;
+/// Step between reserved test ports so `suggest_port(port)` (which probes
+/// `port + 1`) and tests that spawn a daemon on a suggested port never
+/// collide with the next port handed out by [`bind`].
+const PORT_STRIDE: u16 = 8;
 
 /// Bind one reserved loopback port and keep the socket.
 pub fn bind() -> TcpListener {
     let mut held = lock();
     let (lo, hi) = port_bounds();
     let mut last = read_last(&mut held.file);
-    let span = u32::from(hi - lo) + 1;
-    for _ in 0..span {
-        last = if last < lo || last >= hi { lo } else { last + 1 };
+    let slots = (u32::from(hi.saturating_sub(lo)) / u32::from(PORT_STRIDE)) + 1;
+    for _ in 0..slots {
+        last = if last < lo || last > hi || hi.saturating_sub(last) < PORT_STRIDE {
+            lo
+        } else {
+            let offset = (last - lo) % PORT_STRIDE;
+            last + (PORT_STRIDE - offset)
+        };
         if let Ok(listener) = TcpListener::bind((Ipv4Addr::LOCALHOST, last)) {
             write_last(&mut held.file, last);
             return listener;
