@@ -35,9 +35,12 @@ struct Backfill {
     seen: std::collections::HashSet<(PathBuf, String)>,
 }
 
-/// How many set backfills one process remembers. `off` remembers all of
-/// them. A set that falls out is uploaded once more on its next scoped
-/// search, which is the same work the first search did.
+/// How many set names one process remembers as already backfilled.
+/// A set is a slice a person names; a sitting names tens of them.
+/// 1024 is the power of two past a thousand, so a writer that mints a set
+/// per run re-uploads only after a thousand distinct names. `off` remembers
+/// all of them. A set that falls out is uploaded once more on its next
+/// scoped search, which is the same work the first search did.
 pub const DEFAULT_BACKFILL_CAP: usize = 1024;
 
 fn backfill_cap() -> usize {
@@ -499,7 +502,10 @@ pub fn reindex_atoms<R: Borrow<Record>>(atoms: &[R], dir: &Path) -> bool {
         })
         .map(atom_document)
         .collect();
-    upsert(&docs, dir)
+    let indexed = upsert(&docs, dir);
+    drop(docs);
+    crate::store::release_heap();
+    indexed
 }
 
 /// Whether the projection exists on disk.
@@ -542,10 +548,11 @@ pub fn filter_atom_hits<R: Borrow<Record>>(
                 return None;
             }
             // The index stores what it scores; the stamp, the kind, the
-            // review date and the claim's source come from the pack's own
-            // record, and so do its entities, which the index holds joined.
+            // review date, the claim's source and its labels come from the
+            // pack's own record, and so do its entities, which the index
+            // holds joined.
             let mut hit = hit.clone();
-            for key in ["ts", "kind", "due_at", "source"] {
+            for key in ["ts", "kind", "due_at", "source", record::LABELS] {
                 if hit.get(key).is_none_or(Value::is_null) {
                     if let Some(value) = atom.get(key).filter(|v| !v.is_null()) {
                         hit[key] = value.clone();
@@ -732,17 +739,20 @@ mod tests {
 
     /// An explicit search binary beats any kept discovery: naming
     /// `PACKSET_MILLI` answers from the variable without touching the
-    /// cache. `/bin/false` never runs here; `binary` only checks it is
-    /// executable. Serialised with the stub-spawning tests on the shared
-    /// encoder lock, the way every test that mutates these variables is.
+    /// cache. `false` never runs here; `binary` only checks it is
+    /// executable. It is taken from `PATH` because macOS keeps it in
+    /// `/usr/bin` and has no `/bin/false`. Serialised with the
+    /// stub-spawning tests on the shared encoder lock, the way every test
+    /// that mutates these variables is.
     #[test]
     fn an_explicit_milli_binary_beats_any_cached_discovery() {
         let _held = crate::embed::EMBED
             .lock()
             .unwrap_or_else(|e| e.into_inner());
+        let program = which("false").expect("false is on PATH");
         let old = std::env::var_os("PACKSET_MILLI");
         // SAFETY: the lock is held, so no other test reads this variable.
-        unsafe { std::env::set_var("PACKSET_MILLI", "/bin/false") };
+        unsafe { std::env::set_var("PACKSET_MILLI", &program) };
         let found = binary();
         unsafe {
             match old {
@@ -751,7 +761,7 @@ mod tests {
             }
         }
         drop(_held);
-        assert_eq!(found, Some(std::path::PathBuf::from("/bin/false")));
+        assert_eq!(found, Some(program));
     }
 
     /// Discovery finds the search binary on the path: a planted
@@ -766,11 +776,7 @@ mod tests {
             .unwrap_or_else(|e| e.into_inner());
         let dir = tempfile::tempdir().unwrap();
         let plant = dir.path().join("packset-milli");
-        std::fs::write(&plant, "#!/bin/sh\nexit 1\n").unwrap();
-        use std::os::unix::fs::PermissionsExt;
-        let mut perm = std::fs::metadata(&plant).unwrap().permissions();
-        perm.set_mode(0o755);
-        std::fs::set_permissions(&plant, perm).unwrap();
+        crate::test_support::write_executable(&plant, "#!/bin/sh\nexit 1\n");
         let old_path = std::env::var_os("PATH");
         let mut paths = vec![dir.path().to_path_buf()];
         if let Some(old) = &old_path {
@@ -804,18 +810,13 @@ mod tests {
         std::fs::write(index.join("data.mdb"), "").unwrap();
         let log = dir.path().join("calls.log");
         let stub = dir.path().join("packset-milli");
-        std::fs::write(
+        crate::test_support::write_executable(
             &stub,
             format!(
                 "#!/bin/sh\ncat >/dev/null\necho \"$1 $3\" >> '{}'\necho '{{\"hits\":[]}}'\n",
                 log.display()
             ),
-        )
-        .unwrap();
-        use std::os::unix::fs::PermissionsExt;
-        let mut perm = std::fs::metadata(&stub).unwrap().permissions();
-        perm.set_mode(0o755);
-        std::fs::set_permissions(&stub, perm).unwrap();
+        );
         let old = std::env::var_os("PACKSET_MILLI");
         // SAFETY: the lock is held, so no other test reads this variable.
         unsafe { std::env::set_var("PACKSET_MILLI", &stub) };
@@ -882,17 +883,19 @@ mod tests {
     }
 
     #[test]
-    fn an_index_hit_carries_the_records_source_and_entities() {
+    fn an_index_hit_carries_the_records_source_entities_and_labels() {
         let live = vec![record(json!({
             "id": "a1", "kind": "lesson", "text": "one",
             "entities": ["seat:acme", "issue:brio-1"],
-            "source": {"harness": "acme", "host": "brio"}
+            "source": {"harness": "acme", "host": "brio"},
+            "labels": [record::CREDENTIAL_SHAPED]
         }))];
         let hits = vec![json!({"field": "atom", "id": "a1", "text": "one",
             "entities": "seat:acme issue:brio-1", "score": 1.0})];
         let kept = filter_atom_hits(&hits, &live, None, None);
         assert_eq!(kept[0]["source"]["harness"], json!("acme"));
         assert_eq!(kept[0]["entities"], json!(["seat:acme", "issue:brio-1"]));
+        assert_eq!(kept[0]["labels"], json!([record::CREDENTIAL_SHAPED]));
     }
 
     /// The index has no origin. The hit carries the atom's, a forged

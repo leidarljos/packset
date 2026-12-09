@@ -439,12 +439,18 @@ fn main() -> anyhow::Result<()> {
     let mut late = false;
     let mut rerank = false;
     let mut sparse = false;
+    let mut capnp = false;
     for arg in std::env::args().skip(1) {
         match arg.as_str() {
             "--query" | "-q" => query = true,
             "--late" => late = true,
             "--rerank" => rerank = true,
             "--sparse" => sparse = true,
+            "--capnp" => capnp = true,
+            "--capnp-probe" => {
+                println!("capnp");
+                return Ok(());
+            }
             "-V" | "--version" => {
                 println!("packset-embed {}", env!("CARGO_PKG_VERSION"));
                 return Ok(());
@@ -462,13 +468,13 @@ fn main() -> anyhow::Result<()> {
     // Named so a seat can put the weights where its policy allows, and so a
     // build machine and a run machine can share one copy.
     if rerank {
-        return cross_encode();
+        return cross_encode(capnp);
     }
     if sparse {
-        return learned_sparse();
+        return learned_sparse(capnp);
     }
     if late {
-        return late_interaction(query);
+        return late_interaction(query, capnp);
     }
 
     let name = std::env::var("PACKSET_EMBED_MODEL").unwrap_or_default();
@@ -476,12 +482,77 @@ fn main() -> anyhow::Result<()> {
         .ok_or_else(|| anyhow::anyhow!("unknown model `{name}`; known: {KNOWN}"))?;
     let mut model = load(&choice)?;
 
-    // A line in, a line out, flushed. Loading the model is the expensive part
-    // and a caller that has to pay it per question cannot afford to ask, so
-    // this process is meant to be kept rather than spawned: it answers until
-    // its input closes.
+    // A frame/line in, a frame/line out, flushed. Loading the model is the
+    // expensive part and a caller that has to pay it per question cannot
+    // afford to ask, so this process is meant to be kept rather than spawned:
+    // it answers until its input closes.
     let stdin = std::io::stdin();
     let mut out = std::io::stdout().lock();
+    if capnp {
+        let mut reader = stdin.lock();
+        while let Some(req) =
+            packset_core::wire::read_embed_request(&mut reader).map_err(|e| anyhow::anyhow!(e))?
+        {
+            let as_query = query || req.query;
+            let prefix = prefix_of(&choice, as_query);
+            let resp = match req.payload {
+                packset_core::wire::EmbedReqPayload::Single(text) => {
+                    let prepared = if text.is_empty() {
+                        Vec::new()
+                    } else if prefix.is_empty() {
+                        vec![text]
+                    } else {
+                        vec![format!("{prefix}{text}")]
+                    };
+                    let vec = if prepared.is_empty() {
+                        Vec::new()
+                    } else {
+                        model
+                            .embed(&prepared, None)?
+                            .into_iter()
+                            .next()
+                            .unwrap_or_default()
+                    };
+                    packset_core::wire::EmbedResp {
+                        id: req.id,
+                        payload: packset_core::wire::EmbedRespPayload::Vector(vec),
+                    }
+                }
+                packset_core::wire::EmbedReqPayload::Batch(texts) => {
+                    let prepared: Vec<String> = texts
+                        .into_iter()
+                        .map(|t| {
+                            if prefix.is_empty() {
+                                t
+                            } else {
+                                format!("{prefix}{t}")
+                            }
+                        })
+                        .collect();
+                    let vectors = if prepared.is_empty() {
+                        Vec::new()
+                    } else {
+                        model.embed(&prepared, None)?
+                    };
+                    packset_core::wire::EmbedResp {
+                        id: req.id,
+                        payload: packset_core::wire::EmbedRespPayload::Vectors(vectors),
+                    }
+                }
+                packset_core::wire::EmbedReqPayload::Rerank { .. } => {
+                    packset_core::wire::EmbedResp {
+                        id: req.id,
+                        payload: packset_core::wire::EmbedRespPayload::Error(
+                            "rerank request sent to dense encoder".into(),
+                        ),
+                    }
+                }
+            };
+            packset_core::wire::write_embed_response(&mut out, &resp)
+                .map_err(|e| anyhow::anyhow!(e))?;
+        }
+        return Ok(());
+    }
     for line in stdin.lock().lines() {
         let line = line?;
         if line.trim().is_empty() {
@@ -538,7 +609,7 @@ fn main() -> anyhow::Result<()> {
 /// A separate path rather than a model name, because what it emits is a
 /// different shape and a caller that asked for one and got the other would
 /// score nonsense rather than fail.
-fn late_interaction(query: bool) -> anyhow::Result<()> {
+fn late_interaction(query: bool, capnp: bool) -> anyhow::Result<()> {
     // The int8 quantisation is the only BGE-M3 on offer here, and it is worth
     // saying out loud: a number from it sits a little under what the
     // full-precision model would give, so it bounds late interaction from
@@ -555,6 +626,71 @@ fn late_interaction(query: bool) -> anyhow::Result<()> {
 
     let stdin = std::io::stdin();
     let mut out = std::io::stdout().lock();
+    let _ = query;
+    if capnp {
+        let mut reader = stdin.lock();
+        while let Some(req) =
+            packset_core::wire::read_embed_request(&mut reader).map_err(|e| anyhow::anyhow!(e))?
+        {
+            let text = match req.payload {
+                packset_core::wire::EmbedReqPayload::Single(t) => t,
+                packset_core::wire::EmbedReqPayload::Batch(mut ts) => {
+                    if ts.is_empty() {
+                        String::new()
+                    } else {
+                        ts.remove(0)
+                    }
+                }
+                packset_core::wire::EmbedReqPayload::Rerank { .. } => {
+                    packset_core::wire::write_embed_response(
+                        &mut out,
+                        &packset_core::wire::EmbedResp {
+                            id: req.id,
+                            payload: packset_core::wire::EmbedRespPayload::Error(
+                                "rerank request sent to late encoder".into(),
+                            ),
+                        },
+                    )
+                    .map_err(|e| anyhow::anyhow!(e))?;
+                    continue;
+                }
+            };
+            let mut encoded = model.embed(&[text], None)?;
+            let tokens = if encoded.colbert.is_empty() {
+                Vec::new()
+            } else {
+                encoded.colbert.remove(0)
+            };
+            let pooled = if encoded.dense.is_empty() {
+                Vec::new()
+            } else {
+                encoded.dense.remove(0)
+            };
+            let sparse: Vec<(u32, f32)> = if encoded.sparse.is_empty() {
+                Vec::new()
+            } else {
+                let raw = encoded.sparse.remove(0);
+                raw.indices
+                    .into_iter()
+                    .map(|idx| idx as u32)
+                    .zip(raw.values)
+                    .collect()
+            };
+            packset_core::wire::write_embed_response(
+                &mut out,
+                &packset_core::wire::EmbedResp {
+                    id: req.id,
+                    payload: packset_core::wire::EmbedRespPayload::Late {
+                        tokens,
+                        pooled,
+                        sparse,
+                    },
+                },
+            )
+            .map_err(|e| anyhow::anyhow!(e))?;
+        }
+        return Ok(());
+    }
     for line in stdin.lock().lines() {
         let line = line?;
         if line.trim().is_empty() {
@@ -563,7 +699,6 @@ fn late_interaction(query: bool) -> anyhow::Result<()> {
         let item: Item = serde_json::from_str(&line)?;
         // BGE-M3 takes no instruction prefix of its own; the flag stays so one
         // caller drives both paths the same way.
-        let _ = query;
         let mut encoded = model.embed(&[item.text], None)?;
         let t = if encoded.colbert.is_empty() {
             Vec::new()
@@ -622,7 +757,7 @@ fn late_interaction(query: bool) -> anyhow::Result<()> {
 /// Nogueira and Cho (doi:10.48550/arXiv.1901.04085) is the result this is;
 /// monoT5 (doi:10.18653/v1/2020.findings-emnlp.63) is the same structure with
 /// a sequence-to-sequence model.
-fn cross_encode() -> anyhow::Result<()> {
+fn cross_encode(capnp: bool) -> anyhow::Result<()> {
     let name = std::env::var("PACKSET_RERANK_MODEL").unwrap_or_default();
     let model = match name.trim() {
         "bge-reranker-base" | "" => RerankerModel::BGERerankerBase,
@@ -652,6 +787,42 @@ fn cross_encode() -> anyhow::Result<()> {
 
     let stdin = std::io::stdin();
     let mut out = std::io::stdout().lock();
+    if capnp {
+        let mut reader = stdin.lock();
+        while let Some(req) =
+            packset_core::wire::read_embed_request(&mut reader).map_err(|e| anyhow::anyhow!(e))?
+        {
+            let resp = match req.payload {
+                packset_core::wire::EmbedReqPayload::Rerank {
+                    question,
+                    candidates,
+                } => {
+                    let mut scores = vec![0.0f32; candidates.len()];
+                    if !candidates.is_empty() {
+                        let texts: Vec<&str> = candidates.iter().map(String::as_str).collect();
+                        for result in reranker.rerank(question.as_str(), &texts, false, None)? {
+                            if let Some(slot) = scores.get_mut(result.index) {
+                                *slot = result.score;
+                            }
+                        }
+                    }
+                    packset_core::wire::EmbedResp {
+                        id: req.id,
+                        payload: packset_core::wire::EmbedRespPayload::Scores(scores),
+                    }
+                }
+                _ => packset_core::wire::EmbedResp {
+                    id: req.id,
+                    payload: packset_core::wire::EmbedRespPayload::Error(
+                        "non-rerank request sent to reranker".into(),
+                    ),
+                },
+            };
+            packset_core::wire::write_embed_response(&mut out, &resp)
+                .map_err(|e| anyhow::anyhow!(e))?;
+        }
+        return Ok(());
+    }
     for line in stdin.lock().lines() {
         let line = line?;
         if line.trim().is_empty() {
@@ -695,7 +866,7 @@ fn cross_encode() -> anyhow::Result<()> {
 ///
 /// Same line shape as the sparse field the late path emits, so a caller reads
 /// both with one parser.
-fn learned_sparse() -> anyhow::Result<()> {
+fn learned_sparse(capnp: bool) -> anyhow::Result<()> {
     let info = SparseTextEmbedding::get_model_info(&SparseModel::SPLADEPPV1);
     refuse_uncached(&info.model_code, &info.model_file)?;
     let mut options = SparseInitOptions::new(SparseModel::SPLADEPPV1)
@@ -708,6 +879,53 @@ fn learned_sparse() -> anyhow::Result<()> {
 
     let stdin = std::io::stdin();
     let mut out = std::io::stdout().lock();
+    if capnp {
+        let mut reader = stdin.lock();
+        while let Some(req) =
+            packset_core::wire::read_embed_request(&mut reader).map_err(|e| anyhow::anyhow!(e))?
+        {
+            let text = match req.payload {
+                packset_core::wire::EmbedReqPayload::Single(t) => t,
+                packset_core::wire::EmbedReqPayload::Batch(mut ts) => {
+                    if ts.is_empty() {
+                        String::new()
+                    } else {
+                        ts.remove(0)
+                    }
+                }
+                packset_core::wire::EmbedReqPayload::Rerank { .. } => {
+                    packset_core::wire::write_embed_response(
+                        &mut out,
+                        &packset_core::wire::EmbedResp {
+                            id: req.id,
+                            payload: packset_core::wire::EmbedRespPayload::Error(
+                                "rerank request sent to sparse encoder".into(),
+                            ),
+                        },
+                    )
+                    .map_err(|e| anyhow::anyhow!(e))?;
+                    continue;
+                }
+            };
+            let mut encoded = model.embed(&[text], None)?;
+            let pairs: Vec<(u32, f32)> = encoded.pop().map_or_else(Vec::new, |raw| {
+                raw.indices
+                    .into_iter()
+                    .map(|idx| idx as u32)
+                    .zip(raw.values)
+                    .collect()
+            });
+            packset_core::wire::write_embed_response(
+                &mut out,
+                &packset_core::wire::EmbedResp {
+                    id: req.id,
+                    payload: packset_core::wire::EmbedRespPayload::Sparse(pairs),
+                },
+            )
+            .map_err(|e| anyhow::anyhow!(e))?;
+        }
+        return Ok(());
+    }
     for line in stdin.lock().lines() {
         let line = line?;
         if line.trim().is_empty() {
@@ -740,14 +958,16 @@ const RERANKERS: &str = "bge-reranker-base, bge-reranker-v2-m3, jina-turbo, jina
 
 const USAGE: &str = "packset-embed: text in, vectors out\n\
     \n\
-    reads JSON lines {\"id\",\"text\"} and writes {\"id\",\"v\"}\n\
+    reads JSON lines {\"id\",\"text\"} and writes {\"id\",\"v\"}, or binary Cap'n Proto with --capnp\n\
     \n\
-        --query   encode as a question rather than a document\n\
-        --late    a vector per token, for late interaction (BGE-M3)\n\
-        --rerank  a cross-encoder second stage: reads {\"id\",\"q\",\"d\":[..]}\n\
-                  and writes {\"id\",\"s\":[..]}, one score a candidate in the\n\
-                  order given\n\
-        --sparse  learned sparse weights (SPLADE++): writes {\"id\",\"s\":{\"i\",\"w\"}}\n\
+        --capnp        binary Cap'n Proto framing on stdin/stdout\n\
+        --capnp-probe  print `capnp` and exit 0 without loading a model\n\
+        --query        encode as a question rather than a document\n\
+        --late         a vector per token, for late interaction (BGE-M3)\n\
+        --rerank       a cross-encoder second stage: reads {\"id\",\"q\",\"d\":[..]}\n\
+                       and writes {\"id\",\"s\":[..]}, one score a candidate in the\n\
+                       order given\n\
+        --sparse       learned sparse weights (SPLADE++): writes {\"id\",\"s\":{\"i\",\"w\"}}\n\
     \n\
         PACKSET_EMBED_CACHE        where models live; default $XDG_CACHE_HOME/packset/embed\n\
         PACKSET_EMBED_MODEL        bge-small (default), bge-base, bge-large,\n\

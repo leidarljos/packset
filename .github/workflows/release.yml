@@ -108,6 +108,19 @@ jobs:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
           ref: refs/tags/${{ env.TAG }}
+      # The build script, the version reader and the glibc check come from
+      # the workflow's commit, so a fix to them applies when an older tag
+      # is rebuilt. Ubuntu 22.04's python3 is 3.10 and has no tomllib.
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          path: .release
+          sparse-checkout: |
+            crates/packset-embed/build-onnxruntime.sh
+            scripts/workspace_version.py
+            scripts/glibc-floor.sh
+            scripts/check-glibc-floor.sh
+            .github/scripts/apt-mirror.sh
+          sparse-checkout-cone-mode: false
       # The tag's v prefix is not part of the crate version. One runner reads
       # the manifest; the matrix builds that same tag.
       # Ubuntu 22.04 has Python 3.10, which has no tomllib.
@@ -123,15 +136,6 @@ jobs:
             echo "tag $TAG does not match crate version $ver" >&2
             exit 1
           fi
-      # The build script comes from the workflow's commit, so a fix to it
-      # applies when an older tag is rebuilt.
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
-        with:
-          path: .release
-          sparse-checkout: |
-            crates/packset-embed/build-onnxruntime.sh
-            scripts/check-glibc-floor.sh
-          sparse-checkout-cone-mode: false
       - name: The runtime version the build script pins
         id: ortver
         run: |
@@ -159,6 +163,11 @@ jobs:
           components: rustfmt, clippy
       - name: The target is installed for the pin
         run: rustup target list --installed | grep -qx '${{ matrix.target }}'
+      # The mirror script comes from the workflow's commit, so a dark
+      # archive.ubuntu.com on the runner does not fail an older tag rebuild.
+      - name: Ubuntu apt mirror if the archive is dark
+        if: runner.os == 'Linux'
+        run: sudo timeout -k 5 90 bash .release/.github/scripts/apt-mirror.sh
       # GCC 12 is the newest compiler whose libstdc++ symbols Ubuntu 22.04
       # provides. A newer g++ on the image would record a GLIBCXX the floor
       # check rejects. ONNX Runtime 1.28 requires CMake 3.28; jammy ships 3.22.
@@ -235,6 +244,19 @@ jobs:
             export RUSTFLAGS="-C link-arg=$extra"
           fi
           cargo build --locked --release --target ${{ matrix.target }} -p packset-embed
+      # The floor is the glibc on the 22.04 runner. A newer GLIBC_ symbol
+      # means the archive will not start on that release. packset-embed is
+      # included: the Open Neural Network Exchange (ONNX) Runtime is built
+      # from source on this runner, so it does not raise the floor.
+      - name: glibc symbols stay at 2.35
+        if: runner.os == 'Linux'
+        run: |
+          set -eu
+          bash .release/scripts/glibc-floor.sh 2.35 \
+            "target/${{ matrix.target }}/release/packset" \
+            "target/${{ matrix.target }}/release/packsetd" \
+            "target/${{ matrix.target }}/release/packset-mcp" \
+            "target/${{ matrix.target }}/release/packset-embed"
       - name: Package
         run: |
           set -eu

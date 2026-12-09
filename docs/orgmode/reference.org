@@ -19,16 +19,22 @@
 | =packset island [--workspace WS] [--fire] CUE= | the memories a cue activates: activation, seed mark, id, text; =--fire= wires the top eight together, held within an hour of the same cue's last fire. The verb takes no persona: a persona's weights come through =as= on =GET /v1/activate=, which =ljos island --as NAME= sets |
 | =packset sweep [WS]= | the neglect sweep now: reviews left due past twice their interval lapse; a never-recalled forgettable claim missed three times is tombstoned =forgotten: neglect= |
 | =packset forget WS= | drop a scratch workspace's atoms whole, no deed; a tombstone stays, so a deleted id is not posted again; per-run scratch workspaces call this on the way out so the long-lived writer does not keep every run's atoms |
+| =packset retract ID [--workspace WS] [--why ACCESSION]= | withdraw one claim. =--why= is the deed that showed it wrong, or it is omitted. Search stops listing it, and =atoms --as-of= from before the retraction still has it |
 | =packset fire [--workspace WS] ID ID...= | these claims fired together; their links gain weight, their other links lose a little |
 | =packset grade ID [--lapsed] [WS]= | mark a review recalled, or lapsed |
 | =packset pin [NAME]= | read or set the pinned set; an empty name clears it |
 | =packset accessions [WS]= | deed accessions the live claims cite |
 | =packset atoms [--as-of TS] [WS]= | live-now claims, or those live at =TS= |
 | =packset citers ACCESSION [WS]= | the live claims citing one accession |
-| =packset export --into DIR [WS]= | claims to =DIR/<ws>.jsonl=; cited accessions to stdout |
+| =packset export --into DIR [WS]= | claims to =DIR/<ws>.jsonl=; the count on stderr; cited accessions on stdout |
 
 A workspace argument defaults to =PACKSET_WORKSPACE=, else the git remote of
 the working directory, else =default=.
+
+The first =packset ensure= on a new home names that directory. With no
+=packset-embed= binary it also says search is lexical (no embeddings).
+=packset island= prints one row per activated claim. When none activated
+it prints one line, =nothing to show=, and why.
 
 Every verb takes =-h= or =--help=: it prints that verb's usage and runs
 nothing, wherever it appears before =--=. A flag the verb does not take is
@@ -48,23 +54,28 @@ did not score it.
 
 The writer listens on =127.0.0.1= only. Bodies are JSON.
 
+A writer prints the port it bound and writes that port, one line, to
+=port= in the pack home. With =--port 0= or =PACKSET_PORT=0=, both
+carry the port the kernel assigned.
+
 | Request | Does |
 |---+---|
-| =GET /health= | =packsetd= |
-| =GET /v1/status?workspace== | counts, pin, index and dense state; =live_cap=, =forgotten_by_reason= (=neglect=, =the live cap=, or the reason a forget gave), and =search.ranks= (the top-k cuts this writer honours; an older writer omits =search=) |
+| =GET /health= | =packsetd ok=, or =packsetd ok, busy= when work is waiting. No token |
+| =GET /stats= | queue depth, shed counts and the current limits, as JSON. =line= is =ok=, or =busy, retrying= when work is waiting or writes are being turned away. No token |
+| =GET /v1/status?workspace== | counts, pin, index and dense state; =live_cap=, =forgotten_by_reason= (=neglect=, =the live cap=, or the reason a forget gave), and =search.ranks= (the top-k cuts this writer honours; an older writer omits =search=). While the encoder is loading, =embedder.answering= is null and =embedder.remaining_ms= is set; the field is absent once the encoder is answering or unavailable |
 | =GET /v1/workspaces= | names with live counts |
-| =POST /v1/atoms= | store one claim; returns the stored record, or the live duplicate; a post that names a live id writes over it and, like an update, cannot raise its =origin= or =source.basis= |
+| =POST /v1/atoms= | store one claim; returns the stored record, or the live duplicate; a post that names a live id writes over it and, like an update, cannot raise its =origin= or =source.basis=. A post that names an id a tombstone still holds is stored under a fresh id, with one =warning= naming the retired id; the tombstone keeps that id |
 | =GET /v1/atoms?workspace=&as_of== | live claims, or those live at =as_of= |
 | =GET /v1/atoms/<id>?workspace== | one record, whatever its state |
 | =POST /v1/atoms/update= | merge fields into one live claim |
-| =POST /v1/atoms/delete= | tombstone; =why= names the deed that withdrew it |
+| =POST /v1/atoms/delete= | tombstone. =why= as a deed accession is stored as =retracted_by=. Plain text is stored as =why_text=, and the answer carries one =warning= line. The claim is retracted either way |
 | =POST /v1/grade= | =recalled= true or false; moves =due_at= |
 | =GET /v1/search?workspace=&q=&limit=&as_of=&rerank=&rank== | ranked hits, the engine, the stage, and =rank= (=fused= or =relevance=); =rank=relevance= chooses the top k by lexical, BM25 and cosine, with no half-life and no retrievability; a hit the encoder named carries =dense_rank= (cosine plus a tenth of trust, not age) and =cosine= |
 | =GET /v1/islands?workspace== | the link graph's communities, largest first |
 | =GET /v1/hubs?workspace=&limit== | the claims the link graph turns on, highest first, with their scores |
 | =GET /v1/activate?workspace=&q=&limit=&fire=&as== | the cluster a cue activates: top hits as seeds, two hops along the links, as =island=; =seeds=, =agreed_seeds= (two scorers agreed), =weak= (no seed both scorers agreed on), =fired= and =held= (the same cue fired within the hour, so nothing moved), =as=; =fire=1= wires the top eight; =as=NAME= reads and writes that persona's weights (=link_weights_by=), the shared ones untouched |
 | =POST /v1/sweep= | =workspace=; the neglect sweep now: =lapsed=, =forgotten=, =forgotten_ids=. The writer runs it on a workspace's first write of a day |
-| =POST /v1/forget= | =workspace=; drop a scratch workspace's atoms whole, no deed: =workspace=, =forgotten=. A tombstone stays, so a deleted id stays retired and a post of it answers 409. Retraction stays =POST /v1/atoms/delete=, which names the deed |
+| =POST /v1/forget= | =workspace=; drop a scratch workspace's atoms whole, no deed: =workspace=, =forgotten=. A tombstone stays, so a deleted id stays retired and a post that names it is stored under a fresh id, with a warning. Retraction stays =POST /v1/atoms/delete= |
 | =POST /v1/fire= | =ids= that fired together: weights up, missing links made, other links decayed; the same set within an hour of its last fire is held (=held: true=), so two or more seats closing one issue tighten it once |
 | =POST /v1/consolidate= | the replacement rule over the live set in written order; =apply= false reports the pairs, true closes the earlier of each |
 | =GET /v1/accessions?workspace== | accessions the live claims cite |
@@ -76,8 +87,41 @@ The writer listens on =127.0.0.1= only. Bodies are JSON.
 | =POST /v1/attach= | hold one body for the next turn |
 | =GET/POST /v1/proposals=, =POST /v1/proposals/accept=, =POST /v1/compact= | proposals a person accepts into claims |
 
+=packsetd= starts the query encoder when the listener is bound, on its
+own thread, so =GET /health= does not wait for the model. The first
+search is ranked by words until that load answers. =embedder.remaining_ms=
+is the milliseconds the writer still expects the load to take. The budget
+is the last cold start that answered: the time from spawning
+=packset-embed= to its first vector, written as one integer to =load-ms=
+in the embed cache (=PACKSET_EMBED_CACHE=, else
+=$XDG_CACHE_HOME/packset/embed=, else =~/.cache/packset/embed=). The
+estimate is that budget minus the time already spent, and zero when the
+budget is spent and the load is still running. Until a cold start has
+been recorded, the budget is one second. That one second is a ceiling,
+not a measurement of this seat. A missing binary starts nothing. A binary
+that does not answer is logged once, and search stays lexical.
+
 A refusal is a 4xx with =error= as one line: the reason a claim was not
 stored, quoted back.
+
+Text shaped like a credential (a private key block, an age secret key, a
+GitHub, Slack or AWS token, a JSON Web Token, a bearer token, an =sk-=
+key, or a secret-ish name assigned a value), text that tells the model
+reading it to ignore its instructions, and text with zero-width or
+bidirectional controls are stored as written, not refused. The record
+carries =labels= that name what matched, a search hit and a recall
+carry them too, and the write answers one line in =warning= for the
+client to print. An origin outside the five known ones is stored as
+=unknown= with =flag:unknown-origin=, and text past 500 characters is
+stored whole with =flag:over-soft-cap=; the warning names the value
+sent, or the length and the cap. A card write answers its =labels= and
+=warning= the same way, and a search hit on a card paragraph carries the
+labels.
+
+A label does not hide the text. Anyone who reads the pack or an export
+reads the credential, and a model that recalls an instruction-shaped
+claim reads the instruction. A delete keeps the text on its tombstone,
+so rotate a credential that reached the pack.
 
 * The atom
 
@@ -87,17 +131,20 @@ Schema =inside.atom/v1=. Fields the writer reads:
 |---+---|
 | =kind= | one of =voice=, =habit=, =cache-pointer=, =preference=, =lesson=, =goal=, =conclusion=, =card_line=, =summary=, =note=, =correction=, =belief=, =trust=, =persona=, =prediction=, =rule=, =outcome=, =message=, =receipt=, =group= |
 | =level= | =explicit= for a claim a person or seat wrote |
-| =origin= | =user-declared=, =agent-derived=, =tool-echo=, =external= or =peer=; a post that names none is stored as =user-declared=. A record stored before the field reads as =unknown= in every answer and stays unwritten; no migration reads it as the person's. An =agent-derived= write and a hook write are live at once at their origin; a writer started with =PACKSET_HOLD_AGENT_WRITES= set to =1=, =true= or =yes= holds them as proposals until an accept. Accept of a held write stores that atom and raises its origin to =user-declared=. An update may lower an origin or move it among the other four; only an accept makes one =user-declared=, and an update gives no origin to a record with none. A =source.basis= of =person= ranks above every other basis and above none, and an update does not stamp it. The same text held again is the open proposal already on file. Content typed =authoritative= on a tool echo or an external atom ranks and promotes at that origin |
+| =origin= | =user-declared=, =agent-derived=, =tool-echo=, =external= or =peer=; a post that names none is stored as =user-declared=. A post that names any other string is stored as =unknown=, with the label =flag:unknown-origin= and a warning that names the value sent; =unknown= is the lowest rank, so that write cannot raise provenance. A record stored before the field reads as =unknown= in every answer and stays unwritten; no migration reads it as the person's. An =agent-derived= write and a hook write are stored and searchable at once at their origin. Accept of an admission proposal already on file stores that atom and raises its origin to =user-declared=. An update may lower an origin or move it among the other four. One that would raise the origin, or a =source.basis= of =person=, is stored with that part left at the lowest the record has held, and the answer carries one =warning= line; only an accept makes an origin =user-declared=, and an update gives no origin to a record with none. A =source.basis= of =person= ranks above every other basis and above none, and an update does not stamp a basis the write did not send. Content typed =authoritative= on a tool echo or an external atom ranks and promotes at that origin |
 | =provenance_floor= | the writer's: the lowest =origin= and =source.basis= the record has held, set by the first update, or post over its id, that lowers either; neither can rise above it, and a client cannot set or clear it |
-| =text= | the claim: at most two sentences of at most twenty-five words for an agent's proposal or a hook's write; a person's write past that is stored, with the reason in =prose.warning=; mail may be longer, up to 500 characters |
+| =text= | the claim: at most two sentences of at most twenty-nine words each; a write past that, from a person, an agent or a hook, is stored, with the reason in =prose.warning=; mail may be longer; text past 500 characters is stored whole, with the label =flag:over-soft-cap= and a warning that gives the length and the cap |
 | =workspace= | required |
 | =set= | optional; a checked name |
 | =entities= | names the claim is about; an entity shaped like an accession must be one; =seat:<name>= names the seat that wrote the claim and is not a topic, so it links and matches nothing |
+| =labels= | =flag:credential-shaped=, =flag:instruction-shaped=, =flag:invisible-unicode=, =flag:tool-dump=, =flag:over-soft-cap= or =flag:unknown-origin= for what the write matched; the writer sets the =flag:= labels on every write, so an update that takes the match out drops its label, and keeps any other label a client sets |
 | =ts=, =valid_from=, =valid_to= | first written, and the window it was true; =valid_to= closes on supersession; no rewrite moves =ts= |
 | =updated= | the last write: a link rewrite, a review, a closed window, an update or a tombstone; a pack written before 0.15.3 gets it at open, and =ts= goes back to =valid_from= or =source.at= where a rewrite had moved it |
 | =supersedes= | the ids a contrary claim closed: an explicit id, a correction sharing an entity, a rewrite (token Jaccard 0.6), or the same opening words with a new object; a rewrite never crosses a different =from=, =to=, =about=, =agent=, =issue= or =name=, so two voters' rows or two agents' forecasts stay two records |
 | =due_at=, =review= | the review clock: =stability=, =difficulty=, =reps=, =last=, =interval_s=, =neglected= (sweeps that found it overdue); =add= starts none for a trust row, a persona, an outcome or mail, and the sweep skips them even when a grade has started one |
 | =forgotten= | on a tombstone the writer made: =neglect= (a forgettable claim never recalled and missed three sweeps) or =the live cap= (the least retrievable claims past the workspace's cap); a forget by hand carries its own reason. Preferences, rules, readings, goals, trust rows, personas, predictions and outcomes are never forgotten by the writer |
+| =retracted_by= | on a retraction whose =why= is a deed accession: that accession |
+| =why_text= | on a retraction whose =why= is plain text: that reason, so it can be read back |
 | =links= | peers by entity overlap, at most eight, chosen by relative-neighbourhood pruning; =fire= adds peers up to eight |
 | =link_weights= | weight per link in (0, 1], absent meaning 0.5; moved by =fire= |
 | =link_weights_by= | a persona's own weights by name, written by a fire =as= that persona and read only through its lens; the nodes and links stay shared |
@@ -108,8 +155,9 @@ Schema =inside.atom/v1=. Fields the writer reads:
 | =issue=, =choice= | an =outcome=: the option an issue closed on; read beside the issue's ballots, it says which voters were right, so a settle can discount voters who err together |
 
 The =origin= and =source.basis= of a new post are what the client said.
-The writer checks their shape and keeps them from rising afterwards; it
-does not know who the client is. A client can create an atom as
+A string origin outside the five known ones is stored as =unknown=.
+The writer keeps origin and basis from rising afterwards; it does not
+know who the client is. A client can create an atom as
 =user-declared= with a =person= basis, and the pack stores it so. Who may
 write as the person is the seat's decision (ljos), not the pack's.
 
@@ -133,23 +181,27 @@ a search score by =R=, floored at 0.25; cards are never scaled.
 | Variable | Read by | Meaning |
 |---+---+---|
 | =PACKSET_URL= | clients | the writer; =INSIDE_MEMORY_URL= is an alias |
-| =PACKSET_PORT= | =packset=, =packsetd= | the port; default 8761 |
+| =PACKSET_PORT= | =packset=, =packsetd= | the port; default 8761; =0= (or =packsetd --port 0=) asks the kernel for one, which the writer prints and writes to =port= in the pack home |
 | =PACKSET_HOME= | =packsetd= | the pack home; default =$XDG_DATA_HOME/packset= (=~/.local/share/packset=), or the previous default while only that holds the pack (=packset migrate-home= moves it); two writers on one host want two homes and two ports |
 | =PACKSET_WORKSPACE= | clients | the workspace when none is given |
-| =PACKSET_TIMEOUT_MS= | clients | how long one request may take, default thirty seconds; a busy writer is asked again after 50, 150 and 450 ms inside it |
-| =PACKSET_WORKERS= | =packsetd= | requests answered at once, default 4, at most 8; with two or more, searches and writes hold all but one |
-| =PACKSET_QUEUE= | =packsetd= | connections that may wait to be read, default 128, at most 4096; searches and writes that a worker has read but cannot yet run are bounded the same way; past either a request is answered 503; =/health= still answers |
+| =PACKSET_TIMEOUT_MS= | clients | how long one request may take, default thirty seconds; the client sends that instant as =X-Packset-Deadline=. A writer that is down or answers 503 or 429 is asked again inside the budget. The wait is 50 ms, tripling up to five seconds, and at least =Retry-After= when the writer sends one, with jitter |
+| =PACKSET_WORKERS= | =packsetd= | requests answered at once, default 4, at most 8; with two or more, one worker stays on health and status. Reads and writes may use the rest. A queued read is served before a queued write. The number shrinks when a backlog is slowing down, and grows back one at a time; a short queue leaves it at the ceiling |
+| =PACKSET_QUEUE= | =packsetd= | connections that may wait to be read, default 128, at most 4096. The read queue is the same depth. The write queue is a quarter of it, and the maintenance queue an eighth, each at least one. Past a queue, a request is answered 503 with =Retry-After= and does not run. Under Linux memory pressure the same answer goes to maintenance and to a bulk write. A small append is journaled instead, and is refused only when that log is full. =/health= and =/stats= still answer |
 | =PACKSET_FUSE=, =PACKSET_DIVERSIFY=, =PACKSET_DECAY= | writer | the panel |
 | =PACKSET_LIVE_CAP= | writer | live claims a workspace keeps before the write that crosses it forgets the least retrievable forgettable ones; default twenty thousand, =off= for none; a write that forgot says =forgot: N= |
 | =PACKSET_WORKSPACE_CACHE= | writer | parsed workspaces kept at once, with the inverted index and the status counts; default 8, =off= for every workspace a read has touched; one that falls out is read from the database again |
+| =PACKSET_CACHE_MB= | =packsetd= | the cache cap in mebibytes, default 128. It covers cached atoms, indexes, snapshots, shapes and live sets. =packsetd --cache-mb= sets it too, and =0= or =off= lifts it. Past the cap =packsetd= drops the least recently used workspace, and then indexes, vectors and the remaining snapshot, until =cache_bytes= is inside the cap. =/metrics= and =/stats= report =cache_bytes= |
+| =PACKSET_EMBED_IDLE_MIN= | =packsetd= | minutes the encoder child may sit with no call before it is stopped, default 5; =packsetd --embed-idle-min= sets it too; =off= leaves it up; the next search or rerank starts it again |
 | =PACKSET_SHAPE_CAP= | writer | claims whose tokens are kept for the replacement rule; default 65536, =off= for no cap; a claim that leaves the live set drops its tokens, and a workspace that falls out is shaped again on its next write |
 | =PACKSET_FIRE_CAP= | writer | recent fires and activation cues kept for the hour; default 4096, =off= for no cap; past it the oldest are dropped |
 | =PACKSET_BACKFILL_CAP= | writer | set names remembered as already uploaded into the search index; default 1024, =off= for no cap; a set that falls out is uploaded once more on its next scoped search |
 | =PACKSET_IDLE_TRIM= | =packsetd= | seconds of quiet before free heap is returned and cached database pages are dropped; default 60, =off= to keep them; the next request faults the pages it needs |
 | =PACKSET_TRACE_WRITES= | writer | a file that receives one line per write with the time each stage took |
-| =PACKSET_EMBED_QUERY_WORKERS= | writer | query encoders kept side by side, default 1; each loads one model into memory; a waiter takes whichever slot frees first; a batch spreads over the free slots; writes yield a slot to a waiting query |
+| =PACKSET_EMBED_QUERY_WORKERS= | writer | ignored. One encoder child is kept, so a cold start cannot load the model twice. Concurrent searches wait on that child. It still stops after =PACKSET_EMBED_IDLE_MIN= with no call |
+| =PACKSET_APPEND_LOG_MB= | =packsetd= | cap on the append log that records small writes admitted under memory pressure, in mebibytes, default 8. The log is synced before the answer. Past the cap a small append is answered 503 with =Retry-After=. The log is folded once pressure clears, and replayed when the pack opens |
 | =PACKSET_STEM= | writer | =off= turns lexical stemming off |
 | =PACKSET_EMBED= | writer | the encoder binary; else beside the writer, else on =PATH= |
+| =INSIDE_EMBED= | writer | =off= (also =0=, =none=, =false=, =no=) or =packsetd --no-embed= starts no encoder: no dense ballot, no rerank, lexical search answers, and =/v1/status= reads =embedder.enabled= false and =embedder.available= false. Unset, the encoder stays on |
 | =PACKSET_EMBED_CACHE= | encoder | where models live; default =$XDG_CACHE_HOME/packset/embed= |
 | =PACKSET_EMBED_MODEL_PATH= | encoder | hub layout of the named model (=onnx/model.onnx= and the tokenizer files); a present directory is used as-is |
 | =ORT_LIB_PATH=, =ORT_LIB_LOCATION= | build | directory of a source or system build of the Open Neural Network Exchange (ONNX) Runtime; =ORT_PREFER_DYNAMIC_LINK=1= links the shared library; =ORT_DYLIB_PATH= is that library for =--features load-dynamic= |

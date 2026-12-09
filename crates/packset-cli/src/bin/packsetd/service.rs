@@ -3,9 +3,9 @@
 //! The HTTP layer decodes and encodes; everything a verb actually means lives
 //! here, so the rules can be tested without a socket.
 
-use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex, RwLock};
+use std::sync::{Arc, Condvar, Mutex, RwLock};
 
 use packset_core::clock;
 use packset_core::record::{self, AtomError, MEMORY_CAP, USER_CAP};
@@ -14,21 +14,6 @@ use serde_json::{json, Map, Value};
 use crate::cards;
 use crate::home::Home;
 use crate::store::{Record, Store};
-
-/// A client-chosen id a tombstone still holds. The HTTP layer answers 409.
-///
-/// The id is the name a later reader uses. Writing a new live atom over
-/// the tombstone would put new text on the id a person had deleted.
-#[derive(Debug)]
-pub struct RetiredId(pub String);
-
-impl std::fmt::Display for RetiredId {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str(&self.0)
-    }
-}
-
-impl std::error::Error for RetiredId {}
 
 /// The cap on one attached body.
 pub const ATTACH_CAP: usize = 200_000;
@@ -59,17 +44,26 @@ fn purge_attach(held: &mut BTreeMap<String, HeldAttach>, now: std::time::Instant
     held.retain(|_, slot| now.saturating_duration_since(slot.at) < ATTACH_TTL);
 }
 
-/// The writer: the store, the cards, and the one-shot attach slots.
-/// How many search hits seed an activation.
+/// How many search hits seed an activation. Five is the recall@5 cut the
+/// retrieval tables report, and it is large enough that two ballots can
+/// agree on more than one hit. Fewer than two agreed seeds is a weak
+/// island and is not fired. Seeding the long tail would spread from hits
+/// the cue barely matched.
 const ACTIVATION_SEEDS: usize = 5;
-/// How far activation spreads along the links.
+/// How far activation spreads. Each hop keeps half
+/// ([`packset_core::island::HOP_DECAY`]), so two hops still carry a quarter
+/// before fan-out. A third hop would carry an eighth, and a hub washes
+/// that out. The island verb reports this spread.
 const ACTIVATION_HOPS: usize = 2;
 /// The most claims one consolidation bucket may hold before it is passed
 /// over; a shared head of three words that a thousand claims open with is
 /// not a rewrite candidate list.
 const CONSOLIDATE_BUCKET_MAX: usize = 64;
 /// How many of an island's strongest claims fire together when asked.
-const FIRE_TOP: usize = 8;
+/// [`packset_core::island::FIRE_LINK_MAX`] is the most links one fire will
+/// add, the same cap as a claim's neighbourhood. A larger set would ask
+/// for edges the fire rule drops.
+const FIRE_TOP: usize = packset_core::island::FIRE_LINK_MAX;
 
 /// Entities with `horizon:standing` and without `horizon:transient`.
 /// A recalled review and a consolidation survivor both call this.
@@ -85,7 +79,9 @@ fn promoted_entities(atom: &Record) -> Value {
     list.push(Value::String(format!("horizon:{horizon}")));
     Value::Array(list)
 }
-/// How long the same claims stay fired: a second fire inside it is held.
+/// How long the same claims stay fired: a second fire inside the hour is
+/// held. Follow-ups in one sitting must not tighten the same links twice.
+/// The next hour may fire again.
 const FIRE_WINDOW: std::time::Duration = std::time::Duration::from_secs(3600);
 
 /// Record `key` unless it is already inside the window. Expired keys go,
@@ -112,23 +108,55 @@ fn hold_key(recent: &mut HashMap<String, std::time::Instant>, key: String, cap: 
     false
 }
 
+/// Maximum prepared writes combined into one LMDB transaction by a single
+/// combiner pass (Flat Combining, Hendler et al. SPAA 2010,
+/// doi:10.1145/1810479.1810540).
+const ADD_COMBINE_MAX: usize = 64;
+
+type AddSlot = Arc<(Mutex<Option<anyhow::Result<Record>>>, Condvar)>;
+
+struct PendingAdd {
+    atom: Record,
+    prepared: std::time::Duration,
+    journaled: Option<usize>,
+    slot: AddSlot,
+}
+
+#[derive(Default)]
+struct AddQueue {
+    combiner_active: bool,
+    items: VecDeque<PendingAdd>,
+}
+
+fn finish_add_slot(slot: &AddSlot, res: anyhow::Result<Record>) {
+    let (lock, cv) = &**slot;
+    let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+    *guard = Some(res);
+    cv.notify_one();
+}
+
+/// The writer: the store, the cards, and the one-shot attach slots.
 pub struct Service {
     home: Home,
     store: Store,
+    /// Small appends admitted under memory pressure, durable before the
+    /// answer is sent. Folded once the pressure mode clears.
+    journal: Mutex<crate::journal::AppendLog>,
+    /// Shared with the admission gate so a full log is refused there.
+    log_usage: Arc<crate::admit::LogUsage>,
     attach: Mutex<BTreeMap<String, HeldAttach>>,
     /// One logical write at a time. LMDB serialises transactions, not the
     /// read-check-write a dedupe or a grade is, so two identical remembers
     /// arriving together must not both be stored.
     writes: Mutex<()>,
+    /// Flat-combining queue for concurrent `add` requests, coalescing bursts
+    /// into one LMDB transaction while preserving exact FIFO semantics.
+    add_queue: Mutex<AddQueue>,
     /// Most live claims a workspace holds; zero is no cap. Past it, the
     /// least retrievable forgettable claims are tombstoned on the write
     /// that crossed it, so a herd of seats writing into one pack cannot
     /// grow it without bound.
     live_cap: usize,
-    /// Whether an `agent-derived` write and a hook write wait as proposals.
-    /// Off unless `PACKSET_HOLD_AGENT_WRITES` is set.
-    /// The default stores them.
-    hold_agent_writes: bool,
     /// The day each workspace was last swept for neglect, so a write sweeps
     /// at most once a day.
     swept: Mutex<HashMap<String, String>>,
@@ -149,8 +177,13 @@ pub struct Service {
     /// Workspaces whose live set has been shaped once in this process; after
     /// that every write shapes what it wrote, so the postings stay whole
     /// without a pass over the pack. Cleared when that workspace is dropped
-    /// to make room, not when it alone is over the cap.
+    /// to make room, including when it alone is over the byte cap.
     shaped: Mutex<BTreeSet<String>>,
+    /// Live claims by workspace and set. A write used to walk the whole
+    /// workspace under the lock to find the set it belongs to; the dedup
+    /// stage of that walk grew with the workspace. This map is patched as
+    /// claims are added, updated and deleted, and a write reads its own set.
+    live_sets: Mutex<HashMap<String, WorkspaceLive>>,
     /// When each set of claims last fired together, by workspace and the
     /// sorted ids: a second fire within [`FIRE_WINDOW`] is held, so several
     /// seats or personas closing sittings on one issue tighten its links
@@ -260,6 +293,13 @@ fn memory_only(atoms: &[Arc<Record>]) -> Vec<Arc<Record>> {
         .collect()
 }
 
+fn in_named_set(atom: &Record, named: Option<&str>) -> bool {
+    match named {
+        Some(name) => atom.get("set").and_then(Value::as_str) == Some(name),
+        None => !atom.contains_key("set"),
+    }
+}
+
 /// Whether a stored claim says what the new one says: same text, kind and
 /// set, and for a rule the same pattern and verdict. Two rules that share a
 /// reason and differ in glob or verdict are two laws.
@@ -292,19 +332,25 @@ enum ProjectionOp {
     Delete(String),
 }
 
-/// How long the projection waits after the last write before it is indexed:
-/// a burst is indexed once when it pauses, not once per write.
+/// How long the projection waits after the last write before it is indexed.
+/// A burst is indexed once when it pauses. 200 ms is longer than the gap
+/// between two writes of one turn and shorter than the pause between turns.
+/// A search does not wait this out: a read flushes first.
 const PROJECTION_DELAY: std::time::Duration = std::time::Duration::from_millis(200);
-/// The longest a steady stream of writes keeps the index waiting, and the
-/// batch size that ends the wait early. The indexer is one process run per
-/// flush, and a run every few seconds on four cores leaves the encoder its
-/// share; a run every write did not.
+/// The longest a steady stream of writes keeps the index waiting. The
+/// indexer is one process run per flush. On the default four workers, a
+/// run every few seconds leaves the encoder its share; a run every write
+/// did not. Three seconds is that bound.
 const PROJECTION_MAX_WAIT: std::time::Duration = std::time::Duration::from_secs(3);
+/// Writes that end the wait early. A turn is a handful of atoms. 512 is
+/// past any one turn, so a bulk import flushes in chunks instead of holding
+/// the queue until [`PROJECTION_MAX_WAIT`].
 const PROJECTION_BATCH: usize = 512;
 
 /// Apply queued projection ops to the index at `dir`, consecutive runs of
 /// one kind as one batch, in arrival order.
 fn flush_projection_ops(ops: Vec<ProjectionOp>, dir: &std::path::Path) {
+    let heavy = ops.len() >= PROJECTION_BATCH;
     let mut upserts: Vec<Value> = Vec::new();
     let mut deletes: Vec<String> = Vec::new();
     let mut last_upsert = true;
@@ -334,6 +380,11 @@ fn flush_projection_ops(ops: Vec<ProjectionOp>, dir: &std::path::Path) {
     if !deletes.is_empty() {
         let _ = crate::milli::delete(&deletes, dir);
     }
+    // A bulk import holds every document of the chunk. The copies are
+    // gone; give the arenas back rather than keeping the high-water mark.
+    if heavy {
+        crate::store::release_heap();
+    }
 }
 
 /// Apply what the queue holds. The ops are taken while the index is held,
@@ -345,12 +396,18 @@ fn flush_queued(pending: &Mutex<Vec<ProjectionOp>>, projecting: &Mutex<()>, dir:
     flush_projection_ops(ops, dir);
 }
 
-/// The live cap when `PACKSET_LIVE_CAP` says nothing: twenty thousand, a
-/// size at which the hook still answers a prompt in a tenth of a second.
+/// The live cap when `PACKSET_LIVE_CAP` says nothing: twenty thousand.
+/// A query over ten thousand atoms is p50 31 to 64 ms on loopback
+/// (`docs/orgmode/explanation.org`, 2026-10-08, release build). Twice that
+/// pack, at the same cost again, is still about a tenth of a second, which
+/// is what a hook can spend before it delays a prompt.
 pub const DEFAULT_LIVE_CAP: usize = 20_000;
 
-/// How many missed reviews, each past twice the claim's interval, make a
-/// never-recalled forgettable claim forgotten.
+/// How many missed reviews, each past twice the claim's interval, tombstone
+/// a forgettable claim that was never recalled and never fired. The first
+/// miss lapses it and halves its stability. The second lapses the
+/// rescheduled claim. The third forgets it. A habit, preference, goal,
+/// prediction or rule is never forgotten this way.
 pub const NEGLECT_LIMIT: u64 = 3;
 
 /// Kinds the cap may forget. A standing choice, a rule, a reading, a goal, a
@@ -374,6 +431,9 @@ pub const FORGETTABLE_KINDS: &[&str] = &[
 struct WorkspaceShapes {
     by_id: HashMap<String, Shaped>,
     postings: HashMap<String, Vec<String>>,
+    /// Store generation at which `by_id`/`postings` were last reconciled with
+    /// the live snapshot; matching skips the O(N) reconcile scan.
+    synced_generation: Option<u64>,
 }
 
 /// One kept shape: the tokens, and when they were last used.
@@ -382,15 +442,287 @@ struct Shaped {
     used: AtomicU64,
 }
 
-/// Shapes kept when `PACKSET_SHAPE_CAP` is unset. Above the live cap, so
-/// one workspace's claims stay shaped and a second checkout still fits.
-pub const DEFAULT_SHAPE_CAP: usize = 65_536;
+/// Which set a live claim is compared in. A missing `set` is its own group.
+/// A value that is not a string is neither: the snapshot filter skipped it
+/// for both a named set and the unset group.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+enum SetGroup {
+    Unset,
+    Named(String),
+    Other,
+}
+
+/// Live claims of one set, in the order a snapshot lists them. Dedupe of a
+/// claim with no tokens walks this order and keeps the first match.
+#[derive(Default)]
+struct SetLive {
+    order: Vec<Arc<Record>>,
+    at: HashMap<String, usize>,
+}
+
+impl SetLive {
+    fn remove_at(&mut self, id: &str) {
+        let Some(i) = self.at.remove(id) else {
+            return;
+        };
+        self.order.remove(i);
+        for idx in self.at.values_mut() {
+            if *idx > i {
+                *idx -= 1;
+            }
+        }
+    }
+}
+
+/// One workspace's live claims, split by set.
+#[derive(Default)]
+struct WorkspaceLive {
+    sets: HashMap<SetGroup, SetLive>,
+    /// The set each live id sits in.
+    place: HashMap<String, SetGroup>,
+    /// Soonest `valid_to` that can still drop a claim, when any indexed
+    /// claim has one still open.
+    ///
+    /// A write walks the set only once `now` reaches this stamp. Walking
+    /// every member on every write took 2.60 ms of the snapshot stage at
+    /// 20,000 claims, against 0.00 ms with no walk
+    /// (`measurements/ljos-11jv/notes.txt`). A claim still shown after its
+    /// `valid_to` is on the review clock, and that clock does not drop it
+    /// later, so a stamp that has passed is not kept here.
+    earliest_expiry: Option<String>,
+    /// The claim that held [`Self::earliest_expiry`] left, or its stamp
+    /// moved later. The next write walks once and stores the new soonest.
+    expiry_dirty: bool,
+}
+
+impl WorkspaceLive {
+    /// A claim the snapshot would show: not a tombstone, and either live or
+    /// still on the review clock.
+    fn shown(atom: &Record, now: &str) -> bool {
+        !record::is_tombstone(atom) && (record::is_live(atom, now) || record::is_due(atom, now))
+    }
+
+    fn group_of(atom: &Record) -> SetGroup {
+        match atom.get("set") {
+            None => SetGroup::Unset,
+            Some(Value::String(name)) => SetGroup::Named(name.clone()),
+            Some(_) => SetGroup::Other,
+        }
+    }
+
+    /// The group a new claim is compared against. A set that is not a string
+    /// yields no name, and the snapshot's unset arm keeps claims that omit
+    /// the key.
+    fn query_group(atom: &Record) -> SetGroup {
+        match atom.get("set") {
+            Some(Value::String(name)) => SetGroup::Named(name.clone()),
+            _ => SetGroup::Unset,
+        }
+    }
+
+    fn insert_shown(&mut self, atom: &Record) {
+        let Some(id) = atom.get("id").and_then(Value::as_str) else {
+            return;
+        };
+        let previous = self.indexed_valid_to(id);
+        let group = Self::group_of(atom);
+        let members = self.sets.entry(group.clone()).or_default();
+        let shared = Arc::new(atom.clone());
+        if let Some(&i) = members.at.get(id) {
+            members.order[i] = shared;
+        } else {
+            members.at.insert(id.to_string(), members.order.len());
+            members.order.push(shared);
+            self.place.insert(id.to_string(), group);
+        }
+        if let Some(until) = Self::valid_to_of(atom) {
+            self.consider_expiry(until);
+        }
+        if let Some(old) = previous {
+            if Self::valid_to_of(atom) != Some(old.as_str())
+                && self.earliest_expiry.as_deref() == Some(old.as_str())
+            {
+                self.expiry_dirty = true;
+            }
+        }
+    }
+
+    fn upsert_written(&mut self, mut record: Record, now: &str) {
+        let Some(id) = record.get("id").and_then(Value::as_str).map(str::to_string) else {
+            return;
+        };
+        if !Self::shown(&record, now) {
+            self.remove_id(&id);
+            return;
+        }
+        // The snapshot parks the vector. Dedupe reads the text, and a second
+        // copy of the floats would sit beside the store's.
+        record.remove("embedding");
+        let new_until = Self::valid_to_of(&record).map(str::to_string);
+        let previous = self.indexed_valid_to(&id);
+        let group = Self::group_of(&record);
+        if self.place.get(&id).is_some_and(|old| old != &group) {
+            self.remove_id(&id);
+        }
+        let members = self.sets.entry(group.clone()).or_default();
+        let shared = Arc::new(record);
+        if let Some(&i) = members.at.get(&id) {
+            members.order[i] = shared;
+        } else {
+            members.at.insert(id.clone(), members.order.len());
+            members.order.push(shared);
+            self.place.insert(id, group);
+        }
+        if let Some(until) = new_until.as_deref() {
+            self.consider_expiry(until);
+        }
+        // The soonest stamp moved later, or left this claim. The cache still
+        // names it, so the next write walks and stores the new soonest.
+        if let Some(old) = previous {
+            if new_until.as_deref() != Some(old.as_str())
+                && self.earliest_expiry.as_deref() == Some(old.as_str())
+            {
+                self.expiry_dirty = true;
+            }
+        }
+    }
+
+    fn remove_id(&mut self, id: &str) {
+        let held = self.indexed_valid_to(id);
+        let Some(group) = self.place.remove(id) else {
+            return;
+        };
+        if let Some(members) = self.sets.get_mut(&group) {
+            members.remove_at(id);
+            if members.order.is_empty() {
+                self.sets.remove(&group);
+            }
+        }
+        if let Some(until) = held {
+            if self.earliest_expiry.as_deref() == Some(until.as_str()) {
+                self.expiry_dirty = true;
+            }
+        }
+    }
+
+    /// `valid_to` as the live check reads it: a missing or empty stamp does
+    /// not close the window.
+    fn valid_to_of(atom: &Record) -> Option<&str> {
+        match atom.get("valid_to") {
+            Some(Value::String(stamp)) if !stamp.is_empty() => Some(stamp.as_str()),
+            _ => None,
+        }
+    }
+
+    /// The indexed claim's `valid_to`, when it has one.
+    fn indexed_valid_to(&self, id: &str) -> Option<String> {
+        let group = self.place.get(id)?;
+        let members = self.sets.get(group)?;
+        let &i = members.at.get(id)?;
+        Self::valid_to_of(&members.order[i]).map(str::to_string)
+    }
+
+    /// Lower the cached stamp when `until` closes sooner than it.
+    fn consider_expiry(&mut self, until: &str) {
+        match self.earliest_expiry.as_deref() {
+            Some(have) if until >= have => {}
+            _ => self.earliest_expiry = Some(until.to_string()),
+        }
+    }
+
+    /// Drop links that name an id the live set no longer has. The snapshot
+    /// shows a claim with those links already cut.
+    fn cut_links_in(record: &mut Record, live: impl Fn(&str) -> bool) {
+        let Some(Value::Array(items)) = record.get("links") else {
+            return;
+        };
+        let kept: Vec<Value> = items
+            .iter()
+            .filter(|item| live(record::value_text(item).as_str()))
+            .cloned()
+            .collect();
+        if kept.len() != items.len() {
+            record.insert("links".into(), Value::Array(kept));
+        }
+    }
+
+    fn cut_every_link(&mut self) {
+        let live: HashSet<String> = self.place.keys().cloned().collect();
+        for members in self.sets.values_mut() {
+            for record in &mut members.order {
+                let mut copy = Record::clone(record);
+                let before = copy.get("links").cloned();
+                Self::cut_links_in(&mut copy, |id| live.contains(id));
+                if copy.get("links") != before.as_ref() {
+                    *record = Arc::new(copy);
+                }
+            }
+        }
+    }
+
+    /// Drop claims [`Self::shown`] would now refuse.
+    ///
+    /// A claim is indexed when it is written. `valid_to` can pass later,
+    /// with no write of that claim, and the claim stays in the set. The
+    /// next write would then return it as a duplicate, offer it as a link
+    /// or a replacement, and count it in the live cap. The readers of this
+    /// map (`records_in`, `first_same`, `link_peers`, `indexed_records`,
+    /// `indexed_len`, the shape pass and reconcile) run after this pass.
+    /// It drops what a rebuilt snapshot would, and cuts links that named
+    /// a claim that left.
+    fn prune_expired(&mut self, now: &str) {
+        // `valid_to` is exclusive, the same comparison as `atom::is_live`:
+        // the window is still open while the stamp is greater than `now`.
+        let due = self.expiry_dirty
+            || self
+                .earliest_expiry
+                .as_deref()
+                .is_some_and(|until| until <= now);
+        if !due {
+            return;
+        }
+        let mut stale: Vec<String> = Vec::new();
+        let mut soonest: Option<String> = None;
+        for rec in self.sets.values().flat_map(|members| members.order.iter()) {
+            if !Self::shown(rec, now) {
+                if let Some(id) = rec.get("id").and_then(Value::as_str) {
+                    stale.push(id.to_string());
+                }
+                continue;
+            }
+            let Some(until) = Self::valid_to_of(rec) else {
+                continue;
+            };
+            if until <= now {
+                continue;
+            }
+            match soonest.as_deref() {
+                Some(have) if until >= have => {}
+                _ => soonest = Some(until.to_string()),
+            }
+        }
+        if !stale.is_empty() {
+            for id in &stale {
+                self.remove_id(id);
+            }
+            self.cut_every_link();
+        }
+        self.earliest_expiry = soonest;
+        self.expiry_dirty = false;
+    }
+}
+
+/// Shapes kept when `PACKSET_SHAPE_CAP` is unset. The smallest power of
+/// two that holds two workspaces at [`DEFAULT_LIVE_CAP`], so one checkout
+/// stays shaped and a second still fits.
+pub const DEFAULT_SHAPE_CAP: usize = (DEFAULT_LIVE_CAP * 2).next_power_of_two();
 
 /// Keys kept in the fire map, and the same number in the cue map, when
-/// `PACKSET_FIRE_CAP` is unset. An hour of distinct prompts fits. The
-/// cue path used to insert without dropping expired keys, and then
-/// shared this cap with fires, so a burst of titles pushed fires out.
-pub const DEFAULT_FIRE_CAP: usize = 4_096;
+/// `PACKSET_FIRE_CAP` is unset. One prompt a second across [`FIRE_WINDOW`]
+/// is 3600 keys. This is the next power of two above that, so the hour
+/// fits. The cue path used to insert without dropping expired keys, and
+/// then shared this cap with fires, so a burst of titles pushed fires out.
+pub const DEFAULT_FIRE_CAP: usize = (FIRE_WINDOW.as_secs() as usize).next_power_of_two();
 
 fn fire_cap_from_env() -> usize {
     match std::env::var("PACKSET_FIRE_CAP") {
@@ -425,12 +757,104 @@ fn live_cap_from_env() -> usize {
     }
 }
 
+/// The start-up line when `PACKSET_HOLD_AGENT_WRITES` is still set.
+///
+/// The name used to file an agent or hook write as a proposal until an
+/// accept. That hold is gone, so any non-empty value is ignored and the
+/// writer says so once, at open, where a seat who left it set can see it.
+fn ignored_hold_notice(raw: Option<&str>) -> Option<&'static str> {
+    let set = raw.is_some_and(|value| !value.trim().is_empty());
+    set.then_some(
+        "packsetd: PACKSET_HOLD_AGENT_WRITES is set and ignored; agent and hook writes are stored at once",
+    )
+}
+
+/// The provenance line rides on the answer beside a warning the record
+/// already carries, such as an unknown origin. The stored record keeps
+/// its own line.
+fn with_provenance_warning(atom: &mut Record, line: Option<String>) {
+    let Some(line) = line else {
+        return;
+    };
+    let joined = atom
+        .get("warning")
+        .and_then(Value::as_str)
+        .filter(|prev| !prev.is_empty() && !prev.contains(line.as_str()))
+        .map(|prev| format!("{prev} {line}"))
+        .unwrap_or(line);
+    atom.insert("warning".into(), Value::String(joined));
+}
+
 /// Whether `origin` is missing, null, or an empty string.
 fn origin_is_blank(value: Option<&Value>) -> bool {
     match value {
         None | Some(Value::Null) => true,
         Some(Value::String(text)) if text.is_empty() => true,
         _ => false,
+    }
+}
+
+/// A retraction's window, read as [`packset_core::atom::is_live_at`] would
+/// read a record that is not a tombstone.
+///
+/// That predicate treats every tombstone as absent. That is right for a
+/// forget: the words are gone and there is no `valid_to`. A retraction
+/// keeps the words and closes the window at `valid_to`. Passing the
+/// tombstone bit as false reuses the same half-open window without
+/// letting a forget back into a dated read.
+fn retraction_live_at(atom: &Record, at: &str) -> bool {
+    if !record::is_tombstone(atom) {
+        return false;
+    }
+    let Some(until) = atom
+        .get("valid_to")
+        .and_then(Value::as_str)
+        .filter(|until| !until.is_empty())
+    else {
+        return false;
+    };
+    let from = atom
+        .get("valid_from")
+        .and_then(Value::as_str)
+        .filter(|from| !from.is_empty())
+        .or_else(|| {
+            atom.get("ts")
+                .and_then(Value::as_str)
+                .filter(|ts| !ts.is_empty())
+        });
+    packset_core::atom::is_live_at(false, from, Some(until), at)
+}
+
+fn shape_bytes(shape: &record::Shape) -> usize {
+    fn set_bytes(set: &BTreeSet<String>) -> usize {
+        set.iter().fold(set.len().saturating_mul(40), |sum, text| {
+            sum.saturating_add(text.len())
+        })
+    }
+    set_bytes(&shape.tokens)
+        .saturating_add(set_bytes(&shape.entities))
+        .saturating_add(set_bytes(&shape.gate))
+        .saturating_add(
+            shape
+                .head
+                .iter()
+                .fold(shape.head.len().saturating_mul(24), |sum, text| {
+                    sum.saturating_add(text.len())
+                }),
+        )
+        .saturating_add(32)
+}
+
+fn journal_cap_from_env() -> usize {
+    match std::env::var("PACKSET_APPEND_LOG_MB") {
+        Ok(raw) => match raw.trim() {
+            "" => crate::journal::DEFAULT_CAP,
+            n => n
+                .parse::<usize>()
+                .map(|mebibytes| mebibytes.saturating_mul(1024 * 1024).max(1))
+                .unwrap_or(crate::journal::DEFAULT_CAP),
+        },
+        Err(_) => crate::journal::DEFAULT_CAP,
     }
 }
 
@@ -441,18 +865,36 @@ impl Service {
     ///
     /// Fails when the store cannot be opened or the lock is held.
     pub fn open(home: Home) -> anyhow::Result<Self> {
+        if let Some(line) =
+            ignored_hold_notice(std::env::var("PACKSET_HOLD_AGENT_WRITES").ok().as_deref())
+        {
+            eprintln!("{line}");
+        }
         let store = Store::open(home.root())?;
+        let cap = journal_cap_from_env();
+        let log_usage = Arc::new(crate::admit::LogUsage::new(cap));
+        let mut journal = crate::journal::AppendLog::open(home.root().join("append.log"), cap)?;
+        for bytes in journal.records()? {
+            if let Ok(record) = serde_json::from_slice::<Record>(&bytes) {
+                store.upsert(&record)?;
+            }
+        }
+        journal.clear()?;
+        log_usage.note(0);
         Ok(Self {
             home,
             store,
+            journal: Mutex::new(journal),
+            log_usage,
             attach: Mutex::new(BTreeMap::new()),
             writes: Mutex::new(()),
+            add_queue: Mutex::new(AddQueue::default()),
             live_cap: live_cap_from_env(),
-            hold_agent_writes: packset_core::atom::hold_agent_writes(),
             shapes: RwLock::new(HashMap::new()),
             shape_cap: AtomicUsize::new(shape_cap_from_env()),
             shape_clock: AtomicU64::new(1),
             shaped: Mutex::new(BTreeSet::new()),
+            live_sets: Mutex::new(HashMap::new()),
             swept: Mutex::new(HashMap::new()),
             fired_recently: Mutex::new(HashMap::new()),
             cued_recently: Mutex::new(HashMap::new()),
@@ -472,7 +914,19 @@ impl Service {
         if let Ok(mut pending) = self.projection.lock() {
             pending.extend(ops);
         }
-        if self.flush_scheduled.swap(true, Ordering::AcqRel) {
+        // Reindex is maintenance. Under pressure the ops wait, and the
+        // next quiet request flushes them.
+        if crate::admit::under_pressure() || self.log_usage.heavy.load(Ordering::Relaxed) {
+            return;
+        }
+        self.schedule_projection();
+    }
+
+    /// Start one flush of the queued projection, if one is not already
+    /// running and there is something to write.
+    fn schedule_projection(&self) {
+        let pending_len = self.projection.lock().map(|p| p.len()).unwrap_or(0);
+        if pending_len == 0 || self.flush_scheduled.swap(true, Ordering::AcqRel) {
             return;
         }
         let pending = Arc::clone(&self.projection);
@@ -556,8 +1010,7 @@ impl Service {
                 && FORGETTABLE_KINDS.contains(&kind)
                 && changed.get("pinned").and_then(Value::as_bool) != Some(true)
             {
-                changed.insert("tombstone".into(), Value::Bool(true));
-                changed.insert("forgotten".into(), Value::String("neglect".into()));
+                record::forget(&mut changed, "neglect");
                 forgotten.push(changed);
                 continue;
             }
@@ -572,6 +1025,7 @@ impl Service {
         if !all.is_empty() {
             let stored = self.store.upsert_many(&all)?;
             self.project_atoms(&stored);
+            self.patch_live_sets(workspace, &stored);
         }
         let forgotten_ids: Vec<String> = forgotten
             .iter()
@@ -652,22 +1106,47 @@ impl Service {
 
     /// Drop shapes whose claims have left this workspace's live set, and the
     /// postings that named them. A tombstone, a closed window and a forget
-    /// all end here. Only this workspace's map is walked.
-    fn reconcile_shapes(&self, workspace: &str, live: &HashSet<&str>) {
+    /// all end here. Only this workspace's map is walked, and only when the
+    /// workspace generation advanced since the last sync. The ids are the
+    /// index's, so the check does not scan the records.
+    fn reconcile_shapes(&self, workspace: &str) {
+        let generation = self.store.generation();
         let stale: Vec<String> = {
+            let Ok(live) = self.live_sets.lock() else {
+                return;
+            };
+            let Some(ids) = live.get(workspace).map(|kept| &kept.place) else {
+                return;
+            };
             let Ok(index) = self.shapes.read() else {
                 return;
             };
             let Some(kept) = index.get(workspace) else {
                 return;
             };
+            if kept.synced_generation == Some(generation) {
+                return;
+            }
             kept.by_id
                 .keys()
-                .filter(|id| !live.contains(id.as_str()))
+                .filter(|id| !ids.contains_key(id.as_str()))
                 .cloned()
                 .collect()
         };
         self.unshape(workspace, &stale);
+        if let Ok(mut index) = self.shapes.write() {
+            if let Some(kept) = index.get_mut(workspace) {
+                kept.synced_generation = Some(generation);
+            }
+        }
+    }
+
+    fn mark_shapes_synced(&self, workspace: &str, generation: u64) {
+        if let Ok(mut index) = self.shapes.write() {
+            if let Some(kept) = index.get_mut(workspace) {
+                kept.synced_generation = Some(generation);
+            }
+        }
     }
 
     /// Forget these ids in one workspace's shape map and its posting lists.
@@ -729,6 +1208,183 @@ impl Service {
             };
             self.drop_workspace_shapes(&workspace);
         }
+    }
+
+    /// Drop atom caches the store has already evicted, then drop further
+    /// cached structures while the snapshots, indexes, shapes and live
+    /// sets together sit over the byte cap. The last workspace is not
+    /// exempt: a structure that does not fit is dropped, and the next
+    /// read builds it again only when it fits.
+    pub(crate) fn maintain_cache(&self) {
+        self.sync_pressure();
+        for name in self.store.take_evicted() {
+            self.drop_live_sets(&name);
+            self.drop_workspace_shapes(&name);
+        }
+        let limit = self.store.cache_limit_bytes();
+        if limit == 0 {
+            return;
+        }
+        self.store.trim_to_cap();
+        for _ in 0..64 {
+            if self.cache_bytes_now() <= limit {
+                break;
+            }
+            if self.store.cached_workspaces() > 1 {
+                if let Some(name) = self.store.coldest_workspace() {
+                    self.store.evict_workspace(&name);
+                    self.drop_live_sets(&name);
+                    self.drop_workspace_shapes(&name);
+                    continue;
+                }
+            }
+            if self.drop_one_shapes() {
+                continue;
+            }
+            if self.drop_one_live() {
+                continue;
+            }
+            let before = self.store.cache_resident_bytes();
+            self.store.trim_to_cap();
+            if self.store.cache_resident_bytes() < before {
+                continue;
+            }
+            break;
+        }
+    }
+
+    /// Fold the append log once pressure has cleared, and let a deferred
+    /// reindex run. While pressure holds, the log stays so its cap is the
+    /// bound on admitted appends.
+    fn sync_pressure(&self) {
+        let pressed =
+            crate::admit::under_pressure() || self.log_usage.heavy.load(Ordering::Relaxed);
+        if pressed {
+            return;
+        }
+        if let Ok(mut log) = self.journal.lock() {
+            if !log.is_empty() {
+                let _ = log.clear();
+                self.log_usage.note(0);
+            }
+        }
+        self.schedule_projection();
+    }
+
+    /// The admission gate reads this, so a full log is refused before the
+    /// request runs.
+    #[must_use]
+    pub fn log_usage(&self) -> Arc<crate::admit::LogUsage> {
+        Arc::clone(&self.log_usage)
+    }
+
+    /// The cap, for a test that wants a smaller log than the process default.
+    pub fn set_append_cap(&self, cap: usize) {
+        if let Ok(mut log) = self.journal.lock() {
+            log.set_cap(cap.max(1));
+            self.log_usage.cap.store(cap.max(1), Ordering::Relaxed);
+            self.log_usage.note(log.len());
+        }
+    }
+
+    /// Drop one workspace's shapes, including when it is the only one.
+    /// The shaped mark stays, so the next write shapes the new claim and
+    /// does not rebuild the pack that did not fit.
+    fn drop_one_shapes(&self) -> bool {
+        let name = {
+            let Ok(index) = self.shapes.read() else {
+                return false;
+            };
+            index
+                .iter()
+                .max_by_key(|(_, kept)| kept.by_id.len())
+                .map(|(name, _)| name.clone())
+        };
+        let Some(name) = name else {
+            return false;
+        };
+        if let Ok(mut index) = self.shapes.write() {
+            index.remove(&name);
+        }
+        true
+    }
+
+    /// Drop one workspace's live-set copy. The next write reads the store.
+    fn drop_one_live(&self) -> bool {
+        let name = {
+            let Ok(live) = self.live_sets.lock() else {
+                return false;
+            };
+            live.iter()
+                .max_by_key(|(_, kept)| {
+                    kept.sets.values().map(|set| set.order.len()).sum::<usize>()
+                })
+                .map(|(name, _)| name.clone())
+        };
+        let Some(name) = name else {
+            return false;
+        };
+        self.drop_live_sets(&name);
+        true
+    }
+
+    fn cache_bytes_now(&self) -> usize {
+        self.store
+            .cache_resident_bytes()
+            .saturating_add(self.atom_cache_bytes())
+    }
+
+    /// Bytes of the snapshot, index and atom caches after a trim.
+    #[must_use]
+    pub fn resident_cache_bytes(&self) -> usize {
+        self.maintain_cache();
+        self.cache_bytes_now()
+    }
+
+    fn atom_cache_bytes(&self) -> usize {
+        let live = match self.live_sets.lock() {
+            Ok(guard) => guard,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        let atoms = live.values().fold(0usize, |sum, workspace| {
+            let sets = workspace.sets.values().fold(0usize, |inner, set| {
+                let records = set.order.iter().fold(0usize, |bytes, record| {
+                    bytes.saturating_add(crate::store::record_bytes(record))
+                });
+                let index = set
+                    .at
+                    .keys()
+                    .fold(set.at.len().saturating_mul(32), |bytes, id| {
+                        bytes.saturating_add(id.len())
+                    });
+                inner.saturating_add(records).saturating_add(index)
+            });
+            let place = workspace.place.iter().fold(
+                workspace.place.len().saturating_mul(48),
+                |bytes, (id, _)| bytes.saturating_add(id.len()),
+            );
+            sum.saturating_add(sets).saturating_add(place)
+        });
+        drop(live);
+        let shapes = match self.shapes.read() {
+            Ok(guard) => guard,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        let shaped = shapes.values().fold(0usize, |sum, kept| {
+            let posts = kept.postings.iter().fold(0usize, |inner, (key, ids)| {
+                inner
+                    .saturating_add(key.len().saturating_add(64))
+                    .saturating_add(ids.len().saturating_mul(48))
+                    .saturating_add(ids.iter().fold(0usize, |n, id| n.saturating_add(id.len())))
+            });
+            let bodies = kept.by_id.iter().fold(0usize, |inner, (id, shaped)| {
+                inner
+                    .saturating_add(id.len().saturating_add(64))
+                    .saturating_add(shape_bytes(&shaped.shape))
+            });
+            sum.saturating_add(bodies).saturating_add(posts)
+        });
+        atoms.saturating_add(shaped)
     }
 
     /// Drop every shape filed under `workspace` and mark it unshaped, so
@@ -803,33 +1459,72 @@ impl Service {
 
     /// Shape every live claim of a workspace the first time this process
     /// writes to it, so the postings cover the pack; afterwards each write
-    /// shapes what it wrote. `live` is the workspace, not one set of it.
-    fn shape_workspace_once(&self, workspace: &str, live: &[&Record]) {
+    /// shapes what it wrote. The claims come from the set index, which is
+    /// the workspace, not one set of it.
+    fn shape_workspace_once(&self, workspace: &str) {
         let first = self
             .shaped
             .lock()
             .map(|mut set| set.insert(workspace.to_string()))
             .unwrap_or(false);
-        if first {
-            for existing in live {
-                self.shape_of(existing);
-            }
+        if !first {
+            return;
+        }
+        let records: Vec<Arc<Record>> = {
+            let Ok(live) = self.live_sets.lock() else {
+                return;
+            };
+            let Some(kept) = live.get(workspace) else {
+                return;
+            };
+            kept.sets
+                .values()
+                .flat_map(|members| members.order.iter().cloned())
+                .collect()
+        };
+        for existing in &records {
+            self.shape_of(existing);
         }
     }
 
-    /// The live claims a new claim could replace or duplicate. The overlap
-    /// rule needs a token jaccard of 0.6, so a candidate carries at least
-    /// six tenths of the new claim's tokens, counted over the postings; the
-    /// head rule's candidates share its first head word, the correction
-    /// rule's an entity, and `supersedes` names the rest.
-    fn replace_candidates<'a>(
+    /// The live claims a new claim could replace or duplicate, in id order.
+    /// The overlap rule needs a token jaccard of 0.6, so a candidate carries
+    /// at least six tenths of the new claim's tokens, counted over the
+    /// postings; the head rule's candidates share its first head word, the
+    /// correction rule's an entity, and `supersedes` names the rest. Only
+    /// this set's claims are returned.
+    fn replace_candidates(
+        &self,
+        workspace: &str,
+        group: &SetGroup,
+        atom: &Record,
+        shape: &record::Shape,
+    ) -> Vec<Arc<Record>> {
+        let wanted = self.replace_candidate_ids(workspace, atom, shape);
+        self.records_in(workspace, group, &wanted)
+    }
+
+    fn replace_candidates_with<'a, F>(
         &self,
         workspace: &str,
         atom: &Record,
         shape: &record::Shape,
-        by_id: &HashMap<&str, &'a Record>,
-    ) -> Vec<&'a Record> {
-        let mut wanted: BTreeSet<&str> = BTreeSet::new();
+        lookup: F,
+    ) -> Vec<&'a Record>
+    where
+        F: Fn(&str) -> Option<&'a Record>,
+    {
+        let wanted = self.replace_candidate_ids(workspace, atom, shape);
+        wanted.iter().filter_map(|id| lookup(id.as_str())).collect()
+    }
+
+    fn replace_candidate_ids(
+        &self,
+        workspace: &str,
+        atom: &Record,
+        shape: &record::Shape,
+    ) -> BTreeSet<String> {
+        let mut wanted: BTreeSet<String> = BTreeSet::new();
         if let Ok(index) = self.shapes.read() {
             if let Some(kept) = index.get(workspace) {
                 let postings = &kept.postings;
@@ -848,9 +1543,7 @@ impl Service {
                 let take = shape.tokens.len().saturating_sub(need) + 1;
                 for ids in lists.iter().take(take) {
                     for id in ids.iter() {
-                        if let Some((key, _)) = by_id.get_key_value(id.as_str()) {
-                            wanted.insert(key);
-                        }
+                        wanted.insert(id.clone());
                     }
                 }
                 let mut exact: Vec<String> =
@@ -861,9 +1554,7 @@ impl Service {
                 for term in exact {
                     if let Some(ids) = postings.get(&term) {
                         for id in ids {
-                            if let Some((key, _)) = by_id.get_key_value(id.as_str()) {
-                                wanted.insert(key);
-                            }
+                            wanted.insert(id.clone());
                         }
                     }
                 }
@@ -872,29 +1563,172 @@ impl Service {
         match atom.get("supersedes") {
             Some(Value::Array(ids)) => {
                 for id in ids {
-                    if let Some((key, _)) = by_id.get_key_value(record::value_text(id).as_str()) {
-                        wanted.insert(key);
-                    }
+                    wanted.insert(record::value_text(id));
                 }
             }
             Some(Value::String(id)) => {
-                if let Some((key, _)) = by_id.get_key_value(id.as_str()) {
-                    wanted.insert(key);
-                }
+                wanted.insert(id.clone());
             }
             _ => {}
         }
         wanted
-            .into_iter()
-            .filter_map(|id| by_id.get(id).copied())
+    }
+
+    /// Build the set index from the snapshot the first time this process
+    /// writes the workspace. Later writes patch it.
+    fn ensure_live_sets(&self, workspace: &str) -> anyhow::Result<()> {
+        if self
+            .live_sets
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .contains_key(workspace)
+        {
+            return Ok(());
+        }
+        let snapshot = self.store.live(workspace)?;
+        let mut built = WorkspaceLive::default();
+        for atom in snapshot.iter() {
+            built.insert_shown(atom.as_ref());
+        }
+        self.live_sets
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(workspace.to_string(), built);
+        Ok(())
+    }
+
+    /// Drop indexed claims whose window has closed since they were written.
+    ///
+    /// The set index is patched, not rebuilt, so a claim stays until a
+    /// later write of that same claim. This runs at the start of a write,
+    /// before the live length is read.
+    fn prune_expired(&self, workspace: &str) {
+        let mut index = self.live_sets.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(kept) = index.get_mut(workspace) else {
+            return;
+        };
+        kept.prune_expired(&clock::utcnow());
+    }
+
+    /// Fold committed records into the set index. A workspace that has not
+    /// been indexed yet is left alone: the next write reads the store.
+    fn patch_live_sets(&self, workspace: &str, written: &[Record]) {
+        let Ok(mut index) = self.live_sets.lock() else {
+            return;
+        };
+        let Some(kept) = index.get_mut(workspace) else {
+            return;
+        };
+        let now = clock::utcnow();
+        let mut removed = false;
+        let mut touched: Vec<String> = Vec::new();
+        for record in written {
+            let id = record.get("id").and_then(Value::as_str).unwrap_or("");
+            let was = kept.place.contains_key(id);
+            kept.upsert_written(record.clone(), &now);
+            if kept.place.contains_key(id) {
+                touched.push(id.to_string());
+            } else if was {
+                removed = true;
+            }
+        }
+        // Links are cut after the whole batch is in the set, so a claim
+        // written beside the one that names it is still live when the cut runs.
+        if removed {
+            kept.cut_every_link();
+        } else {
+            let mut edits: Vec<(SetGroup, usize, Record)> = Vec::new();
+            for id in &touched {
+                let Some(group) = kept.place.get(id).cloned() else {
+                    continue;
+                };
+                let Some(&i) = kept.sets.get(&group).and_then(|members| members.at.get(id)) else {
+                    continue;
+                };
+                let Some(record) = kept
+                    .sets
+                    .get(&group)
+                    .and_then(|members| members.order.get(i))
+                else {
+                    continue;
+                };
+                let mut copy = Record::clone(record);
+                let before = copy.get("links").cloned();
+                let place = &kept.place;
+                WorkspaceLive::cut_links_in(&mut copy, |link| place.contains_key(link));
+                if copy.get("links") != before.as_ref() {
+                    edits.push((group, i, copy));
+                }
+            }
+            for (group, i, copy) in edits {
+                if let Some(members) = kept.sets.get_mut(&group) {
+                    members.order[i] = Arc::new(copy);
+                }
+            }
+        }
+    }
+
+    /// Drop the set index for a workspace that was forgotten.
+    fn drop_live_sets(&self, workspace: &str) {
+        if let Ok(mut index) = self.live_sets.lock() {
+            index.remove(workspace);
+        }
+    }
+
+    /// How many live claims the index holds, or the snapshot's length when
+    /// this workspace has not been indexed.
+    fn indexed_len(&self, workspace: &str) -> anyhow::Result<usize> {
+        if let Ok(index) = self.live_sets.lock() {
+            if let Some(kept) = index.get(workspace) {
+                return Ok(kept.place.len());
+            }
+        }
+        Ok(self.store.live(workspace)?.len())
+    }
+
+    /// The live claims, from the index when this workspace has one.
+    fn indexed_records(&self, workspace: &str) -> anyhow::Result<Vec<Arc<Record>>> {
+        if let Ok(index) = self.live_sets.lock() {
+            if let Some(kept) = index.get(workspace) {
+                return Ok(kept
+                    .sets
+                    .values()
+                    .flat_map(|members| members.order.iter().cloned())
+                    .collect());
+            }
+        }
+        let live = self.store.live(workspace)?;
+        Ok(live.iter().cloned().collect())
+    }
+
+    /// `ids` that are live in `group`, in id order.
+    fn records_in(
+        &self,
+        workspace: &str,
+        group: &SetGroup,
+        ids: &BTreeSet<String>,
+    ) -> Vec<Arc<Record>> {
+        let Ok(index) = self.live_sets.lock() else {
+            return Vec::new();
+        };
+        let Some(members) = index.get(workspace).and_then(|kept| kept.sets.get(group)) else {
+            return Vec::new();
+        };
+        ids.iter()
+            .filter_map(|id| members.at.get(id).map(|&i| Arc::clone(&members.order[i])))
             .collect()
     }
 
-    /// The same service, holding writes for an accept or storing them.
-    #[must_use]
-    pub fn with_hold_agent_writes(mut self, hold: bool) -> Self {
-        self.hold_agent_writes = hold;
-        self
+    /// The first claim in the set that says what `atom` says. The order is
+    /// the snapshot's, so a claim with no tokens still meets the same one.
+    fn first_same(&self, workspace: &str, group: &SetGroup, atom: &Record) -> Option<Arc<Record>> {
+        let index = self.live_sets.lock().unwrap_or_else(|e| e.into_inner());
+        let members = index.get(workspace)?.sets.get(group)?;
+        members
+            .order
+            .iter()
+            .find(|existing| same_claim(existing, atom))
+            .cloned()
     }
 
     /// The same service with another live cap; zero is none.
@@ -920,11 +1754,12 @@ impl Service {
         if self.live_cap == 0 {
             return Ok(0);
         }
-        let live = self.store.live(workspace)?;
-        let over = live.len().saturating_sub(self.live_cap);
+        let len = self.indexed_len(workspace)?;
+        let over = len.saturating_sub(self.live_cap);
         if over == 0 {
             return Ok(0);
         }
+        let live = self.indexed_records(workspace)?;
         let mut ranked: Vec<(f64, String, Record)> = live
             .iter()
             .filter(|a| {
@@ -948,16 +1783,15 @@ impl Service {
             })
             .collect();
         ranked.sort_by(|a, b| {
-            a.0.partial_cmp(&b.0)
-                .unwrap_or(std::cmp::Ordering::Equal)
-                .then_with(|| a.1.cmp(&b.1))
+            let ra = if a.0.is_finite() { a.0 } else { f64::INFINITY };
+            let rb = if b.0.is_finite() { b.0 } else { f64::INFINITY };
+            ra.total_cmp(&rb).then_with(|| a.1.cmp(&b.1))
         });
         let tombs: Vec<Record> = ranked
             .into_iter()
             .take(over)
             .map(|(_, _, mut a)| {
-                a.insert("tombstone".into(), Value::Bool(true));
-                a.insert("forgotten".into(), Value::String("the live cap".into()));
+                record::forget(&mut a, "the live cap");
                 a
             })
             .collect();
@@ -966,6 +1800,7 @@ impl Service {
         }
         let tombs = self.store.upsert_many(&tombs)?;
         self.project_atoms(&tombs);
+        self.patch_live_sets(workspace, &tombs);
         let forgotten: Vec<String> = tombs
             .iter()
             .filter_map(|atom| atom.get("id").and_then(Value::as_str).map(str::to_string))
@@ -988,37 +1823,487 @@ impl Service {
 
     /// Store one atom, or return the live one with the same text, kind and set.
     ///
+    /// Concurrent writers are combined into one LMDB transaction via flat
+    /// combining (Hendler et al., SPAA 2010, doi:10.1145/1810479.1810540)
+    /// while preserving exact FIFO semantics.
+    ///
     /// # Errors
     ///
-    /// [`AtomError`] when the text is a tool dump or the record does not
-    /// validate, else the store's.
+    /// [`AtomError`] when the record does not validate, else the store's.
+    /// Sync `atom` into the append log. [`crate::journal::Full`] when the
+    /// cap would be passed, which the HTTP layer answers as 503.
+    fn journal_append(&self, atom: &Record) -> anyhow::Result<usize> {
+        let bytes = serde_json::to_vec(atom).unwrap_or_default();
+        let mut log = self.journal.lock().unwrap_or_else(|err| err.into_inner());
+        let prior = log.len();
+        match log.append(&bytes) {
+            Ok(()) => {
+                self.log_usage.note(log.len());
+                Ok(prior)
+            }
+            Err(crate::journal::AppendFailure::Full(full)) => Err(anyhow::Error::new(full)),
+            Err(crate::journal::AppendFailure::Io(err)) => Err(anyhow::Error::new(err)),
+        }
+    }
+
+    fn journal_rewind(&self, prior: usize) {
+        if let Ok(mut log) = self.journal.lock() {
+            if log.rewind(prior).is_ok() {
+                self.log_usage.note(log.len());
+            }
+        }
+    }
+
     pub fn add(&self, atom: Record) -> anyhow::Result<Record> {
         // Validation and the encoder run before the lock: the encode is the
         // slow part of a write and depends on the text alone.
+        self.maintain_cache();
         let started = std::time::Instant::now();
         let atom = self.prepare(atom)?;
         let prepared = started.elapsed();
-        if let Some(ws) = atom.get("workspace").and_then(Value::as_str) {
-            self.sweep_if_due(ws);
+        let journaled = if crate::admit::under_pressure() {
+            Some(self.journal_append(&atom)?)
+        } else {
+            None
+        };
+        if journaled.is_none() {
+            if let Some(ws) = atom.get("workspace").and_then(Value::as_str) {
+                self.sweep_if_due(ws);
+            }
         }
+
+        let slot: AddSlot = Arc::new((Mutex::new(None), Condvar::new()));
+        let become_combiner = {
+            let mut q = self.add_queue.lock().unwrap_or_else(|e| e.into_inner());
+            q.items.push_back(PendingAdd {
+                atom,
+                prepared,
+                journaled,
+                slot: Arc::clone(&slot),
+            });
+            if !q.combiner_active {
+                q.combiner_active = true;
+                true
+            } else {
+                false
+            }
+        };
+
+        if become_combiner {
+            self.run_add_combiner();
+        }
+
+        let (lock, cv) = &*slot;
+        let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+        while guard.is_none() {
+            guard = cv.wait(guard).unwrap_or_else(|e| e.into_inner());
+        }
+        guard
+            .take()
+            .unwrap_or_else(|| Err(anyhow::anyhow!("add combiner terminated unexpectedly")))
+    }
+
+    fn run_add_combiner(&self) {
+        struct CombinerGuard<'a> {
+            queue: &'a Mutex<AddQueue>,
+            active: bool,
+        }
+        impl Drop for CombinerGuard<'_> {
+            fn drop(&mut self) {
+                if !self.active {
+                    return;
+                }
+                let remaining: Vec<PendingAdd> = {
+                    let mut q = self.queue.lock().unwrap_or_else(|e| e.into_inner());
+                    q.combiner_active = false;
+                    q.items.drain(..).collect()
+                };
+                for item in remaining {
+                    finish_add_slot(
+                        &item.slot,
+                        Err(anyhow::anyhow!(
+                            "add combiner panicked while processing batch"
+                        )),
+                    );
+                }
+            }
+        }
+
+        let mut guard = CombinerGuard {
+            queue: &self.add_queue,
+            active: true,
+        };
         let _write = self.writes.lock().unwrap_or_else(|e| e.into_inner());
-        let mut trace = WriteTrace::begin();
-        trace.add("prepare", prepared);
-        let written = self.add_prepared_traced(atom, trace, false);
-        self.store.release_after_write();
-        written
+        let mut processed_any = false;
+        loop {
+            let batch: Vec<PendingAdd> = {
+                let mut q = self.add_queue.lock().unwrap_or_else(|e| e.into_inner());
+                if q.items.is_empty() {
+                    q.combiner_active = false;
+                    guard.active = false;
+                    break;
+                }
+                let take = q.items.len().min(ADD_COMBINE_MAX);
+                q.items.drain(..take).collect()
+            };
+            processed_any = true;
+            if batch.len() == 1 {
+                let item = batch.into_iter().next().unwrap();
+                let mut trace = WriteTrace::begin();
+                trace.add("prepare", item.prepared);
+                let res = self.add_prepared_traced(item.atom, trace, false);
+                if let (Some(prior), Err(_)) = (item.journaled, &res) {
+                    self.journal_rewind(prior);
+                }
+                finish_add_slot(&item.slot, res);
+            } else {
+                self.add_prepared_batch(batch);
+            }
+        }
+        drop(_write);
+        if processed_any {
+            self.store.release_after_write();
+        }
+    }
+
+    /// Process a batch of concurrent prepared `add` writes under `self.writes`,
+    /// coalescing consecutive writes for the same workspace into a single LMDB
+    /// transaction while preserving exact sequential semantics.
+    fn add_prepared_batch(&self, batch: Vec<PendingAdd>) {
+        let mut iter = batch.into_iter().peekable();
+        while let Some(first) = iter.next() {
+            let ws = first
+                .atom
+                .get("workspace")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_string();
+            let mut group = vec![first];
+            while let Some(next) = iter.peek() {
+                if next
+                    .atom
+                    .get("workspace")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    == ws
+                {
+                    group.push(iter.next().unwrap());
+                } else {
+                    break;
+                }
+            }
+            if group.len() == 1
+                || ws.is_empty()
+                || group.iter().any(|item| item.journaled.is_some())
+            {
+                for item in group {
+                    let mut trace = WriteTrace::begin();
+                    trace.add("prepare", item.prepared);
+                    let res = self.add_prepared_traced(item.atom, trace, false);
+                    if let (Some(prior), Err(_)) = (item.journaled, &res) {
+                        self.journal_rewind(prior);
+                    }
+                    finish_add_slot(&item.slot, res);
+                }
+                continue;
+            }
+            self.add_workspace_group(&ws, group);
+        }
+    }
+
+    fn add_workspace_group(&self, workspace: &str, group: Vec<PendingAdd>) {
+        if let Err(e) = self.ensure_live_sets(workspace) {
+            let msg = e.to_string();
+            for item in group {
+                finish_add_slot(&item.slot, Err(anyhow::anyhow!("{msg}")));
+            }
+            return;
+        }
+        self.prune_expired(workspace);
+        let snap = match self.store.live_versioned(workspace) {
+            Ok(s) => s,
+            Err(e) => {
+                let msg = e.to_string();
+                for item in group {
+                    finish_add_slot(&item.slot, Err(anyhow::anyhow!("{msg}")));
+                }
+                return;
+            }
+        };
+        // If this batch could cross `live_cap`, run sequentially so per-write
+        // cap enforcement preserves exact eviction semantics.
+        if self.live_cap > 0 && snap.atoms.len() + group.len() > self.live_cap {
+            drop(snap);
+            for item in group {
+                let mut trace = WriteTrace::begin();
+                trace.add("prepare", item.prepared);
+                let res = self.add_prepared_traced(item.atom, trace, false);
+                finish_add_slot(&item.slot, res);
+            }
+            return;
+        }
+
+        self.reconcile_shapes(workspace);
+        self.shape_workspace_once(workspace);
+
+        enum Outcome {
+            Ready(anyhow::Result<Record>),
+            Committed(String, Option<String>),
+        }
+
+        let now = clock::utcnow();
+        let mut staged: Vec<Record> = Vec::with_capacity(group.len());
+        let mut staged_idx: HashMap<String, usize> = HashMap::with_capacity(group.len());
+        let mut closed_in_batch: HashSet<String> = HashSet::new();
+        let mut outcomes: Vec<(AddSlot, Outcome)> = Vec::with_capacity(group.len());
+
+        for item in group {
+            let mut atom = item.atom;
+            let slot = item.slot;
+            let id = atom
+                .get("id")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_string();
+
+            let over = if let Some(&sidx) = staged_idx.get(&id) {
+                Some(staged[sidx].clone())
+            } else {
+                match self.refuse_retired(&mut atom) {
+                    Ok(existing) => existing,
+                    Err(e) => {
+                        outcomes.push((slot, Outcome::Ready(Err(e))));
+                        continue;
+                    }
+                }
+            };
+
+            let named = atom.get("set").and_then(Value::as_str).map(str::to_string);
+            let shape = record::Shape::of(&atom);
+
+            let candidates = self.replace_candidates_with(workspace, &atom, &shape, |pid| {
+                if closed_in_batch.contains(pid) {
+                    return None;
+                }
+                let peer = if let Some(&sidx) = staged_idx.get(pid) {
+                    &staged[sidx]
+                } else {
+                    let &idx = snap.by_id.get(pid)?;
+                    snap.atoms.get(idx)?.as_ref()
+                };
+                in_named_set(peer, named.as_deref()).then_some(peer)
+            });
+
+            let same_text: Option<Record> = if shape.tokens.is_empty() {
+                staged
+                    .iter()
+                    .filter(|p| {
+                        let pid = p.get("id").and_then(Value::as_str).unwrap_or("");
+                        !closed_in_batch.contains(pid) && in_named_set(p, named.as_deref())
+                    })
+                    .find(|existing| same_claim(existing, &atom))
+                    .cloned()
+                    .or_else(|| {
+                        snap.atoms
+                            .iter()
+                            .map(AsRef::as_ref)
+                            .filter(|p| {
+                                let pid = p.get("id").and_then(Value::as_str).unwrap_or("");
+                                !closed_in_batch.contains(pid)
+                                    && !staged_idx.contains_key(pid)
+                                    && in_named_set(p, named.as_deref())
+                            })
+                            .find(|existing| same_claim(existing, &atom))
+                            .cloned()
+                    })
+            } else {
+                candidates
+                    .iter()
+                    .copied()
+                    .find(|existing| same_claim(existing, &atom))
+                    .cloned()
+            };
+
+            if let Some(existing) = same_text {
+                outcomes.push((slot, Outcome::Ready(Ok(existing))));
+                continue;
+            }
+
+            let provenance_warning = over.as_ref().and_then(|stored| {
+                record::hold_provenance(stored, &mut atom, "a post over an existing id")
+            });
+
+            let mut closed: Vec<String> = Vec::new();
+            let mut local_updates: Vec<Record> = Vec::new();
+            if record::is_live(&atom, &now) {
+                for existing in candidates {
+                    let theirs = self.shape_of(existing);
+                    if record::replaces_shaped(&atom, &shape, existing, &theirs) {
+                        let mut peer = existing.clone();
+                        record::close_valid_to(&mut peer, &now);
+                        if let Some(pid) = peer.get("id").and_then(Value::as_str) {
+                            closed.push(pid.to_string());
+                        }
+                        local_updates.push(peer);
+                    }
+                }
+                if !closed.is_empty() {
+                    let supersedes = atom
+                        .entry("supersedes")
+                        .or_insert_with(|| Value::Array(Vec::new()));
+                    if let Value::Array(ids) = supersedes {
+                        for cid in &closed {
+                            if !ids.iter().any(|v| v.as_str() == Some(cid)) {
+                                ids.push(Value::String(cid.clone()));
+                            }
+                        }
+                    }
+                }
+            }
+
+            let mail = atom
+                .get("kind")
+                .and_then(Value::as_str)
+                .is_some_and(record::is_mail);
+            if record::is_live(&atom, &now) && !mail {
+                let narrowed = self.link_peers_with(workspace, &shape, &closed, |pid| {
+                    if closed_in_batch.contains(pid) {
+                        return None;
+                    }
+                    let peer = if let Some(&sidx) = staged_idx.get(pid) {
+                        &staged[sidx]
+                    } else {
+                        let &idx = snap.by_id.get(pid)?;
+                        snap.atoms.get(idx)?.as_ref()
+                    };
+                    in_named_set(peer, named.as_deref()).then_some(peer)
+                });
+                let rewritten =
+                    record::apply_links_among(&mut atom, &narrowed, record::LINK_THRESHOLD, &now);
+                local_updates.extend(rewritten);
+            } else if !atom.contains_key("links") {
+                atom.insert("links".into(), Value::Array(Vec::new()));
+            }
+
+            if record::is_live(&atom, &now)
+                && !record::UNREVIEWED_KINDS
+                    .contains(&atom.get("kind").and_then(Value::as_str).unwrap_or(""))
+                && atom
+                    .get("due_at")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .is_empty()
+            {
+                record::schedule_review(&mut atom, &now, record::Grade::Initial, None);
+            }
+
+            // Stamp `updated` (and preserve original `ts` on overwrite) so a
+            // subsequent duplicate within this batch receives the exact stored record.
+            if let Some(created) = over
+                .as_ref()
+                .and_then(|old| old.get("ts"))
+                .and_then(Value::as_str)
+                .filter(|ts| !ts.is_empty())
+            {
+                atom.insert("ts".into(), Value::String(created.to_string()));
+            }
+            atom.insert(crate::store::UPDATED.into(), Value::String(now.clone()));
+
+            for upd in local_updates {
+                if let Some(uid) = upd.get("id").and_then(Value::as_str).map(str::to_string) {
+                    if let Some(&sidx) = staged_idx.get(&uid) {
+                        staged[sidx] = upd;
+                    } else {
+                        let sidx = staged.len();
+                        staged.push(upd);
+                        staged_idx.insert(uid, sidx);
+                    }
+                }
+            }
+            if !closed.is_empty() {
+                for cid in &closed {
+                    closed_in_batch.insert(cid.clone());
+                }
+                self.unshape(workspace, &closed);
+            }
+
+            let atom_id = atom
+                .get("id")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_string();
+            self.shape_of(&atom);
+            if let Some(&sidx) = staged_idx.get(&atom_id) {
+                staged[sidx] = atom;
+            } else {
+                let sidx = staged.len();
+                staged.push(atom);
+                staged_idx.insert(atom_id.clone(), sidx);
+            }
+            outcomes.push((slot, Outcome::Committed(atom_id, provenance_warning)));
+        }
+
+        // Release snapshot before commit so `patch_live` mutates in place.
+        drop(snap);
+
+        let committed_map: anyhow::Result<HashMap<String, Record>> = if staged.is_empty() {
+            Ok(HashMap::new())
+        } else {
+            self.store.upsert_many_at(&staged, &now).map(|all| {
+                self.patch_live_sets(workspace, &all);
+                self.mark_shapes_synced(workspace, self.store.generation());
+                self.project_atoms(&all);
+                all.into_iter()
+                    .filter_map(|rec| {
+                        let id = rec.get("id").and_then(Value::as_str)?.to_string();
+                        Some((id, rec))
+                    })
+                    .collect()
+            })
+        };
+
+        match committed_map {
+            Ok(by_id) => {
+                for (slot, outcome) in outcomes {
+                    match outcome {
+                        Outcome::Ready(res) => finish_add_slot(&slot, res),
+                        Outcome::Committed(id, provenance_warning) => {
+                            let res = by_id
+                                .get(&id)
+                                .cloned()
+                                .map(|mut rec| {
+                                    with_provenance_warning(&mut rec, provenance_warning);
+                                    rec
+                                })
+                                .ok_or_else(|| {
+                                    anyhow::anyhow!(
+                                        "committed record {id} missing from batch result"
+                                    )
+                                });
+                            finish_add_slot(&slot, res);
+                        }
+                    }
+                }
+            }
+            Err(e) => {
+                // Shapes were mutated speculatively during batch staging; drop
+                // them so the next write rebuilds from the committed store.
+                self.drop_workspace_shapes(workspace);
+                let msg = e.to_string();
+                for (slot, outcome) in outcomes {
+                    match outcome {
+                        Outcome::Ready(res) => finish_add_slot(&slot, res),
+                        Outcome::Committed(_, _) => {
+                            finish_add_slot(&slot, Err(anyhow::anyhow!("{msg}")));
+                        }
+                    }
+                }
+            }
+        }
     }
 
     /// Check a claim and fill the fields that depend on nothing stored.
     fn prepare(&self, mut atom: Record) -> anyhow::Result<Record> {
-        let text = atom
-            .get("text")
-            .and_then(Value::as_str)
-            .unwrap_or("")
-            .to_string();
-        if packset_core::extract::is_tool_dump(&text) {
-            anyhow::bail!(AtomError("tool dump is attach, not an atom".into()));
-        }
         record::validate(&mut atom).map_err(anyhow::Error::new)?;
         atom.remove(record::PROVENANCE_FLOOR);
 
@@ -1065,17 +2350,29 @@ impl Service {
         self.add_prepared_traced(atom, WriteTrace::begin(), true)
     }
 
-    /// Refuse a post whose id a tombstone in this workspace still holds,
-    /// else return the record the post would write over.
+    /// A post whose id a tombstone in this workspace still holds is stored
+    /// under a fresh id. The tombstone keeps the old one, so a deleted atom
+    /// does not come back under its old id. Returns the live record a post
+    /// would write over, or none when the id is free or was just retired.
     ///
     /// The key is workspace and id together, so the same id in another
     /// workspace is a different atom. A forget keeps the tombstones, so a
     /// forgotten workspace's other ids may be posted again and these not.
-    fn refuse_retired(&self, workspace: &str, id: &str) -> anyhow::Result<Option<Record>> {
+    fn refuse_retired(&self, atom: &mut Record) -> anyhow::Result<Option<Record>> {
+        let workspace = atom
+            .get("workspace")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_string();
+        let id = atom
+            .get("id")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_string();
         if workspace.is_empty() || id.is_empty() {
             return Ok(None);
         }
-        let Some(existing) = self.store.get(workspace, id)? else {
+        let Some(existing) = self.store.get(&workspace, &id)? else {
             return Ok(None);
         };
         if existing
@@ -1083,9 +2380,21 @@ impl Service {
             .and_then(Value::as_bool)
             .unwrap_or(false)
         {
-            return Err(anyhow::Error::new(RetiredId(format!(
-                "{id} is retired; a deleted atom does not come back under its old id"
-            ))));
+            // The line a client prints. It names the id that stayed a
+            // tombstone; the record's own id is the fresh one. validate
+            // may already have written the line for an unknown origin or
+            // text past the soft cap. That line stays, and this one follows
+            // it.
+            atom.insert("id".into(), Value::String(new_id()));
+            let retired = format!(
+                "{id} is retired; stored under a new id. A deleted atom does not come back under its old id"
+            );
+            let line = match atom.get("warning").and_then(Value::as_str) {
+                Some(prev) if !prev.is_empty() => format!("{prev} {retired}"),
+                _ => retired,
+            };
+            atom.insert("warning".into(), Value::String(line));
+            return Ok(None);
         }
         Ok(Some(existing))
     }
@@ -1098,89 +2407,45 @@ impl Service {
         accepted: bool,
     ) -> anyhow::Result<Record> {
         // Before a proposal is filed, and before a duplicate is answered:
-        // the id is retired even when the text matches what was deleted.
-        let workspace = atom.get("workspace").and_then(Value::as_str).unwrap_or("");
-        let id = atom.get("id").and_then(Value::as_str).unwrap_or("");
-        let over = self.refuse_retired(workspace, id)?;
-        if packset_core::atom::needs_accept(
-            record::origin_of(&atom),
-            record::hook_of(&atom),
-            self.hold_agent_writes,
-        ) {
-            let why = if record::hook_of(&atom) {
-                "hook"
-            } else {
-                "agent-derived"
-            };
-            let workspace = atom
-                .get("workspace")
-                .and_then(Value::as_str)
-                .unwrap_or("")
-                .to_string();
-            // Opt-in only.
-            // The default falls through and stores the atom.
-            let rec = crate::proposals::hold(&self.home, &workspace, &atom, why, new_id)?;
-            let id = rec.get("id").and_then(Value::as_str).unwrap_or("");
-            return Err(anyhow::Error::new(AtomError(format!(
-                "held as proposal {id}: {why}"
-            ))));
-        }
+        // a retired id is moved aside even when the text matches what was
+        // deleted, so this post does not write over the tombstone.
+        let over = self.refuse_retired(&mut atom)?;
         let workspace = atom
             .get("workspace")
             .and_then(Value::as_str)
             .unwrap_or("")
             .to_string();
-        let named = atom.get("set").and_then(Value::as_str).map(str::to_string);
-
-        // Compared within its own scope, by reference: a copy of the snapshot
-        // would cost the whole pack on every write.
-        let snapshot = self.store.live(&workspace)?;
-        let snapshot_len = snapshot.len();
+        // The set index is filled from the snapshot once. After that a write
+        // reads its own set, not every live claim in the workspace.
+        // Membership was decided at insert. Drop claims the snapshot would
+        // no longer show before the length is read, or an expired claim
+        // counts toward the cap and answers a duplicate of the same words.
+        self.ensure_live_sets(&workspace)?;
+        self.prune_expired(&workspace);
+        let snapshot_len = self.indexed_len(&workspace)?;
         trace.mark("snapshot");
         // Dedupe and replacement stay inside the set the new claim names.
         // Shape maintenance does not: a write in one set used to hand
         // reconcile only that set's ids, and every other set's tokens were
         // dropped and never rebuilt.
-        let live: Vec<&Record> = match named.as_deref() {
-            Some(name) => snapshot
-                .iter()
-                .map(AsRef::as_ref)
-                .filter(|peer: &&Record| peer.get("set").and_then(Value::as_str) == Some(name))
-                .collect(),
-            None => snapshot
-                .iter()
-                .map(AsRef::as_ref)
-                .filter(|peer: &&Record| !peer.contains_key("set"))
-                .collect(),
-        };
+        let group = WorkspaceLive::query_group(&atom);
         let shape = record::Shape::of(&atom);
-        let workspace_live: Vec<&Record> = snapshot.iter().map(AsRef::as_ref).collect();
-        let workspace_ids: HashSet<&str> = workspace_live
-            .iter()
-            .filter_map(|peer| peer.get("id").and_then(Value::as_str))
-            .collect();
-        self.reconcile_shapes(&workspace, &workspace_ids);
-        self.shape_workspace_once(&workspace, &workspace_live);
-        let by_id: HashMap<&str, &Record> = live
-            .iter()
-            .filter_map(|p| p.get("id").and_then(Value::as_str).map(|id| (id, *p)))
-            .collect();
-        let candidates = self.replace_candidates(&workspace, &atom, &shape, &by_id);
+        self.reconcile_shapes(&workspace);
+        self.shape_workspace_once(&workspace);
+        let candidates = self.replace_candidates(&workspace, &group, &atom, &shape);
         // A duplicate shares every token, so it is among the candidates; a
         // claim with no tokens is compared against the whole set.
-        let same_text: Option<&Record> = if shape.tokens.is_empty() {
-            live.iter()
-                .copied()
-                .find(|existing| same_claim(existing, &atom))
+        let same_text = if shape.tokens.is_empty() {
+            self.first_same(&workspace, &group, &atom)
         } else {
             candidates
                 .iter()
-                .copied()
                 .find(|existing| same_claim(existing, &atom))
+                .cloned()
         };
         if let Some(existing) = same_text {
             if accepted {
-                let mut raised = existing.clone();
+                let mut raised = Record::clone(&existing);
                 if let Some(origin) = atom.get("origin").cloned() {
                     raised.insert("origin".into(), origin);
                 }
@@ -1198,24 +2463,27 @@ impl Service {
                     .into_iter()
                     .next()
                     .unwrap_or(raised);
+                self.patch_live_sets(&workspace, std::slice::from_ref(&saved));
+                self.mark_shapes_synced(&workspace, self.store.generation());
                 self.project_atoms(std::slice::from_ref(&saved));
                 return Ok(saved);
             }
-            return Ok(existing.clone());
+            return Ok(Record::clone(&existing));
         }
-        if let Some(stored) = over.as_ref().filter(|_| !accepted) {
-            record::hold_provenance(stored, &mut atom, "a post over an existing id");
-        }
-
+        let provenance_warning = if let Some(stored) = over.as_ref().filter(|_| !accepted) {
+            record::hold_provenance(stored, &mut atom, "a post over an existing id")
+        } else {
+            None
+        };
         trace.mark("dedup");
         let now = clock::utcnow();
         let mut closed: Vec<String> = Vec::new();
         let mut batch = Vec::new();
         if record::is_live(&atom, &now) {
-            for existing in candidates {
+            for existing in &candidates {
                 let theirs = self.shape_of(existing);
                 if record::replaces_shaped(&atom, &shape, existing, &theirs) {
-                    let mut peer = existing.clone();
+                    let mut peer = Record::clone(existing);
                     record::close_valid_to(&mut peer, &now);
                     if let Some(id) = peer.get("id").and_then(Value::as_str) {
                         closed.push(id.to_string());
@@ -1246,9 +2514,10 @@ impl Service {
             // otherwise write them back without valid_to. Only a peer that
             // shares a name can be linked, and only its links can be
             // re-selected when it fills; the rest of the pack is not read.
-            let narrowed = self.link_peers(&workspace, &shape, &by_id, &closed);
+            let narrowed = self.link_peers(&workspace, &group, &shape, &closed);
+            let narrowed_refs: Vec<&Record> = narrowed.iter().map(AsRef::as_ref).collect();
             let rewritten =
-                record::apply_links_among(&mut atom, &narrowed, record::LINK_THRESHOLD, &now);
+                record::apply_links_among(&mut atom, &narrowed_refs, record::LINK_THRESHOLD, &now);
             batch.extend(rewritten);
         } else if !atom.contains_key("links") {
             atom.insert("links".into(), Value::Array(Vec::new()));
@@ -1269,10 +2538,8 @@ impl Service {
         trace.mark("links");
         let mut all = vec![atom.clone()];
         all.append(&mut batch);
-        // The snapshot is released first: a write patches the cached live
-        // set in place only while nobody else holds it.
-        drop(snapshot);
         let all = self.store.upsert_many(&all)?;
+        self.patch_live_sets(&workspace, &all);
         if let Some(stored) = all.first() {
             atom = stored.clone();
         }
@@ -1282,6 +2549,7 @@ impl Service {
         if !closed.is_empty() {
             self.unshape(&workspace, &closed);
         }
+        self.mark_shapes_synced(&workspace, self.store.generation());
         trace.mark("upsert");
         self.project_atoms(&all);
         trace.mark("project");
@@ -1290,6 +2558,9 @@ impl Service {
         if forgot > 0 {
             atom.insert("forgot".into(), json!(forgot));
         }
+        // The provenance line is the answer's. A warning already on the
+        // record, such as an unknown origin, stays stored and shares the line.
+        with_provenance_warning(&mut atom, provenance_warning);
         trace.finish(
             atom.get("id").and_then(Value::as_str).unwrap_or(""),
             snapshot_len,
@@ -1301,19 +2572,19 @@ impl Service {
     /// already link to: the claims sharing an entity with it, closed under
     /// their links, so re-selection sees every candidate it would have seen
     /// over the whole pack.
-    fn link_peers<'p>(
+    fn link_peers(
         &self,
         workspace: &str,
+        group: &SetGroup,
         shape: &record::Shape,
-        by_id: &HashMap<&str, &'p Record>,
         closed: &[String],
-    ) -> Vec<&'p Record> {
-        if shape.entities.is_empty() || by_id.is_empty() {
+    ) -> Vec<Arc<Record>> {
+        if shape.entities.is_empty() {
             return Vec::new();
         }
         // The peers sharing an entity come from the postings; a closed peer
-        // is passed over.
-        let mut wanted: BTreeSet<&str> = BTreeSet::new();
+        // is passed over. Ids outside this set are not candidates.
+        let mut seeds: BTreeSet<String> = BTreeSet::new();
         if let Ok(index) = self.shapes.read() {
             let Some(kept) = index.get(workspace) else {
                 return Vec::new();
@@ -1325,8 +2596,69 @@ impl Service {
                         if closed.iter().any(|c| c == id) {
                             continue;
                         }
-                        if let Some((key, _)) = by_id.get_key_value(id.as_str()) {
-                            wanted.insert(key);
+                        seeds.insert(id.clone());
+                    }
+                }
+            }
+        }
+        let Ok(index) = self.live_sets.lock() else {
+            return Vec::new();
+        };
+        let Some(members) = index.get(workspace).and_then(|kept| kept.sets.get(group)) else {
+            return Vec::new();
+        };
+        if members.order.is_empty() {
+            return Vec::new();
+        }
+        let mut wanted: BTreeSet<String> = BTreeSet::new();
+        let mut linked: Vec<String> = Vec::new();
+        for id in &seeds {
+            if let Some(&i) = members.at.get(id) {
+                wanted.insert(id.clone());
+                linked.extend(record::links_of(&members.order[i]));
+            }
+        }
+        for id in linked {
+            if closed.iter().any(|c| c == &id) {
+                continue;
+            }
+            if members.at.contains_key(&id) {
+                wanted.insert(id);
+            }
+        }
+        wanted
+            .into_iter()
+            .filter_map(|id| members.at.get(&id).map(|&i| Arc::clone(&members.order[i])))
+            .collect()
+    }
+
+    fn link_peers_with<'p, F>(
+        &self,
+        workspace: &str,
+        shape: &record::Shape,
+        closed: &[String],
+        lookup: F,
+    ) -> Vec<&'p Record>
+    where
+        F: Fn(&str) -> Option<&'p Record>,
+    {
+        if shape.entities.is_empty() {
+            return Vec::new();
+        }
+        let mut wanted: BTreeSet<String> = BTreeSet::new();
+        if let Ok(index) = self.shapes.read() {
+            let Some(kept) = index.get(workspace) else {
+                return Vec::new();
+            };
+            let postings = &kept.postings;
+            for entity in &shape.entities {
+                if let Some(ids) = postings.get(&format!("e:{entity}")) {
+                    for id in ids {
+                        if closed.iter().any(|c| c == id) {
+                            continue;
+                        }
+                        if lookup(id.as_str()).is_some() {
+                            wanted.insert(id.clone());
                         }
                     }
                 }
@@ -1334,26 +2666,29 @@ impl Service {
         }
         let mut linked: Vec<String> = Vec::new();
         for id in &wanted {
-            if let Some(peer) = by_id.get(id) {
+            if let Some(peer) = lookup(id.as_str()) {
                 linked.extend(record::links_of(peer));
             }
         }
-        for id in &linked {
-            if closed.iter().any(|c| c == id) {
+        for id in linked {
+            if closed.iter().any(|c| c == &id) {
                 continue;
             }
-            if let Some((key, _)) = by_id.get_key_value(id.as_str()) {
-                wanted.insert(key);
+            if lookup(id.as_str()).is_some() {
+                wanted.insert(id);
             }
         }
-        wanted
-            .into_iter()
-            .filter_map(|id| by_id.get(id).copied())
-            .collect()
+        wanted.iter().filter_map(|id| lookup(id.as_str())).collect()
     }
 
     /// Fill the vector slot when this seat has an encoder; null otherwise.
     fn encode_into(&self, atom: &mut Record) {
+        // Embed backfill is maintenance. A small append under pressure is
+        // stored without a vector; search ranks it by words until a quiet
+        // write fills the vector.
+        if crate::admit::under_pressure() || self.log_usage.heavy.load(Ordering::Relaxed) {
+            return;
+        }
         let text = atom.get("text").and_then(Value::as_str).unwrap_or_default();
         let Some(vector) = crate::embed::encode_document(text) else {
             return;
@@ -1386,11 +2721,23 @@ impl Service {
         id: &str,
         fields: &Map<String, Value>,
     ) -> anyhow::Result<Record> {
-        let current = self.store.live(workspace)?;
-        let stored = current
-            .iter()
-            .find(|a| a.get("id").and_then(Value::as_str) == Some(id))
+        let snap = self.store.live_versioned(workspace)?;
+        let stored = snap
+            .by_id
+            .get(id)
+            .and_then(|&idx| snap.atoms.get(idx))
+            .map(AsRef::as_ref)
             .ok_or_else(|| anyhow::Error::new(AtomError(format!("no current atom {id}"))))?;
+        // Null and "" are what validate defaults to user-declared, which
+        // is a rise from any other origin.
+        if fields
+            .get("origin")
+            .is_some_and(|raw| origin_is_blank(Some(raw)))
+        {
+            return Err(anyhow::Error::new(AtomError(
+                "unknown atom origin: None".into(),
+            )));
+        }
         // An update that does not name origin must not gain the default.
         // Validate writes user-declared for a missing field, which is right
         // for a new post and wrong for a record that never had one.
@@ -1427,23 +2774,28 @@ impl Service {
                 }
             }
         }
-        record::hold_provenance(stored, &mut updated, "an update");
-
+        let provenance_warning = record::hold_provenance(stored, &mut updated, "an update");
         let now = clock::utcnow();
         let mut batch = Vec::new();
         if record::is_live(&updated, &now) {
-            let peers: Vec<&Record> = current.iter().map(AsRef::as_ref).collect();
+            let peers: Vec<&Record> = snap.atoms.iter().map(AsRef::as_ref).collect();
             let rewritten =
                 record::apply_links_among(&mut updated, &peers, record::LINK_THRESHOLD, &now);
             batch.extend(rewritten);
         } else if !updated.contains_key("links") {
             updated.insert("links".into(), Value::Array(Vec::new()));
         }
+        drop(snap);
         let mut all = vec![updated.clone()];
         all.append(&mut batch);
         let all = self.store.upsert_many(&all)?;
         self.project_atoms(&all);
-        Ok(all.into_iter().next().unwrap_or(updated))
+        self.patch_live_sets(workspace, &all);
+        let mut written = all.into_iter().next().unwrap_or(updated);
+        // The provenance line is the answer's. A warning already on the
+        // record, such as an unknown origin, stays stored and shares the line.
+        with_provenance_warning(&mut written, provenance_warning);
+        Ok(written)
     }
 
     /// Move one atom along the review clock.
@@ -1453,13 +2805,14 @@ impl Service {
     /// As [`Service::update`].
     pub fn grade(&self, workspace: &str, id: &str, recalled: bool) -> anyhow::Result<Record> {
         let _write = self.writes.lock().unwrap_or_else(|e| e.into_inner());
-        let mut atom = self
-            .store
-            .live(workspace)?
-            .iter()
-            .find(|a| a.get("id").and_then(Value::as_str) == Some(id))
-            .map(|a| Record::clone(a))
-            .ok_or_else(|| anyhow::Error::new(AtomError(format!("no current atom {id}"))))?;
+        let mut atom = {
+            let snap = self.store.live_versioned(workspace)?;
+            snap.by_id
+                .get(id)
+                .and_then(|&idx| snap.atoms.get(idx))
+                .map(|a| Record::clone(a))
+                .ok_or_else(|| anyhow::Error::new(AtomError(format!("no current atom {id}"))))?
+        };
         let grade = if recalled {
             record::Grade::Recalled
         } else {
@@ -1479,14 +2832,16 @@ impl Service {
 
     /// Tombstone one atom and drop it from the projection.
     ///
-    /// `why` names the deed that withdrew the claim. A retraction cites a deed
-    /// or nothing, so unlike an entity it is refused when it is free text: the
-    /// point of writing it is that `deedar evidence` can be asked about it, and
-    /// a name no deed store answers for is a citation that only looks like one.
+    /// `why` names the deed that withdrew the claim when it is a deed
+    /// accession, and that accession is `retracted_by`, as before. Plain text
+    /// is the seat's reason. It is kept on the tombstone as `why_text`, with
+    /// one warning line, so the retraction is stored either way. A sentence
+    /// does not go in `retracted_by`: that field is a citation, and a name no
+    /// deed store answers for would only look like one.
     ///
     /// # Errors
     ///
-    /// [`AtomError`] when `why` is not a deed accession, else the store's.
+    /// The store's, including when the id is not current.
     pub fn delete_atom(
         &self,
         workspace: &str,
@@ -1494,16 +2849,28 @@ impl Service {
         why: Option<&str>,
     ) -> anyhow::Result<Record> {
         let _write = self.writes.lock().unwrap_or_else(|e| e.into_inner());
-        let why = match why.map(str::trim).filter(|w| !w.is_empty()) {
-            Some(w) if !packset_core::atom::is_accession(w) => {
-                return Err(anyhow::Error::new(AtomError(format!(
-                    "{w} is not a deed accession; a retraction cites deed-<kind>-<slug> or sha256:<hash>"
-                ))))
-            }
-            other => other,
+        let why = why.map(str::trim).filter(|w| !w.is_empty());
+        let (cited, plain) = match why {
+            Some(w) if packset_core::atom::is_accession(w) => (Some(w), None),
+            other => (None, other),
         };
-        let tomb = self.store.delete(workspace, id, why)?;
+        let mut tomb = self.store.delete(workspace, id, cited)?;
+        if let Some(text) = plain {
+            // `delete` writes `why` only into `retracted_by`. The plain
+            // reason is a second write of the tombstone just stored, which
+            // is the whole migration: the record is the schema.
+            tomb.insert("why_text".into(), Value::String(text.to_string()));
+            tomb.insert(
+                "warning".into(),
+                Value::String(format!(
+                    "{text} is not a deed accession; kept as why_text. A retraction cites deed-<kind>-<slug> or sha256:<hash>"
+                )),
+            );
+            let mut stored = self.store.upsert_many(std::slice::from_ref(&tomb))?;
+            tomb = stored.pop().unwrap_or(tomb);
+        }
         self.queue_projection(vec![ProjectionOp::Delete(id.to_string())]);
+        self.patch_live_sets(workspace, std::slice::from_ref(&tomb));
         self.unshape(workspace, &[id.to_string()]);
         Ok(tomb)
     }
@@ -1532,6 +2899,7 @@ impl Service {
         let forgotten = self.store.forget_workspace(workspace)?;
         self.queue_projection(ids.iter().cloned().map(ProjectionOp::Delete).collect());
         self.drop_workspace_shapes(workspace);
+        self.drop_live_sets(workspace);
         if let Ok(mut swept) = self.swept.lock() {
             swept.remove(workspace);
         }
@@ -1570,7 +2938,7 @@ impl Service {
                 .collect();
             atoms.iter_mut().for_each(|atom| {
                 record::fill_origin(atom);
-                crate::store::restore_embedding(atom, &snap.originals);
+                crate::store::put_stored_embedding(atom, &self.store, workspace);
             });
             Ok(atoms)
         };
@@ -1745,10 +3113,7 @@ impl Service {
     /// Hold one body for a workspace, capped. Expired slots go first. A
     /// new workspace past the slot cap drops the oldest one.
     pub fn put_attach(&self, workspace: &str, text: &str, label: &str) -> Value {
-        let mut body = text.to_string();
-        if body.chars().count() > ATTACH_CAP {
-            body = body.chars().take(ATTACH_CAP).collect();
-        }
+        let body = packset_core::prose::prefix_chars(text, ATTACH_CAP).to_string();
         let slot = Attachment {
             text: body,
             label: label.trim().to_string(),
@@ -1839,7 +3204,17 @@ impl Service {
     pub fn as_of(&self, workspace: &str, at: &str) -> anyhow::Result<Value> {
         let at =
             clock::canonicalize(at).ok_or_else(|| anyhow::anyhow!("as_of must be a timestamp"))?;
-        let atoms = self.store.as_of(workspace, &at)?;
+        let mut atoms = self.store.as_of(workspace, &at)?;
+        // The store's dated scan skips tombstones, so a forget is not parsed
+        // into the answer. A retraction is a tombstone whose window still
+        // answers: the text and the deed stay, and this is the read that
+        // returns them. Search keeps the store's scan, which drops the
+        // tombstone, so a live search does not list the claim.
+        for record in self.store.scan(Some(workspace))? {
+            if retraction_live_at(&record, &at) {
+                atoms.push(Arc::new(record));
+            }
+        }
         let atoms: Vec<_> = atoms.iter().map(|atom| record::shown(atom)).collect();
         Ok(json!({ "atoms": atoms, "as_of": at }))
     }
@@ -1898,6 +3273,7 @@ impl Service {
         kind: Option<&str>,
         rank: packset_core::search::Rank,
     ) -> anyhow::Result<Value> {
+        self.maintain_cache();
         let named = match set {
             Some(raw) => Some(
                 packset_core::set_name::check(raw).map_err(|e| anyhow::Error::new(AtomError(e)))?,
@@ -1994,21 +3370,18 @@ impl Service {
             kind,
             now: &now,
         };
-        let ranked_terms = packset_core::search::search_bm25_ranked(&ask, &index, rank);
+        let ranked_terms = match (as_of.is_none(), self.store.max_trust_for(workspace)) {
+            (true, max_trust) if max_trust.is_finite() => {
+                packset_core::search::search_bm25_ranked_bounded(&ask, &index, rank, max_trust)
+            }
+            _ => packset_core::search::search_bm25_ranked(&ask, &index, rank),
+        };
         // A third ballot when this seat has an encoder. The two lexical
         // scorers both need the question and the atom to share words, and this
         // one does not, which is the gap it exists to close.
         // `vectors` is the snapshot these atoms were read with. A second
         // cache lookup can miss the workspace and drop the ballot. A dated
         // read has no side table, and the scorer reads the record instead.
-        let embedded: Vec<Option<&[f32]>> = atoms
-            .iter()
-            .map(|atom| {
-                atom.get("id")
-                    .and_then(Value::as_str)
-                    .and_then(|id| vectors.get(id).map(AsRef::as_ref))
-            })
-            .collect();
         // The milli projection is live-now. A dated question over a closed
         // window would otherwise miss the atom the retrieve just found.
         // Without an encoder the projection is the only lexical voice besides
@@ -2016,20 +3389,38 @@ impl Service {
         // pack's own scorer (hit@1 0.267 against 0.342) and searched slower.
         // A seat with no encoder reads the pack unless it named the binary.
         //
-        // The projection is a child process and the encoder is another; the
-        // two do not read each other, so the child runs while the encoder
-        // works instead of after it, which is 13 to 22 ms of the 85 ms a
-        // search took on a 29-atom pack. Whether its answer is read is
-        // decided once the encoder has answered, as before.
+        // The projection is a child process. It runs beside the encoder
+        // attempt. A down or busy encoder is not waited on: this request
+        // is ranked by words, and a child that is not already up is started
+        // aside rather than in the request.
         let projection_may_count =
             as_of.is_none() && (crate::milli::named() || crate::embed::binary().is_some());
         let (ranked_meaning, projected_early) = std::thread::scope(|scope_| {
             let projecting = projection_may_count.then(|| {
                 scope_.spawn(|| crate::milli::search(corpus, query, first_limit, &dir, scope, kind))
             });
-            let meaning = crate::embed::encode_query(query)
-                .map(|vector| packset_core::search::search_dense_at(&ask, &vector, &embedded))
-                .filter(|hits| !hits.is_empty());
+            // The dense ballot is the encoder's, when one is already up
+            // and free. `INSIDE_EMBED=off` and `--no-embed` leave it out.
+            // A miss leaves the two word rankings.
+            let meaning = if crate::embed::enabled() {
+                crate::embed::try_encode_query(query)
+                    .map(|vector| {
+                        packset_core::search::search_dense_at(&ask, &vector, |ordinal| {
+                            let atom = atoms.get(ordinal)?;
+                            if let Some(parsed) = packset_core::search::embedding_of(atom) {
+                                return Some(parsed);
+                            }
+                            let id = atom.get("id").and_then(Value::as_str)?;
+                            if let Some(cached) = vectors.get(id) {
+                                return Some(cached.as_ref().to_vec());
+                            }
+                            self.store.stored_vector(workspace, id)
+                        })
+                    })
+                    .filter(|hits| !hits.is_empty())
+            } else {
+                None
+            };
             let projected = projecting.and_then(|handle| handle.join().ok()).flatten();
             (meaning, projected)
         });
@@ -2336,6 +3727,7 @@ impl Service {
             let batch: Vec<Record> = changed.iter().map(|&i| atoms[i].clone()).collect();
             let batch = self.store.upsert_many(&batch)?;
             self.project_atoms(&batch);
+            self.patch_live_sets(workspace, &batch);
         }
         Ok(json!({"fired": fired.len(), "changed": changed.len(), "held": false}))
     }
@@ -2451,6 +3843,7 @@ impl Service {
             let batch: Vec<Record> = touched.into_iter().map(|k| atoms[k].clone()).collect();
             let batch = self.store.upsert_many(&batch)?;
             self.project_atoms(&batch);
+            self.patch_live_sets(workspace, &batch);
         }
         Ok(json!({
             "live": live.len(),
@@ -2492,6 +3885,27 @@ impl Service {
         panel: &packset_core::Panel,
         fire: bool,
         lens: Option<&str>,
+    ) -> anyhow::Result<Value> {
+        self.activate_as_mode(workspace, query, limit, panel, fire, lens, false)
+    }
+
+    /// [`Self::activate_as`] selecting either fixed-hop spreading activation
+    /// (`use_ppr = false`, default) or HippoRAG 2 Personalized PageRank
+    /// (`use_ppr = true`).
+    ///
+    /// # Errors
+    ///
+    /// The search's or the store's.
+    #[allow(clippy::too_many_arguments)]
+    pub fn activate_as_mode(
+        &self,
+        workspace: &str,
+        query: &str,
+        limit: usize,
+        panel: &packset_core::Panel,
+        fire: bool,
+        lens: Option<&str>,
+        use_ppr: bool,
     ) -> anyhow::Result<Value> {
         let seeds = self.search(
             workspace,
@@ -2543,7 +3957,17 @@ impl Service {
             })
             .unwrap_or(0);
         let weak = agreed < 2;
-        let lit = packset_core::island::activate(&graph, &weighted, ACTIVATION_HOPS);
+        let lit = if use_ppr {
+            packset_core::island::ppr_activate(
+                &graph,
+                &weighted,
+                packset_core::island::PPR_DAMPING,
+                packset_core::island::PPR_MAX_ITER,
+                packset_core::island::PPR_TOL,
+            )
+        } else {
+            packset_core::island::activate(&graph, &weighted, ACTIVATION_HOPS)
+        };
         let strongest = lit.first().map_or(1.0, |(_, a)| *a);
         let island: Vec<Value> = lit
             .iter()
@@ -2594,6 +4018,7 @@ impl Service {
             "weak": weak,
             "dense": crate::embed::binary().is_some(),
             "hops": ACTIVATION_HOPS,
+            "mode": if use_ppr { "ppr" } else { "spread" },
             "fired": fired,
             "held": held,
             "as": lens.unwrap_or(""),
@@ -2677,6 +4102,10 @@ impl Service {
 
     /// Seat home, atom counts by kind, pin, index and embedder.
     ///
+    /// While the encoder is loading, `embedder.remaining_ms` is the
+    /// estimated milliseconds left. The field is absent once the encoder
+    /// is answering or unavailable.
+    ///
     /// # Errors
     ///
     /// The scan's.
@@ -2700,6 +4129,18 @@ impl Service {
         let pin = workspace.map(|w| self.pin(w)).unwrap_or_default();
         let answering_binary =
             crate::embed::binary().is_some() && crate::embed::last_dense() != Some(false);
+        // A binary that did not answer its last call is not available,
+        // whatever is on disk: the ranking is lexical until it does.
+        // `remaining_ms` is only present while a load is still running.
+        let mut embedder = json!({
+            "enabled": embed_enabled(),
+            "binary": crate::embed::binary().map(|path| path.display().to_string()),
+            "available": embed_enabled() && answering_binary,
+            "answering": crate::embed::last_dense(),
+        });
+        if let Some(ms) = crate::embed::remaining_ms() {
+            embedder["remaining_ms"] = json!(ms);
+        }
         Ok(json!({
             "home": self.home.root().display().to_string(),
             // Which build is answering. The version does not move between
@@ -2723,14 +4164,7 @@ impl Service {
                 "index_dir": milli_dir.display().to_string(),
                 "index_ready": index_ready,
             },
-            "embedder": {
-                "enabled": embed_enabled(),
-                "binary": crate::embed::binary().map(|path| path.display().to_string()),
-                // A binary that did not answer its last call is not available,
-                // whatever is on disk: the ranking is lexical until it does.
-                "available": embed_enabled() && answering_binary,
-                "answering": crate::embed::last_dense(),
-            },
+            "embedder": embedder,
             // Off unless the host asked. The locomo cost lives in the README;
             // status only says whether this writer will spend it.
             "rerank": {
@@ -2759,15 +4193,13 @@ impl Service {
 
 /// Whether the dense-rank embedder is switched on.
 ///
-/// Switched on and present are different questions. The runtime behind the
-/// encoder lives in its own binary, so a seat can have it enabled with nothing
-/// to run; keyword search does not depend on either.
+/// The switch is [`crate::embed::enabled`]: `INSIDE_EMBED` and
+/// `packsetd --no-embed`. Switched on and present are different questions.
+/// The runtime behind the encoder lives in its own binary, so a seat can
+/// have it enabled with nothing to run; keyword search does not depend on
+/// either.
 fn embed_enabled() -> bool {
-    let raw = std::env::var("INSIDE_EMBED").unwrap_or_else(|_| "on".into());
-    !matches!(
-        raw.trim().to_ascii_lowercase().as_str(),
-        "0" | "off" | "none" | "false" | "no"
-    )
+    crate::embed::enabled()
 }
 
 /// The search binary as `/v1/status` reports it.
@@ -2814,21 +4246,15 @@ mod tests {
         (dir, svc)
     }
 
-    fn holding_service() -> (tempfile::TempDir, Service) {
-        let (dir, svc) = service();
-        (dir, svc.with_hold_agent_writes(true))
-    }
-
     #[test]
     fn an_agent_derived_lesson_is_live_at_once_with_its_origin_and_source() {
         let (_dir, svc) = service();
-        let svc = svc.with_hold_agent_writes(false);
         let mut lesson = atom("The fuse is CombMNZ for this seat.");
         lesson.insert("kind".into(), json!("lesson"));
         lesson.insert("origin".into(), json!("agent-derived"));
         lesson.insert(
             "source".into(),
-            json!({"via": "ljos", "harness": "codex", "seat": "codex", "session": "codex@abc", "at": "2026-10-14T10:00:00Z", "reason": "the user said so"}),
+            json!({"via": "ljos", "harness": "runner", "seat": "seat-a", "session": "seat-a@abc", "at": "2026-10-14T10:00:00Z", "reason": "the user said so"}),
         );
         let stored = svc.add(lesson).unwrap();
         assert_eq!(stored["origin"], json!("agent-derived"));
@@ -2848,6 +4274,142 @@ mod tests {
                     .join("\n")
             })
             .unwrap_or_default()
+    }
+
+    /// An admission proposal, the line a writer that held agent writes appended.
+    fn plant_admission(home: &Home) -> &'static str {
+        let path = crate::proposals::proposals_path(home, "w");
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        let rec = json!({
+            "schema": "inside.proposal/v1",
+            "id": "p-held",
+            "workspace": "w",
+            "text": "The fuse is CombMNZ for this seat.",
+            "origin": "agent-derived",
+            "hook": true,
+            "job": "admission",
+            "when": "onDemand",
+            "status": "open",
+            "ts": "2026-08-20T00:00:00Z",
+            "span": "The fuse is CombMNZ for this seat.",
+            "verdict": "SUPPORTED",
+            "transcript": "",
+            "why": "agent-derived",
+            "atom": {
+                "schema": "inside.atom/v1",
+                "id": "heldatom00000000000000000000001",
+                "workspace": "w",
+                "text": "The fuse is CombMNZ for this seat.",
+                "kind": "lesson",
+                "level": "explicit",
+                "origin": "agent-derived",
+                "about_peer": "rgoswami",
+                "by_peer": "hermes",
+                "entities": ["seat:inky", "issue:demo-amz9", "horizon:transient"],
+                "source": {"via": "ljos", "harness": "inky", "basis": "agent"},
+                "hook": true,
+                "embedding": [0.1, 0.2],
+                "ts": "2026-08-20T00:00:00Z",
+                "valid_from": "2026-08-20T00:00:00Z",
+                "tombstone": false,
+                "trust": 1.0
+            }
+        });
+        let line = serde_json::to_string(&rec).unwrap();
+        std::fs::write(&path, format!("{line}\n")).unwrap();
+        "p-held"
+    }
+
+    #[test]
+    fn the_byte_cap_counts_shapes_and_holds_for_one_workspace() {
+        let (_dir, svc) = service();
+        let shape = record::Shape::of(&atom("alpha beta gamma"));
+        assert!(shape_bytes(&shape) >= "alpha".len() + "beta".len() + "gamma".len());
+        svc.store.set_cache_limit_bytes(0);
+        for i in 0..8 {
+            let text = (0..12)
+                .map(|word| format!("w{i}t{word}"))
+                .collect::<Vec<_>>()
+                .join(" ");
+            svc.add(atom(&text)).unwrap();
+        }
+        svc.store.searchable("w").unwrap();
+        let store_only = svc.store.cache_resident_bytes();
+        let full = svc.resident_cache_bytes();
+        assert!(svc.shape_count() > 0, "the claims were not shaped");
+        assert!(
+            full > store_only,
+            "shapes and live sets were not counted: {full} vs {store_only}"
+        );
+        let cap = (full / 3).max(1);
+        svc.store.set_cache_limit_bytes(cap);
+        let held = svc.resident_cache_bytes();
+        assert!(held <= cap, "held {held} cap {cap} full {full}");
+        assert_eq!(svc.store.live("w").unwrap().len(), 8);
+        let after = svc.resident_cache_bytes();
+        assert!(after <= cap, "a read left {after} cached, cap {cap}");
+    }
+
+    #[test]
+    fn a_small_append_under_pressure_is_journaled_and_a_full_log_is_refused() {
+        let (dir, svc) = service();
+        let _pressure = crate::admit::PressureGuard::enter();
+        svc.set_append_cap(8_000);
+        let stored = svc.add(atom("A short lesson about the fuse.")).unwrap();
+        let id = stored
+            .get("id")
+            .and_then(Value::as_str)
+            .unwrap()
+            .to_string();
+        let path = dir.path().join("append.log");
+        let bytes = std::fs::read(&path).unwrap();
+        assert!(
+            bytes
+                .windows(id.len())
+                .any(|window| window == id.as_bytes()),
+            "the lesson was not in the log"
+        );
+        assert_eq!(svc.store.live("w").unwrap().len(), 1);
+        let err = svc.add(atom(&"x".repeat(9_000))).unwrap_err();
+        assert!(
+            err.downcast_ref::<crate::journal::Full>().is_some(),
+            "{err}"
+        );
+        drop(_pressure);
+        svc.maintain_cache();
+        assert_eq!(
+            std::fs::metadata(&path).unwrap().len(),
+            0,
+            "the log was kept after pressure"
+        );
+    }
+
+    #[test]
+    fn a_crashed_append_is_replayed_when_the_pack_opens() {
+        let dir = tempfile::tempdir().unwrap();
+        let record = serde_json::to_vec(&json!({
+            "id": "kept",
+            "workspace": "w",
+            "text": "the lesson that must survive"
+        }))
+        .unwrap();
+        let mut log =
+            crate::journal::AppendLog::open(dir.path().join("append.log"), 1_000_000).unwrap();
+        log.append(&record).unwrap();
+        drop(log);
+        let svc = Service::open(Home::new(dir.path())).unwrap();
+        let live = svc.store.live("w").unwrap();
+        assert!(
+            live.iter()
+                .any(|atom| atom.get("id").and_then(Value::as_str) == Some("kept")),
+            "the journaled lesson was not replayed"
+        );
+        assert_eq!(
+            std::fs::metadata(dir.path().join("append.log"))
+                .unwrap()
+                .len(),
+            0
+        );
     }
 
     fn atom(text: &str) -> Record {
@@ -2890,6 +4452,112 @@ mod tests {
         assert_eq!(copies, 1, "the second write stored another copy of T");
     }
 
+    /// A thousand claims, split across two sets and none, dedupe and replace
+    /// inside their own set. A retry is the same id, a rewrite closes only
+    /// the claim it rewrites, and the other set is unchanged.
+    #[test]
+    fn a_thousand_claims_keep_one_copy_and_close_only_their_own_rewrites() {
+        let (_dir, svc) = service();
+        let mut ids = Vec::with_capacity(1000);
+        for i in 0..1000 {
+            let mut row = atom(&format!(
+                "Claim {i:04} keeps its own sentence in the fixture."
+            ));
+            row.insert("entities".into(), json!([format!("item-{i:04}")]));
+            match i % 3 {
+                0 => {
+                    row.insert("set".into(), json!("alpha"));
+                }
+                1 => {
+                    row.insert("set".into(), json!("beta"));
+                }
+                _ => {}
+            }
+            let stored = svc.add(row).unwrap();
+            ids.push(stored["id"].as_str().unwrap().to_string());
+        }
+        assert_eq!(svc.store().live("w").unwrap().len(), 1000);
+
+        for i in [0usize, 1, 2, 500, 999] {
+            let mut row = atom(&format!(
+                "Claim {i:04} keeps its own sentence in the fixture."
+            ));
+            row.insert("entities".into(), json!([format!("item-{i:04}")]));
+            match i % 3 {
+                0 => {
+                    row.insert("set".into(), json!("alpha"));
+                }
+                1 => {
+                    row.insert("set".into(), json!("beta"));
+                }
+                _ => {}
+            }
+            let again = svc.add(row).unwrap();
+            assert_eq!(
+                again["id"].as_str().unwrap(),
+                ids[i],
+                "retry of {i} stored a second copy"
+            );
+        }
+        assert_eq!(
+            svc.store().live("w").unwrap().len(),
+            1000,
+            "a retry grew the pack"
+        );
+
+        let mut moved = atom("Claim 0000 keeps its own sentence in the fixture.");
+        moved.insert("entities".into(), json!(["item-0000"]));
+        moved.insert("set".into(), json!("beta"));
+        let other = svc.add(moved).unwrap();
+        assert_ne!(
+            other["id"].as_str().unwrap(),
+            ids[0],
+            "the same words in another set replaced the first"
+        );
+
+        let mut closed = Vec::new();
+        for n in 0..10 {
+            let i = n * 3;
+            let mut row = atom(&format!(
+                "Claim {i:04} keeps its own sentence in the fixture now."
+            ));
+            row.insert("entities".into(), json!([format!("item-{i:04}")]));
+            row.insert("set".into(), json!("alpha"));
+            let stored = svc.add(row).unwrap();
+            let supersedes = stored["supersedes"].as_array().cloned().unwrap_or_default();
+            assert!(
+                supersedes
+                    .iter()
+                    .any(|v| v.as_str() == Some(ids[i].as_str())),
+                "rewrite of {i} did not close it: {stored:?}"
+            );
+            assert_ne!(stored["id"].as_str().unwrap(), ids[i].as_str());
+            closed.push(ids[i].clone());
+        }
+
+        let live = svc.store().live("w").unwrap();
+        assert_eq!(live.len(), 1001, "the live set is not the scan's");
+        for id in &closed {
+            assert!(
+                live.iter()
+                    .all(|peer| peer.get("id").and_then(Value::as_str) != Some(id.as_str())),
+                "{id} stayed live after its rewrite"
+            );
+        }
+        let beta = live
+            .iter()
+            .filter(|peer| peer.get("set").and_then(Value::as_str) == Some("beta"))
+            .count();
+        let alpha = live
+            .iter()
+            .filter(|peer| peer.get("set").and_then(Value::as_str) == Some("alpha"))
+            .count();
+        // 334 alpha and 333 beta in the thousand, plus the copy that moved
+        // into beta, and ten alpha rewrites that replace rather than add.
+        assert_eq!(beta, 334, "beta changed under an alpha rewrite");
+        assert_eq!(alpha, 334, "alpha did not keep one live claim per item");
+    }
+
     /// Firing rewrites the claims from the cache, which does not carry the
     /// vector. The array on disk has to survive that rewrite.
     #[test]
@@ -2922,8 +4590,8 @@ mod tests {
                 Some(3),
                 "{id} lost its vector: {disk:?}"
             );
+            assert_eq!(svc.store.stored_vector("w", id).unwrap().len(), 3);
         }
-        assert_eq!(svc.store.vectors("w").len(), 2);
     }
 
     /// A new sentence drops the old vector. A new vector sent with it is
@@ -2952,7 +4620,7 @@ mod tests {
         svc.update("w", "a", &fields).unwrap();
         let disk = svc.store.get("w", "a").unwrap().unwrap();
         assert!(disk["embedding"].is_null(), "old vector kept: {disk:?}");
-        assert!(svc.store.vectors("w").get("a").is_none());
+        assert!(svc.store.stored_vector("w", "a").is_none());
 
         fields.insert("embedding".into(), json!([0.1, 0.2, 0.3]));
         fields.insert(
@@ -2974,7 +4642,7 @@ mod tests {
         svc.update("w", "a", &clear).unwrap();
         let disk = svc.store.get("w", "a").unwrap().unwrap();
         assert!(disk["embedding"].is_null(), "{disk:?}");
-        assert!(svc.store.vectors("w").get("a").is_none());
+        assert!(svc.store.stored_vector("w", "a").is_none());
     }
 
     /// A pack answers a client vector as it was stored, not as f32.
@@ -3175,8 +4843,8 @@ mod tests {
         assert_eq!(stored["tombstone"], json!(false));
     }
 
-    /// A forget is not a way back for a deleted id. Its tombstone survives
-    /// the forget, and the post after it is still refused.
+    /// A forget is not a way back onto a deleted id. Its tombstone survives
+    /// the forget, and a post of that id is stored under a fresh one.
     #[test]
     fn forgetting_a_workspace_keeps_its_retired_ids() {
         let (_dir, svc) = service();
@@ -3192,11 +4860,15 @@ mod tests {
 
         let report = svc.forget_workspace("w").unwrap();
         assert_eq!(report["forgotten"], json!(1), "{report:?}");
-        let err = svc.add(lesson).unwrap_err();
-        assert!(err.downcast_ref::<RetiredId>().is_some(), "{err}");
+        let stored = svc.add(lesson).unwrap();
+        assert_ne!(stored["id"].as_str(), Some(id));
+        let warning = stored["warning"].as_str().unwrap_or("");
+        assert!(warning.contains(id), "{warning}");
         let tomb = svc.store.get("w", id).unwrap().unwrap();
         assert_eq!(tomb["tombstone"], json!(true), "{tomb:?}");
-        assert!(svc.store().live("w").unwrap().is_empty());
+        let live = svc.store().live("w").unwrap();
+        assert_eq!(live.len(), 1, "{live:?}");
+        assert_ne!(live[0].get("id").and_then(Value::as_str), Some(id));
     }
 
     #[test]
@@ -3323,6 +4995,14 @@ mod tests {
             !ids.contains(&"lesson000000000000000000000000000a"),
             "{ids:?}"
         );
+        let gone = svc
+            .store()
+            .get("w", "lesson000000000000000000000000000a")
+            .unwrap()
+            .unwrap();
+        assert_eq!(gone["forgotten"], json!("neglect"), "{gone:?}");
+        assert_eq!(gone["review"]["neglected"], json!(2), "{gone:?}");
+        assert!(gone.get("text").is_none(), "{gone:?}");
         let b = live
             .iter()
             .find(|a| {
@@ -3439,6 +5119,377 @@ mod tests {
         assert_eq!(svc.status(None, &panel).unwrap()["live_cap"], json!(3));
     }
 
+    /// A claim is indexed while its window is open. Once `valid_to` passes,
+    /// the same words are a new live claim, and the cap does not count the
+    /// closed one. Counting it would forget the standing lesson.
+    #[test]
+    fn an_expired_claim_is_stored_again_and_left_out_of_the_cap() {
+        // Open for one second, so the test can store the claim and then
+        // wait until the window has passed. `clock::shift` moves by whole
+        // seconds. The bound is that window plus one more second, in the
+        // millisecond unit `parse_millis` returns. A remaining wait past
+        // the bound is not the window this test opened, and the test fails
+        // instead of sleeping.
+        const OPEN_S: i64 = 1;
+        const MILLIS_PER_SEC: i64 = 1000;
+        let (_dir, svc) = service();
+        // Two live claims fill the cap: the standing lesson, and the claim
+        // that replaces the one whose window has closed. The expired claim
+        // is not one of them. Counting it makes the pack one over, and the
+        // cap forgets the standing lesson, which is the least retrievable.
+        let svc = svc.with_live_cap(2);
+        let text = "The fuse rating holds only until the window closes.";
+        let standing_id = "standing000000000000000000000001";
+        let mut standing = atom("A standing lesson was written long ago and never recalled.");
+        standing.insert("id".into(), json!(standing_id));
+        standing.insert("kind".into(), json!("lesson"));
+        // Reviewed at the start of 2025, at the default stability of one
+        // day. Long after that review this is the least retrievable
+        // lesson, so the cap forgets it first if the expired claim is
+        // still counted.
+        let reviewed = "2025-01-01T00:00:00.000Z";
+        standing.insert("ts".into(), json!(reviewed));
+        standing.insert(
+            "review".into(),
+            json!({"last": reviewed, "stability": record::DEFAULT_STABILITY}),
+        );
+        standing.insert("tombstone".into(), json!(false));
+        svc.store().upsert(&standing).unwrap();
+
+        let until = clock::shift(&clock::utcnow(), OPEN_S).expect("valid_to");
+        let mut expiring = atom(text);
+        expiring.insert("kind".into(), json!("lesson"));
+        expiring.insert("valid_to".into(), json!(until));
+        let first = svc.add(expiring).unwrap();
+        assert!(first.get("forgot").is_none(), "{first:?}");
+        let first_id = first["id"].as_str().unwrap().to_string();
+        let due = first["due_at"].as_str().unwrap();
+        assert!(
+            due > until.as_str(),
+            "a due claim stays indexed after valid_to: due {due}, until {until}"
+        );
+        let left_ms =
+            clock::parse_millis(&until).unwrap() - clock::parse_millis(&clock::utcnow()).unwrap();
+        assert!(left_ms > 0, "the window closed while the claim was stored");
+        // `valid_to` is exclusive, so the wait runs one millisecond past it.
+        let past_end_ms = left_ms + 1;
+        let bound_ms = (OPEN_S + 1) * MILLIS_PER_SEC;
+        assert!(
+            past_end_ms <= bound_ms,
+            "remaining wait {past_end_ms} ms is not the one-second window"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(past_end_ms as u64));
+        assert!(
+            clock::utcnow().as_str() >= until.as_str(),
+            "still inside the window"
+        );
+        let closed = svc.store().get("w", &first_id).unwrap().unwrap();
+        assert!(
+            !record::is_live(&closed, &clock::utcnow()),
+            "the wait did not pass valid_to: {closed:?}"
+        );
+
+        let mut again_atom = atom(text);
+        again_atom.insert("kind".into(), json!("lesson"));
+        let again = svc.add(again_atom).unwrap();
+        assert_ne!(
+            again["id"].as_str().unwrap(),
+            first_id.as_str(),
+            "the expired claim was returned as the live copy: {again:?}"
+        );
+        assert!(
+            again.get("forgot").is_none(),
+            "the cap counted the expired claim: {again:?}"
+        );
+        assert!(
+            record::is_live(&again, &clock::utcnow()),
+            "the new claim is not live: {again:?}"
+        );
+        let kept = svc.store().get("w", standing_id).unwrap().unwrap();
+        assert_eq!(kept["tombstone"], json!(false), "{kept:?}");
+        assert!(
+            kept.get("forgotten").is_none(),
+            "the cap forgot the standing lesson: {kept:?}"
+        );
+        let expired = svc.store().get("w", &first_id).unwrap().unwrap();
+        assert!(
+            expired.get("forgotten").is_none(),
+            "the cap tombstoned the expired claim: {expired:?}"
+        );
+        let copies: Vec<_> = svc
+            .store()
+            .scan(Some("w"))
+            .unwrap()
+            .into_iter()
+            .filter(|peer| peer.get("text").and_then(Value::as_str) == Some(text))
+            .collect();
+        assert_eq!(copies.len(), 2, "the repeat was not stored: {copies:?}");
+        let live_copies = copies
+            .iter()
+            .filter(|peer| record::is_live(peer, &clock::utcnow()))
+            .count();
+        assert_eq!(live_copies, 1, "{copies:?}");
+        let panel = packset_core::Panel::default();
+        let status = svc.status(Some("w"), &panel).unwrap();
+        assert_eq!(status["live"], json!(2), "{status}");
+        assert_eq!(status["expired"], json!(1), "{status}");
+        assert_eq!(status["tombstone"], json!(0), "{status}");
+    }
+
+    /// Writes while the window is open keep the claim. Once `valid_to` has
+    /// passed, the same words are stored again.
+    #[test]
+    fn a_claim_is_kept_until_its_window_closes_and_then_stored_again() {
+        // The same one-second window as the cap test above. `clock::shift`
+        // moves by whole seconds, and the bound is that window plus one
+        // more second, in the millisecond unit `parse_millis` returns.
+        const OPEN_S: i64 = 1;
+        const MILLIS_PER_SEC: i64 = 1000;
+        let (_dir, svc) = service();
+        let text = "The same words come back once the window has closed.";
+        let until = clock::shift(&clock::utcnow(), OPEN_S).expect("valid_to");
+        let mut expiring = atom(text);
+        expiring.insert("valid_to".into(), json!(until));
+        let first = svc.add(expiring).unwrap();
+        let first_id = first["id"].as_str().unwrap().to_string();
+        let due = first["due_at"].as_str().unwrap();
+        assert!(
+            due > until.as_str(),
+            "a due claim stays indexed after valid_to: due {due}, until {until}"
+        );
+
+        let other = svc
+            .add(atom("A second claim is written while the window is open."))
+            .unwrap();
+        let other_id = other["id"].as_str().unwrap().to_string();
+        let early = svc.add(atom(text)).unwrap();
+        assert_eq!(
+            early["id"].as_str().unwrap(),
+            first_id.as_str(),
+            "the open window was treated as closed: {early:?}"
+        );
+
+        let left_ms =
+            clock::parse_millis(&until).unwrap() - clock::parse_millis(&clock::utcnow()).unwrap();
+        assert!(left_ms > 0, "the window closed while the claim was stored");
+        let past_end_ms = left_ms + 1;
+        let bound_ms = (OPEN_S + 1) * MILLIS_PER_SEC;
+        assert!(
+            past_end_ms <= bound_ms,
+            "remaining wait {past_end_ms} ms is not the one-second window"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(past_end_ms as u64));
+        assert!(
+            clock::utcnow().as_str() >= until.as_str(),
+            "still inside the window"
+        );
+
+        let again = svc.add(atom(text)).unwrap();
+        assert_ne!(
+            again["id"].as_str().unwrap(),
+            first_id.as_str(),
+            "the expired claim was returned as the live copy: {again:?}"
+        );
+        assert!(
+            record::is_live(&again, &clock::utcnow()),
+            "the new claim is not live: {again:?}"
+        );
+        let kept = svc.store().get("w", &other_id).unwrap().unwrap();
+        assert!(
+            record::is_live(&kept, &clock::utcnow()),
+            "the other claim left with the expired one: {kept:?}"
+        );
+        let copies: Vec<_> = svc
+            .store()
+            .scan(Some("w"))
+            .unwrap()
+            .into_iter()
+            .filter(|peer| peer.get("text").and_then(Value::as_str) == Some(text))
+            .collect();
+        assert_eq!(copies.len(), 2, "the repeat was not stored: {copies:?}");
+        let live_copies = copies
+            .iter()
+            .filter(|peer| record::is_live(peer, &clock::utcnow()))
+            .count();
+        assert_eq!(live_copies, 1, "{copies:?}");
+    }
+
+    /// A lesson a seat wrote a year ago and nobody asked for since, with a
+    /// vector shaped like the encoder's: as many components as
+    /// bge-small-en-v1.5, its default, writes, each about a unit vector's
+    /// share.
+    fn neglected_lesson(n: usize) -> Record {
+        const DIM: usize = 384;
+        let mut row = atom(&format!(
+            "Quorum lesson {n} was written once and never recalled."
+        ));
+        row.insert("id".into(), json!(format!("neglected{n:04}")));
+        row.insert("kind".into(), json!("lesson"));
+        row.insert("origin".into(), json!("agent-derived"));
+        row.insert(
+            "source".into(),
+            json!({"via": "ljos", "seat": "worker", "basis": "agent"}),
+        );
+        row.insert("entities".into(), json!(["seat:worker"]));
+        row.insert("ts".into(), json!("2025-01-01T00:00:00.000Z"));
+        row.insert(
+            "review".into(),
+            json!({"last": "2025-01-01T00:00:00.000Z", "stability": 1.0}),
+        );
+        let vector: Vec<f64> = (0..DIM)
+            .map(|j| ((n * DIM + j) as f64).sin() / (DIM as f64).sqrt())
+            .collect();
+        row.insert("embedding".into(), json!(vector));
+        row.insert("tombstone".into(), json!(false));
+        row
+    }
+
+    /// The live cap forgets a thousand lessons in one write. The store gives
+    /// back at least their vectors' bytes, search stops finding them, and
+    /// each stays a tombstone that status counts, that keeps who wrote it,
+    /// when, and why it went, and whose id stays retired.
+    #[test]
+    fn forgetting_a_thousand_claims_gives_back_their_vectors() {
+        const FORGET: usize = 1000;
+        let (_dir, svc) = service();
+        let svc = svc.with_live_cap(1);
+        let rows: Vec<Record> = (0..FORGET).map(neglected_lesson).collect();
+        svc.store().upsert_many(&rows).unwrap();
+        let stored_bytes = || -> usize {
+            svc.store()
+                .scan(None)
+                .unwrap()
+                .iter()
+                .map(|r| serde_json::to_vec(r).unwrap().len())
+                .sum()
+        };
+        let vector_bytes: usize = rows
+            .iter()
+            .map(|r| serde_json::to_vec(&r["embedding"]).unwrap().len())
+            .sum();
+        let panel = packset_core::Panel::default();
+        let found = |svc: &Service| -> usize {
+            svc.search("w", "quorum lesson", 20, None, &panel, None, false, None)
+                .unwrap()["hits"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .filter(|h| {
+                    h["id"]
+                        .as_str()
+                        .is_some_and(|id| id.starts_with("neglected"))
+                })
+                .count()
+        };
+        assert!(
+            found(&svc) > 0,
+            "the query finds the lessons while they live"
+        );
+        let before = stored_bytes();
+
+        let mut fresh = atom("A fresh note pushes the pack over its cap of one.");
+        fresh.insert("kind".into(), json!("lesson"));
+        let written = svc.add(fresh).unwrap();
+        assert_eq!(written["forgot"], json!(FORGET), "{written:?}");
+
+        let after = stored_bytes();
+        assert!(
+            before.saturating_sub(after) >= vector_bytes,
+            "{before} bytes before, {after} after, {vector_bytes} of them vectors"
+        );
+        assert_eq!(found(&svc), 0, "search returned a forgotten lesson");
+        let status = svc.status(Some("w"), &panel).unwrap();
+        assert_eq!(status["tombstone"], json!(FORGET), "{status}");
+        assert_eq!(
+            status["forgotten_by_reason"]["the live cap"],
+            json!(FORGET),
+            "{status}"
+        );
+        for row in &rows {
+            let id = row["id"].as_str().unwrap();
+            let tomb = svc.store().get("w", id).unwrap().unwrap();
+            assert_eq!(tomb["tombstone"], json!(true), "{tomb:?}");
+            assert_eq!(tomb["forgotten"], json!("the live cap"), "{tomb:?}");
+            for kept in ["id", "kind", "origin", "source", "entities", "review", "ts"] {
+                assert_eq!(tomb.get(kept), row.get(kept), "{kept} moved: {tomb:?}");
+            }
+            for gone in ["text", "embedding"] {
+                assert!(tomb.get(gone).is_none(), "{gone} stayed: {tomb:?}");
+            }
+        }
+        let again = svc.add(rows[0].clone()).unwrap();
+        assert_ne!(again["id"], rows[0]["id"]);
+        let id = rows[0]["id"].as_str().unwrap();
+        let tomb = svc.store().get("w", id).unwrap().unwrap();
+        assert_eq!(tomb["tombstone"], json!(true), "{tomb:?}");
+        assert!(tomb.get("text").is_none(), "{tomb:?}");
+    }
+
+    /// The first ask for a workspace's rules after the writer opens reads the
+    /// store, as `/v1/atoms?kind=rule` does. A thousand tombstones beside the
+    /// rules are passed by in the index, and not one is parsed.
+    #[test]
+    fn a_cold_rule_lookup_reads_no_tombstone() {
+        let dir = tempfile::tempdir().unwrap();
+        let rules: Vec<Record> = ["git push *", "rm -rf *", "curl * | sh"]
+            .iter()
+            .enumerate()
+            .map(|(n, pattern)| {
+                let mut row = atom(&format!("Ask before the command {pattern} runs."));
+                row.insert("id".into(), json!(format!("rule{n}")));
+                row.insert("kind".into(), json!("rule"));
+                row.insert("pattern".into(), json!(pattern));
+                row.insert("verdict".into(), json!("ask"));
+                row.insert("tombstone".into(), json!(false));
+                row
+            })
+            .collect();
+        {
+            let svc = Service::open(Home::new(dir.path()))
+                .unwrap()
+                .with_live_cap(rules.len() + 1);
+            svc.store().upsert_many(&rules).unwrap();
+            let lessons: Vec<Record> = (0..1000).map(neglected_lesson).collect();
+            svc.store().upsert_many(&lessons).unwrap();
+            let mut fresh = atom("A fresh note pushes the pack over its cap.");
+            fresh.insert("kind".into(), json!("lesson"));
+            assert_eq!(svc.add(fresh).unwrap()["forgot"], json!(1000));
+        }
+        let svc = Service::open(Home::new(dir.path())).unwrap();
+        let found: Vec<String> = svc
+            .store()
+            .live_versioned("w")
+            .unwrap()
+            .atoms
+            .iter()
+            .filter(|a| a.get("kind").and_then(Value::as_str) == Some("rule"))
+            .filter_map(|a| a.get("id").and_then(Value::as_str).map(str::to_string))
+            .collect();
+        assert_eq!(found, vec!["rule0", "rule1", "rule2"]);
+        assert_eq!(
+            svc.store().tombstones_read(),
+            0,
+            "a cold read parsed a tombstone"
+        );
+    }
+
+    /// A retraction keeps its words beside the deed that withdrew them. The
+    /// vector goes: nothing scores a tombstone.
+    #[test]
+    fn a_retraction_keeps_its_words_and_drops_its_vector() {
+        let (_dir, svc) = service();
+        let row = neglected_lesson(7);
+        let id = row["id"].as_str().unwrap();
+        svc.store().upsert(&row).unwrap();
+        svc.delete_atom("w", id, Some("deed-patch-overlay"))
+            .unwrap();
+        let tomb = svc.store().get("w", id).unwrap().unwrap();
+        assert_eq!(tomb["tombstone"], json!(true), "{tomb:?}");
+        assert_eq!(tomb["retracted_by"], json!("deed-patch-overlay"));
+        assert_eq!(tomb["text"], row["text"]);
+        assert!(tomb.get("embedding").is_none(), "{tomb:?}");
+    }
+
     #[test]
     fn consolidate_closes_what_arrival_never_saw_and_reports_first() {
         let (_dir, svc) = service();
@@ -3518,94 +5569,120 @@ mod tests {
         assert_eq!(record::origin_of(&got), "unknown");
     }
 
-    /// The variable is off unless set.
-    /// Off, the lesson is stored and keeps its origin.
-    /// On, it waits as a proposal and search does not see it until accept.
+    /// The line a seat sees when the retired hold variable is set, and the
+    /// values that print nothing.
     #[test]
-    fn hold_is_opt_in_and_the_default_stores() {
-        let lesson = || {
-            let mut lesson = atom("The fuse is CombMNZ.");
-            lesson.insert("kind".into(), json!("lesson"));
-            lesson.insert("origin".into(), json!("agent-derived"));
-            lesson
-        };
-        let (_dir, open) = service();
-        let open = open.with_hold_agent_writes(false);
-        let stored = open.add(lesson()).unwrap();
-        assert_eq!(stored["origin"], json!("agent-derived"));
-        assert_eq!(open.store.live("w").unwrap().len(), 1);
-        assert!(crate::proposals::list_open(&open.home, "w").is_empty());
-
-        let (_dir, held) = holding_service();
-        let err = held.add(lesson()).unwrap_err();
-        assert!(err.to_string().contains("held as proposal"), "{err}");
-        assert!(err.to_string().contains("agent-derived"), "{err}");
-        assert!(held.store.live("w").unwrap().is_empty());
-        let proposals = crate::proposals::list_open(&held.home, "w");
-        assert_eq!(proposals.len(), 1);
-        let id = proposals[0]["id"].as_str().unwrap();
-        assert!(err.to_string().contains(id), "{err}");
-        let accepted = held.accept("w", id).unwrap();
-        assert_eq!(accepted["origin"], json!("user-declared"));
-        assert_eq!(held.store.live("w").unwrap().len(), 1);
+    fn a_set_hold_variable_is_one_ignored_start_line() {
+        let line = ignored_hold_notice(Some("1")).unwrap();
+        assert_eq!(
+            line,
+            "packsetd: PACKSET_HOLD_AGENT_WRITES is set and ignored; agent and hook writes are stored at once"
+        );
+        assert_eq!(ignored_hold_notice(Some(" true ")), Some(line));
+        assert_eq!(ignored_hold_notice(Some("yes")), Some(line));
+        assert_eq!(ignored_hold_notice(Some("0")), Some(line));
+        assert!(ignored_hold_notice(Some("  ")).is_none());
+        assert!(ignored_hold_notice(Some("")).is_none());
+        assert!(ignored_hold_notice(None).is_none());
     }
 
-    /// A holding writer keeps the lesson out of search.
-    /// A row already in the store can still be raised; the floor keeps the lower origin and `warnings` names the rise.
+    /// `POST /v1/atoms` answers 200 with the record `add` returns.
+    /// `GET /v1/proposals` is this list, and the post does not add to it.
+    /// Search is the same read a seat runs after the write.
     #[test]
-    fn a_held_lesson_stays_out_and_a_rise_is_labeled() {
-        let (_dir, svc) = holding_service();
+    fn an_agent_write_is_stored_and_found_when_the_old_hold_is_set() {
+        if std::env::var_os("PACKSET_HOLD_CHILD").is_none() {
+            let output = std::process::Command::new(std::env::current_exe().expect("test exe"))
+                .env("PACKSET_HOLD_AGENT_WRITES", "1")
+                .env("PACKSET_HOLD_CHILD", "1")
+                .args([
+                    "--exact",
+                    "service::tests::an_agent_write_is_stored_and_found_when_the_old_hold_is_set",
+                    "--test-threads=1",
+                    "--nocapture",
+                ])
+                .output()
+                .expect("hold child");
+            let out = String::from_utf8_lossy(&output.stdout);
+            let err = String::from_utf8_lossy(&output.stderr);
+            assert!(output.status.success(), "{out}{err}");
+            assert!(out.contains("1 passed"), "{out}{err}");
+            let line = "packsetd: PACKSET_HOLD_AGENT_WRITES is set and ignored; agent and hook writes are stored at once";
+            assert_eq!(err.matches(line).count(), 1, "{err}");
+            return;
+        }
+        let (_dir, svc) = service();
+        assert!(svc.proposals("w").is_empty());
+        let mut lesson = atom("The fuse is CombMNZ for this seat.");
+        lesson.insert("kind".into(), json!("lesson"));
+        lesson.insert("origin".into(), json!("agent-derived"));
+        let stored = svc.add(lesson).unwrap();
+        assert_eq!(stored["origin"], json!("agent-derived"));
+        assert_eq!(stored["text"], json!("The fuse is CombMNZ for this seat."));
+        let mut caught = atom("A correction the hook caught in the cue.");
+        caught.insert("kind".into(), json!("preference"));
+        caught.insert("hook".into(), json!(true));
+        let hooked = svc.add(caught).unwrap();
+        assert_eq!(hooked["hook"], json!(true));
+        assert!(svc.proposals("w").is_empty());
+        let panel = packset_core::Panel::default();
+        let found = svc
+            .search("w", "fuse CombMNZ", 8, None, &panel, None, false, None)
+            .unwrap();
+        assert!(
+            found["hits"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|hit| hit["id"] == stored["id"]),
+            "{found}"
+        );
+        let found = svc
+            .search("w", "correction hook", 8, None, &panel, None, false, None)
+            .unwrap();
+        assert!(
+            found["hits"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|hit| hit["id"] == hooked["id"]),
+            "{found}"
+        );
+    }
+
+    #[test]
+    fn an_agent_derived_lesson_cannot_reach_user_declared_without_accept() {
+        let (_dir, svc) = service();
         let mut lesson = atom("The fuse is CombMNZ.");
         lesson.insert("kind".into(), json!("lesson"));
         lesson.insert("origin".into(), json!("agent-derived"));
-        let err = svc.add(lesson).unwrap_err();
-        assert!(err.to_string().contains("held as proposal"), "{err}");
-        assert!(svc.store.live("w").unwrap().is_empty());
-        let open = crate::proposals::list_open(&svc.home, "w");
-        assert_eq!(open.len(), 1);
-        assert_eq!(open[0]["origin"], json!("agent-derived"));
-        assert!(
-            err.to_string().contains(open[0]["id"].as_str().unwrap()),
-            "{err}"
-        );
-
-        let id = "b".repeat(32);
-        let mut raw = atom("The fuse is CombMNZ again.");
-        raw.insert("kind".into(), json!("lesson"));
-        raw.insert("id".into(), json!(id));
-        raw.insert("origin".into(), json!("agent-derived"));
-        raw.insert("tombstone".into(), json!(false));
-        svc.store.upsert(&raw).unwrap();
+        let stored = svc.add(lesson).unwrap();
+        assert_eq!(stored["origin"], json!("agent-derived"));
+        assert_eq!(svc.store.live("w").unwrap().len(), 1);
+        assert!(svc.proposals("w").is_empty());
+        let id = stored["id"].as_str().unwrap();
         let mut fields = serde_json::Map::new();
         fields.insert("origin".into(), json!("user-declared"));
-        let raised = svc.update("w", &id, &fields).unwrap();
-        assert_eq!(raised["origin"], json!("user-declared"));
+        fields.insert("text".into(), json!("The fuse is CombMNZ again, kept."));
+        let updated = svc.update("w", id, &fields).unwrap();
+        assert_eq!(updated["origin"], json!("agent-derived"));
+        assert_eq!(updated["text"], json!("The fuse is CombMNZ again, kept."));
         assert!(
-            warning_lines(&raised).contains("raised origin"),
-            "{raised:?}"
+            updated["warning"].as_str().unwrap().contains("accept"),
+            "{updated:?}"
         );
-        assert_eq!(
-            raised[record::PROVENANCE_FLOOR]["origin"],
-            json!("agent-derived")
-        );
-
-        let accepted = svc.accept("w", open[0]["id"].as_str().unwrap()).unwrap();
-        assert_eq!(accepted["origin"], json!("user-declared"));
-        assert!(svc
-            .store
-            .live("w")
-            .unwrap()
-            .iter()
-            .any(|atom| atom.get("id") == accepted.get("id")));
+        let still = svc.store.get("w", id).unwrap().unwrap();
+        assert_eq!(still["origin"], json!("agent-derived"));
+        assert_eq!(still["text"], json!("The fuse is CombMNZ again, kept."));
+        assert!(still.get("warning").is_none(), "{still:?}");
     }
 
-    /// Null and `""` are the origin validate defaults to user-declared.
-    /// The update is stored, the floor keeps the lower origin, and `warnings` names the rise.
-    /// A non-string origin is still unknown.
+    /// Null, `""` and a non-string are the origin validate would default.
+    /// That default is user-declared, which an agent lesson reaches only
+    /// through accept. The stored origin and basis stay where they were.
     #[test]
-    fn a_blank_origin_is_stored_as_the_default_and_labeled() {
+    fn a_blank_origin_cannot_launder_an_agent_lesson() {
         let (_dir, svc) = service();
-        let svc = svc.with_hold_agent_writes(false);
         let id = "lessonid0000000000000000000002";
         let mut lesson = atom("The fuse is CombMNZ for this seat.");
         lesson.insert("id".into(), json!(id));
@@ -3614,52 +5691,43 @@ mod tests {
         lesson.insert("source".into(), json!({"basis": "agent", "via": "ljos"}));
         svc.add(lesson).unwrap();
 
-        for origin in [Value::Null, json!("")] {
-            let mut back = Map::new();
-            back.insert("origin".into(), json!("agent-derived"));
-            back.insert("source".into(), json!({"basis": "agent", "via": "ljos"}));
-            svc.update("w", id, &back).unwrap();
+        for origin in [
+            Value::Null,
+            json!(""),
+            json!(1),
+            json!(false),
+            json!({"to": "user-declared"}),
+        ] {
             let mut fields = Map::new();
             fields.insert("origin".into(), origin);
             fields.insert("source".into(), json!({"basis": "person", "via": "ljos"}));
-            let stored = svc.update("w", id, &fields).unwrap();
-            assert_eq!(stored["origin"], json!("user-declared"), "{stored:?}");
-            assert_eq!(stored["source"]["basis"], json!("person"));
-            let lines = warning_lines(&stored);
-            assert!(lines.contains("raised origin"), "{lines}");
-            assert!(lines.contains("raised source.basis"), "{lines}");
-            assert_eq!(
-                stored[record::PROVENANCE_FLOOR]["origin"],
-                json!("agent-derived")
-            );
-            assert_eq!(stored[record::PROVENANCE_FLOOR]["basis"], json!("agent"));
-        }
-
-        for origin in [json!(1), json!(false), json!({"to": "user-declared"})] {
-            let mut back = Map::new();
-            back.insert("origin".into(), json!("agent-derived"));
-            back.insert("source".into(), json!({"basis": "agent", "via": "ljos"}));
-            svc.update("w", id, &back).unwrap();
-            let mut fields = Map::new();
-            fields.insert("origin".into(), origin);
             let err = svc.update("w", id, &fields).unwrap_err();
             assert!(err.to_string().contains("unknown atom origin"), "{err}");
             let got = svc.store.get("w", id).unwrap().unwrap();
             assert_eq!(got["origin"], json!("agent-derived"), "{got:?}");
+            assert_eq!(got["source"]["basis"], json!("agent"), "{got:?}");
         }
 
         let mut fields = Map::new();
         fields.insert("origin".into(), json!("user-declared"));
-        let raised = svc.update("w", id, &fields).unwrap();
-        assert_eq!(raised["origin"], json!("user-declared"));
-        assert!(
-            warning_lines(&raised).contains("raised origin"),
-            "{raised:?}"
+        fields.insert(
+            "text".into(),
+            json!("The fuse is CombMNZ for this seat now."),
         );
+        let updated = svc.update("w", id, &fields).unwrap();
+        assert_eq!(updated["origin"], json!("agent-derived"));
         assert_eq!(
-            raised[record::PROVENANCE_FLOOR]["origin"],
-            json!("agent-derived")
+            updated["text"],
+            json!("The fuse is CombMNZ for this seat now.")
         );
+        assert!(
+            updated["warning"].as_str().unwrap().contains("accept"),
+            "{updated:?}"
+        );
+        let got = svc.store.get("w", id).unwrap().unwrap();
+        assert_eq!(got["origin"], json!("agent-derived"));
+        assert_eq!(got["text"], updated["text"]);
+        assert!(got.get("warning").is_none(), "{got:?}");
 
         let mut fields = Map::new();
         fields.insert("origin".into(), json!("tool-echo"));
@@ -3667,22 +5735,21 @@ mod tests {
         assert_eq!(stored["origin"], json!("tool-echo"));
         let mut fields = Map::new();
         fields.insert("origin".into(), Value::Null);
-        let again = svc.update("w", id, &fields).unwrap();
-        assert_eq!(again["origin"], json!("user-declared"));
-        assert!(warning_lines(&again).contains("raised origin"), "{again:?}");
+        let err = svc.update("w", id, &fields).unwrap_err();
+        assert!(err.to_string().contains("unknown atom origin"), "{err}");
         assert_eq!(
-            again[record::PROVENANCE_FLOOR]["origin"],
-            json!("agent-derived")
+            svc.store.get("w", id).unwrap().unwrap()["origin"],
+            json!("tool-echo")
         );
     }
 
-    /// Basis `person` on top of `agent` is stored.
-    /// The floor keeps the lower basis and `warnings` names the rise.
-    /// A missing basis is not a person's, and a basis that stays below person may change.
+    /// Basis `person` on top of `agent` is the same rise as the origin.
+    /// A missing basis is not a person's either, so a record that never
+    /// had one is not stamped by an update. A basis that stays below
+    /// person may change.
     #[test]
-    fn an_update_that_raises_basis_is_stored_and_labeled() {
+    fn an_update_cannot_raise_basis_to_person() {
         let (_dir, svc) = service();
-        let svc = svc.with_hold_agent_writes(false);
         let id = "lessonid000000000000000000000003";
         let text = "The fuse is CombMNZ for this seat.";
         let mut lesson = atom(text);
@@ -3692,18 +5759,23 @@ mod tests {
         lesson.insert("source".into(), json!({"basis": "agent", "via": "ljos"}));
         svc.add(lesson).unwrap();
 
+        let revised = "The fuse is CombMNZ on this seat.";
         let mut fields = Map::new();
         fields.insert("source".into(), json!({"basis": " Person ", "via": "ljos"}));
-        fields.insert("text".into(), json!("The fuse is CombMNZ on this seat."));
-        let got = svc.update("w", id, &fields).unwrap();
-        assert_eq!(got["source"]["basis"], json!(" Person "));
-        assert_eq!(got["text"], json!("The fuse is CombMNZ on this seat."));
-        assert_eq!(got["origin"], json!("user-declared"));
-        assert!(
-            warning_lines(&got).contains("raised source.basis"),
-            "{got:?}"
+        fields.insert("text".into(), json!(revised));
+        let updated = svc.update("w", id, &fields).unwrap();
+        assert_eq!(
+            updated["warning"],
+            json!("an update cannot raise source.basis from agent to person")
         );
-        assert_eq!(got[record::PROVENANCE_FLOOR]["basis"], json!("agent"));
+        assert_eq!(updated["text"], json!(revised));
+        assert_eq!(updated["source"]["basis"], json!("agent"));
+        assert_eq!(updated["source"]["via"], json!("ljos"));
+        let got = svc.store.get("w", id).unwrap().unwrap();
+        assert_eq!(got["source"]["basis"], json!("agent"), "{got:?}");
+        assert_eq!(got["text"], json!(revised));
+        assert_eq!(got["origin"], json!("user-declared"));
+        assert!(got.get("warning").is_none(), "{got:?}");
 
         let mut legacy = atom("Prefer ripgrep when the tree is large.");
         legacy.insert("kind".into(), json!("preference"));
@@ -3725,14 +5797,17 @@ mod tests {
                 "basis": "person"
             }),
         );
-        let kept = svc.update("w", legacy_id, &fields).unwrap();
-        assert_eq!(kept["source"]["basis"], json!("person"), "{kept:?}");
-        assert_eq!(kept["origin"], json!("user-declared"));
-        assert!(
-            warning_lines(&kept).contains("raised source.basis"),
-            "{kept:?}"
+        let updated = svc.update("w", legacy_id, &fields).unwrap();
+        assert_eq!(
+            updated["warning"],
+            json!("an update cannot raise source.basis from none to person")
         );
-        assert!(kept[record::PROVENANCE_FLOOR]["basis"].is_null());
+        assert!(updated["source"].get("basis").is_none(), "{updated:?}");
+        assert_eq!(updated["source"]["seat"], json!("seat"));
+        let kept = svc.store.get("w", legacy_id).unwrap().unwrap();
+        assert!(kept["source"].get("basis").is_none(), "{kept:?}");
+        assert_eq!(kept["origin"], json!("user-declared"));
+        assert!(kept.get("warning").is_none(), "{kept:?}");
 
         let mut down = Map::new();
         down.insert("source".into(), json!({"basis": "agent", "via": "ljos"}));
@@ -3741,12 +5816,11 @@ mod tests {
     }
 
     /// The order, not a list of pairs: user-declared sits above every
-    /// other origin.
-    /// A lesson moved up from another origin is stored, and the floor keeps the lower one.
+    /// other origin. A lesson moved sideways to another origin cannot
+    /// climb from there.
     #[test]
-    fn an_origin_climb_is_stored_and_the_floor_stays() {
+    fn an_origin_cannot_climb_through_another_origin() {
         let (_dir, svc) = service();
-        let svc = svc.with_hold_agent_writes(false);
         let id = "lessonid000000000000000000000004";
         let mut lesson = atom("The fuse is CombMNZ for this seat.");
         lesson.insert("id".into(), json!(id));
@@ -3759,28 +5833,31 @@ mod tests {
             fields.insert("origin".into(), json!(step));
             let moved = svc.update("w", id, &fields).unwrap();
             assert_eq!(moved["origin"], json!(step));
+            assert!(moved.get("warning").is_none(), "{moved:?}");
+            let kept = format!("The origin stayed {step} for this seat.");
             let mut fields = Map::new();
             fields.insert("origin".into(), json!("user-declared"));
-            let raised = svc.update("w", id, &fields).unwrap();
-            assert_eq!(raised["origin"], json!("user-declared"));
+            fields.insert("text".into(), json!(kept));
+            let updated = svc.update("w", id, &fields).unwrap();
+            assert_eq!(updated["origin"], json!(step));
+            assert_eq!(updated["text"], json!(kept));
             assert!(
-                warning_lines(&raised).contains("raised origin"),
-                "{step}: {raised:?}"
+                updated["warning"].as_str().unwrap().contains("accept"),
+                "{updated:?}"
             );
-            assert_ne!(
-                raised[record::PROVENANCE_FLOOR]["origin"],
-                json!("user-declared")
-            );
+            let got = svc.store.get("w", id).unwrap().unwrap();
+            assert_eq!(got["origin"], json!(step), "{got:?}");
+            assert_eq!(got["text"], json!(kept));
+            assert!(got.get("warning").is_none(), "{got:?}");
         }
     }
 
     /// A `source` that hides the basis under another key, or replaces the
-    /// object whole, leaves no person basis.
-    /// The next update may stamp one, and the floor keeps the lower basis.
+    /// object whole, leaves no person basis. The next update is stored,
+    /// and it still cannot stamp one back.
     #[test]
-    fn a_basis_climb_back_is_stored_and_the_floor_stays() {
+    fn a_basis_cannot_climb_back_through_a_nested_or_missing_one() {
         let (_dir, svc) = service();
-        let svc = svc.with_hold_agent_writes(false);
         let id = "lessonid000000000000000000000005";
         let mut lesson = atom("The fuse is CombMNZ for this seat.");
         lesson.insert("id".into(), json!(id));
@@ -3800,13 +5877,17 @@ mod tests {
             svc.update("w", id, &fields).unwrap();
             let mut fields = Map::new();
             fields.insert("source".into(), json!({"basis": "person", "via": "ljos"}));
-            let raised = svc.update("w", id, &fields).unwrap();
-            assert_eq!(raised["source"]["basis"], json!("person"), "{hidden}");
+            let updated = svc.update("w", id, &fields).unwrap();
             assert!(
-                warning_lines(&raised).contains("raised source.basis"),
-                "{hidden}: {raised:?}"
+                updated["warning"].as_str().unwrap().contains("basis"),
+                "{updated:?}"
             );
-            assert_ne!(raised[record::PROVENANCE_FLOOR]["basis"], json!("person"));
+            assert!(updated["source"].get("basis").is_none(), "{updated:?}");
+            assert_eq!(updated["source"]["via"], json!("ljos"));
+            let got = svc.store.get("w", id).unwrap().unwrap();
+            assert!(got["source"].get("basis").is_none(), "{got:?}");
+            assert_eq!(got["source"]["via"], json!("ljos"));
+            assert!(got.get("warning").is_none(), "{got:?}");
         }
     }
 
@@ -3836,29 +5917,40 @@ mod tests {
         let floor = json!({"origin": "agent-derived", "basis": "agent"});
         assert_eq!(lowered[record::PROVENANCE_FLOOR], floor);
 
-        for (key, up) in [
-            ("origin", json!("user-declared")),
-            ("source", json!({"basis": "person", "via": "ljos"})),
+        for (key, up, text) in [
+            (
+                "origin",
+                json!("user-declared"),
+                "Prefer ripgrep when the tree is huge.",
+            ),
+            (
+                "source",
+                json!({"basis": "person", "via": "ljos"}),
+                "Prefer ripgrep when the tree is vast.",
+            ),
         ] {
             let mut fields = Map::new();
             fields.insert(key.into(), up);
+            fields.insert("text".into(), json!(text));
             fields.insert(
                 record::PROVENANCE_FLOOR.into(),
                 json!({"origin": "user-declared", "basis": "person"}),
             );
-            let raised = svc.update("w", id, &fields).unwrap();
-            assert!(warning_lines(&raised).contains(key), "{key}: {raised:?}");
-            assert_eq!(
-                raised[record::PROVENANCE_FLOOR],
-                floor,
-                "a forged floor does not stick"
+            let updated = svc.update("w", id, &fields).unwrap();
+            assert!(
+                updated["warning"].as_str().unwrap().contains(key),
+                "{updated:?}"
             );
-            let mut down = Map::new();
-            down.insert("origin".into(), json!("agent-derived"));
-            down.insert("source".into(), json!({"basis": "agent", "via": "ljos"}));
-            let restored = svc.update("w", id, &down).unwrap();
-            assert_eq!(restored["origin"], json!("agent-derived"));
-            assert_eq!(restored[record::PROVENANCE_FLOOR], floor);
+            assert_eq!(updated["text"], json!(text));
+            assert_eq!(updated["origin"], json!("agent-derived"));
+            assert_eq!(updated["source"]["basis"], json!("agent"));
+            assert_eq!(updated[record::PROVENANCE_FLOOR], floor);
+            let got = svc.store.get("w", id).unwrap().unwrap();
+            assert_eq!(got["text"], json!(text));
+            assert_eq!(got["origin"], json!("agent-derived"));
+            assert_eq!(got["source"]["basis"], json!("agent"));
+            assert_eq!(got[record::PROVENANCE_FLOOR], floor);
+            assert!(got.get("warning").is_none(), "{got:?}");
         }
         let mut clear = Map::new();
         clear.insert(record::PROVENANCE_FLOOR.into(), Value::Null);
@@ -3871,12 +5963,11 @@ mod tests {
         assert_eq!(graded[record::PROVENANCE_FLOOR], floor);
     }
 
-    /// A post that names a live id writes over that record.
-    /// A rise is stored, `warnings` names it, and the floor stays the lowest.
+    /// A post that names a live id writes over that record, so it takes
+    /// the update's rule: down or sideways, never up, and the floor stays.
     #[test]
-    fn a_post_over_a_live_id_labels_a_rise_and_keeps_the_floor() {
+    fn a_post_over_a_live_id_cannot_raise_its_provenance() {
         let (_dir, svc) = service();
-        let svc = svc.with_hold_agent_writes(false);
         let id = "lessonid000000000000000000000006";
         let post = |text: &str, origin: &str, basis: &str| {
             let mut lesson = atom(text);
@@ -3904,46 +5995,122 @@ mod tests {
         .unwrap();
         let floor = json!({"origin": "agent-derived", "basis": "agent"});
         assert_eq!(down[record::PROVENANCE_FLOOR], floor);
+        assert!(down.get("warning").is_none(), "{down:?}");
 
-        for (origin, basis, key) in [
-            ("user-declared", "agent", "origin"),
-            ("agent-derived", "person", "basis"),
-        ] {
-            let raised = post("Reviews open with a check.", origin, basis).unwrap();
-            assert_eq!(raised["text"], json!("Reviews open with a check."));
-            assert!(warning_lines(&raised).contains(key), "{raised:?}");
-            assert_eq!(raised[record::PROVENANCE_FLOOR], floor);
-            let back = post(
-                "The fuse is CombMNZ for this seat.",
-                "agent-derived",
+        for (origin, basis, key, text) in [
+            (
+                "user-declared",
                 "agent",
-            )
-            .unwrap();
-            assert_eq!(back[record::PROVENANCE_FLOOR], floor);
+                "origin",
+                "Reviews open with a check.",
+            ),
+            (
+                "agent-derived",
+                "person",
+                "basis",
+                "Reviews close on a green build.",
+            ),
+        ] {
+            let updated = post(text, origin, basis).unwrap();
+            assert_eq!(updated["text"], json!(text));
+            assert_eq!(updated["origin"], json!("agent-derived"));
+            assert_eq!(updated["source"]["basis"], json!("agent"));
+            assert_eq!(updated[record::PROVENANCE_FLOOR], floor);
+            assert!(
+                updated["warning"].as_str().unwrap().contains(key),
+                "{updated:?}"
+            );
+            let got = svc.store.get("w", id).unwrap().unwrap();
+            assert_eq!(got["text"], json!(text));
+            assert_eq!(got["origin"], json!("agent-derived"));
+            assert_eq!(got["source"]["basis"], json!("agent"));
+            assert!(got.get("warning").is_none(), "{got:?}");
         }
         let aside = post("Deploys wait for the green build.", "tool-echo", "agent").unwrap();
         assert_eq!(aside["origin"], json!("tool-echo"));
         assert_eq!(aside[record::PROVENANCE_FLOOR], floor);
     }
 
-    /// A holding writer keeps the lesson out until accept, which stores it as `user-declared`.
-    /// Putting the origin back down sticks, and the next rise is stored with a label.
-    /// The floor keeps the lower origin.
+    /// An update, and a post over a live id, that would raise provenance
+    /// keeps the new text. The origin and basis stay at the floor, and
+    /// the answer carries one warning line. A later read does not.
     #[test]
-    fn an_accepted_lesson_put_back_down_labels_the_next_rise() {
-        let (_dir, svc) = holding_service();
+    fn an_edit_that_would_raise_provenance_is_stored_with_a_warning() {
+        let (_dir, svc) = service();
+        let id = "lessonid000000000000000000000007";
         let mut lesson = atom("The fuse is CombMNZ for this seat.");
+        lesson.insert("id".into(), json!(id));
         lesson.insert("kind".into(), json!("lesson"));
         lesson.insert("origin".into(), json!("agent-derived"));
         lesson.insert("source".into(), json!({"basis": "agent", "via": "ljos"}));
-        let err = svc.add(lesson).unwrap_err();
-        assert!(err.to_string().contains("held as proposal"), "{err}");
-        assert!(svc.store.live("w").unwrap().is_empty());
-        let open = crate::proposals::list_open(&svc.home, "w");
-        assert_eq!(open.len(), 1);
-        let accepted = svc.accept("w", open[0]["id"].as_str().unwrap()).unwrap();
+        svc.add(lesson).unwrap();
+
+        let mut fields = Map::new();
+        fields.insert("origin".into(), json!("user-declared"));
+        fields.insert("text".into(), json!("The fuse is CombMNZ on this seat."));
+        let updated = svc.update("w", id, &fields).unwrap();
+        assert_eq!(updated["origin"], json!("agent-derived"));
+        assert_eq!(updated["text"], json!("The fuse is CombMNZ on this seat."));
+        assert_eq!(
+            updated["warning"],
+            json!(
+                "an update cannot raise origin from agent-derived to user-declared; only accept raises an origin"
+            )
+        );
+        let got = svc.store.get("w", id).unwrap().unwrap();
+        assert_eq!(got["origin"], json!("agent-derived"));
+        assert_eq!(got["text"], json!("The fuse is CombMNZ on this seat."));
+        assert!(got.get("warning").is_none(), "{got:?}");
+
+        let mut fields = Map::new();
+        fields.insert("source".into(), json!({"basis": "person", "via": "seat"}));
+        fields.insert("text".into(), json!("The fuse is CombMNZ for the seat."));
+        let updated = svc.update("w", id, &fields).unwrap();
+        assert_eq!(updated["origin"], json!("agent-derived"));
+        assert_eq!(updated["source"]["basis"], json!("agent"));
+        assert_eq!(updated["source"]["via"], json!("seat"));
+        assert_eq!(updated["text"], json!("The fuse is CombMNZ for the seat."));
+        assert_eq!(
+            updated["warning"],
+            json!("an update cannot raise source.basis from agent to person")
+        );
+        let got = svc.store.get("w", id).unwrap().unwrap();
+        assert_eq!(got["source"]["basis"], json!("agent"));
+        assert_eq!(got["source"]["via"], json!("seat"));
+        assert_eq!(got["text"], updated["text"]);
+        assert!(got.get("warning").is_none(), "{got:?}");
+
+        let mut post = atom("Reviews open with a check.");
+        post.insert("id".into(), json!(id));
+        post.insert("kind".into(), json!("lesson"));
+        post.insert("origin".into(), json!("user-declared"));
+        post.insert("source".into(), json!({"basis": "person", "via": "ljos"}));
+        let posted = svc.add(post).unwrap();
+        assert_eq!(posted["text"], json!("Reviews open with a check."));
+        assert_eq!(posted["origin"], json!("agent-derived"));
+        assert_eq!(posted["source"]["basis"], json!("agent"));
+        assert_eq!(posted["source"]["via"], json!("ljos"));
+        assert_eq!(
+            posted["warning"],
+            json!(
+                "a post over an existing id cannot raise origin from agent-derived to user-declared; only accept raises an origin; a post over an existing id cannot raise source.basis from agent to person"
+            )
+        );
+        let got = svc.store.get("w", id).unwrap().unwrap();
+        assert_eq!(got["text"], json!("Reviews open with a check."));
+        assert_eq!(got["origin"], json!("agent-derived"));
+        assert_eq!(got["source"]["basis"], json!("agent"));
+        assert!(got.get("warning").is_none(), "{got:?}");
+    }
+
+    /// Accept of an admission proposal already on file stores it as
+    /// user-declared. Putting that origin back to agent-derived stays down.
+    #[test]
+    fn an_accepted_admission_put_back_to_agent_derived_stays_there() {
+        let (_dir, svc) = service();
+        let proposal = plant_admission(&svc.home);
+        let accepted = svc.accept("w", proposal).unwrap();
         assert_eq!(accepted["origin"], json!("user-declared"));
-        assert_eq!(svc.store.live("w").unwrap().len(), 1);
         let id = accepted["id"].as_str().unwrap();
 
         let mut back = Map::new();
@@ -3952,16 +6119,24 @@ mod tests {
         assert_eq!(relabelled["origin"], json!("agent-derived"));
         let mut up = Map::new();
         up.insert("origin".into(), json!("user-declared"));
-        let raised = svc.update("w", id, &up).unwrap();
-        assert_eq!(raised["origin"], json!("user-declared"));
+        up.insert(
+            "text".into(),
+            json!("The fuse is CombMNZ for this seat, revised."),
+        );
+        let kept = svc.update("w", id, &up).unwrap();
+        assert_eq!(kept["origin"], json!("agent-derived"));
+        assert_eq!(
+            kept["text"],
+            json!("The fuse is CombMNZ for this seat, revised.")
+        );
         assert!(
-            warning_lines(&raised).contains("raised origin"),
-            "{raised:?}"
+            kept["warning"].as_str().unwrap().contains("accept"),
+            "{kept:?}"
         );
-        assert_ne!(
-            raised[record::PROVENANCE_FLOOR]["origin"],
-            json!("user-declared")
-        );
+        let stored = svc.store.get("w", id).unwrap().unwrap();
+        assert_eq!(stored["origin"], json!("agent-derived"));
+        assert_eq!(stored["text"], kept["text"]);
+        assert!(stored.get("warning").is_none(), "{stored:?}");
     }
 
     /// A record written before origin existed stays without the field.
@@ -3985,46 +6160,63 @@ mod tests {
 
         let mut fields = Map::new();
         fields.insert("origin".into(), Value::Null);
-        let blank = svc.update("w", &id, &fields).unwrap();
-        assert_eq!(blank["origin"], json!("user-declared"));
-        assert!(warning_lines(&blank).contains("raised origin"), "{blank:?}");
-        assert_eq!(blank[record::PROVENANCE_FLOOR]["origin"], json!("unknown"));
-
+        let err = svc.update("w", &id, &fields).unwrap_err();
+        assert!(err.to_string().contains("unknown atom origin"), "{err}");
+        assert!(svc
+            .store
+            .get("w", &id)
+            .unwrap()
+            .unwrap()
+            .get("origin")
+            .is_none());
         let mut fields = Map::new();
-        fields.insert("origin".into(), json!("agent-derived"));
-        let named = svc.update("w", &id, &fields).unwrap();
-        assert_eq!(named["origin"], json!("agent-derived"));
-        assert_eq!(named[record::PROVENANCE_FLOOR]["origin"], json!("unknown"));
+        fields.insert("origin".into(), json!(""));
+        let err = svc.update("w", &id, &fields).unwrap_err();
+        assert!(err.to_string().contains("unknown atom origin"), "{err}");
+        assert!(svc
+            .store
+            .get("w", &id)
+            .unwrap()
+            .unwrap()
+            .get("origin")
+            .is_none());
+
+        // No origin is the bottom of the order. Naming one is held down,
+        // and the rest of the update is kept. The field stays unwritten.
+        for (named, text) in [
+            ("user-declared", "Reviews open with one check."),
+            ("agent-derived", "Reviews open with two checks."),
+        ] {
+            let mut fields = Map::new();
+            fields.insert("origin".into(), json!(named));
+            fields.insert("text".into(), json!(text));
+            let updated = svc.update("w", &id, &fields).unwrap();
+            assert!(updated.get("origin").is_none(), "{updated:?}");
+            assert_eq!(updated["text"], json!(text));
+            assert!(
+                updated["warning"].as_str().unwrap().contains("origin"),
+                "{updated:?}"
+            );
+            let got = svc.store.get("w", &id).unwrap().unwrap();
+            assert!(got.get("origin").is_none(), "{got:?}");
+            assert_eq!(got["text"], json!(text));
+            assert!(got.get(record::PROVENANCE_FLOOR).is_none(), "{got:?}");
+            assert!(got.get("warning").is_none(), "{got:?}");
+        }
     }
 
     #[test]
-    fn accepting_a_held_lesson_keeps_its_body_and_a_retry_is_that_atom() {
-        let (_dir, svc) = holding_service();
-        let mut lesson = atom("The fuse is CombMNZ for this seat.");
-        lesson.insert("kind".into(), json!("lesson"));
-        lesson.insert("level".into(), json!("explicit"));
-        lesson.insert("origin".into(), json!("agent-derived"));
-        lesson.insert(
-            "entities".into(),
-            json!(["seat:inky", "issue:demo-amz9", "horizon:transient"]),
-        );
-        lesson.insert("source".into(), json!({"via": "ljos", "harness": "inky"}));
-        let err = svc.add(lesson.clone()).unwrap_err();
-        let again = svc.add(lesson).unwrap_err();
-        assert!(svc.store.live("w").unwrap().is_empty());
-        let open = crate::proposals::list_open(&svc.home, "w");
-        assert_eq!(open.len(), 1);
-        let id = open[0]["id"].as_str().unwrap();
-        assert!(err.to_string().contains(id), "{err}");
-        assert!(
-            again.to_string().contains(id),
-            "a retry is the same proposal: {again}"
-        );
+    fn accepting_an_admission_on_file_keeps_its_body_and_a_retry_is_that_atom() {
+        let (_dir, svc) = service();
+        let id = plant_admission(&svc.home);
+        assert_eq!(svc.proposals("w").len(), 1);
         let stored = svc.accept("w", id).unwrap();
         assert_eq!(stored["kind"], json!("lesson"));
         assert_eq!(stored["level"], json!("explicit"));
         assert_eq!(stored["origin"], json!("user-declared"));
+        assert_eq!(stored["text"], json!("The fuse is CombMNZ for this seat."));
         assert_eq!(stored["source"]["harness"], json!("inky"));
+        assert_ne!(stored.get("hook"), Some(&json!(true)));
         let tags: Vec<&str> = stored["entities"]
             .as_array()
             .unwrap()
@@ -4032,7 +6224,7 @@ mod tests {
             .filter_map(|v| v.as_str())
             .collect();
         assert!(tags.contains(&"issue:demo-amz9"), "{tags:?}");
-        assert!(crate::proposals::list_open(&svc.home, "w").is_empty());
+        assert!(svc.proposals("w").is_empty());
         let retry = svc.accept("w", id).unwrap();
         assert_eq!(retry["id"], stored["id"]);
         let live = svc.store.live("w").unwrap();
@@ -4045,49 +6237,42 @@ mod tests {
             "the same text already live is not a second atom"
         );
         assert_eq!(svc.store.live("w").unwrap().len(), 1);
-    }
-
-    #[test]
-    fn a_hook_write_is_held_until_accept_and_stored_when_the_hold_is_off() {
-        let caught = || {
-            let mut caught = atom("A correction the hook caught in the cue.");
-            caught.insert("kind".into(), json!("preference"));
-            caught.insert("hook".into(), json!(true));
-            caught
-        };
-        let (_dir, open) = service();
-        let open = open.with_hold_agent_writes(false);
-        let stored_now = open.add(caught()).unwrap();
-        assert_eq!(stored_now["kind"], json!("preference"));
-        assert_eq!(stored_now["hook"], json!(true));
-        assert_eq!(open.store.live("w").unwrap().len(), 1);
-        assert!(crate::proposals::list_open(&open.home, "w").is_empty());
-
-        let (_dir, svc) = holding_service();
-        let err = svc.add(caught()).unwrap_err();
-        assert!(err.to_string().contains("held as proposal"), "{err}");
-        assert!(err.to_string().contains("hook"), "{err}");
-        assert!(svc.store.live("w").unwrap().is_empty());
-        let proposals = crate::proposals::list_open(&svc.home, "w");
-        assert_eq!(proposals.len(), 1);
-        let stored = svc
-            .accept("w", proposals[0]["id"].as_str().unwrap())
+        let panel = packset_core::Panel::default();
+        let found = svc
+            .search("w", "fuse CombMNZ", 8, None, &panel, None, false, None)
             .unwrap();
-        assert_eq!(stored["kind"], json!("preference"));
-        assert_eq!(stored["origin"], json!("user-declared"));
-        assert_ne!(stored.get("hook"), Some(&json!(true)));
-        assert_eq!(svc.store.live("w").unwrap().len(), 1);
-        assert!(crate::proposals::list_open(&svc.home, "w").is_empty());
+        assert!(
+            found["hits"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|hit| hit["id"] == stored["id"]),
+            "{found}"
+        );
     }
 
     #[test]
-    fn a_held_hook_stays_out_and_an_echo_promotes_at_its_origin() {
-        let (_dir, svc) = holding_service();
+    fn a_hook_write_is_stored_at_once() {
+        let (_dir, svc) = service();
+        let mut caught = atom("A correction the hook caught in the cue.");
+        caught.insert("kind".into(), json!("preference"));
+        caught.insert("hook".into(), json!(true));
+        let stored = svc.add(caught).unwrap();
+        assert_eq!(stored["kind"], json!("preference"));
+        assert_eq!(stored["hook"], json!(true));
+        assert_eq!(svc.store.live("w").unwrap().len(), 1);
+        assert!(svc.proposals("w").is_empty());
+    }
+
+    #[test]
+    fn a_hook_write_is_live_and_an_echo_promotes_at_its_origin() {
+        let (_dir, svc) = service();
         let mut caught = atom("A correction the hook caught in the cue.");
         caught.insert("hook".into(), json!(true));
-        let err = svc.add(caught).unwrap_err();
-        assert!(err.to_string().contains("hook"), "{err}");
-        assert!(svc.store.live("w").unwrap().is_empty());
+        let stored_hook = svc.add(caught).unwrap();
+        assert_eq!(stored_hook["hook"], json!(true));
+        assert_eq!(svc.store.live("w").unwrap().len(), 1);
+        assert!(svc.proposals("w").is_empty());
 
         let mut echo = atom("A lesson stored before anyone reviewed it.");
         echo.insert("origin".into(), json!("tool-echo"));
@@ -4285,18 +6470,19 @@ mod tests {
     }
 
     #[test]
-    fn a_tool_dump_is_refused_as_an_atom() {
+    fn a_tool_dump_is_stored_with_its_label() {
         let (_dir, svc) = service();
         let listing = std::iter::once("total 48".to_string())
             .chain((0..7).map(|i| format!("-rw-r--r-- 1 x x 0 Jan 1 00:00 file{i}")))
             .collect::<Vec<_>>()
             .join("\n");
-        let err = svc.add(atom(&listing)).unwrap_err();
-        assert!(err.to_string().contains("attach"), "{err}");
+        let stored = svc.add(atom(&listing)).unwrap();
+        assert_eq!(stored["labels"], json!([packset_core::record::TOOL_DUMP]));
 
         // A fenced capture naming a stream is the other shape.
         let fenced = atom("Here is the run:\n```\nstdout: everything fine\n```");
-        assert!(svc.add(fenced).is_err());
+        let stored = svc.add(fenced).unwrap();
+        assert_eq!(stored["labels"], json!([packset_core::record::TOOL_DUMP]));
     }
 
     #[test]
@@ -4669,17 +6855,46 @@ mod tests {
         );
     }
 
+    /// Plain text is the reason, kept beside the claim it retracts. An
+    /// accession stays a citation and gains no warning.
     #[test]
-    fn a_retraction_cites_a_deed_or_nothing() {
+    fn a_plain_retraction_keeps_its_reason() {
         let (_dir, svc) = service();
         let stored = svc.add(atom("The overlay landed.")).unwrap();
         let id = stored["id"].as_str().unwrap().to_string();
-        let refused = svc.delete_atom("w", &id, Some("because I said so"));
-        assert!(refused.is_err(), "free text passed as a citation");
-        // Refusing the citation refuses the whole write; the atom is still live.
-        assert!(svc
+        let tomb = svc
+            .delete_atom("w", &id, Some("because I said so"))
+            .unwrap();
+        assert_eq!(tomb["tombstone"], json!(true), "{tomb:?}");
+        assert_eq!(tomb["why_text"], json!("because I said so"));
+        assert_eq!(tomb["text"], json!("The overlay landed."));
+        assert!(tomb.get("retracted_by").is_none(), "{tomb:?}");
+        assert_eq!(
+            tomb["warning"],
+            json!(
+                "because I said so is not a deed accession; kept as why_text. A retraction cites deed-<kind>-<slug> or sha256:<hash>"
+            )
+        );
+        let kept = svc.store().get("w", &id).unwrap().unwrap();
+        assert_eq!(kept["why_text"], json!("because I said so"));
+        assert_eq!(kept["tombstone"], json!(true));
+
+        let stored = svc.add(atom("The overlay landed again.")).unwrap();
+        let id = stored["id"].as_str().unwrap().to_string();
+        let cited = svc
             .delete_atom("w", &id, Some("deed-patch-overlay"))
-            .is_ok());
+            .unwrap();
+        assert_eq!(cited["retracted_by"], json!("deed-patch-overlay"));
+        assert!(cited.get("why_text").is_none(), "{cited:?}");
+        assert!(cited.get("warning").is_none(), "{cited:?}");
+
+        let stored = svc.add(atom("The overlay landed a third time.")).unwrap();
+        let id = stored["id"].as_str().unwrap().to_string();
+        let blank = svc.delete_atom("w", &id, Some("   ")).unwrap();
+        assert!(blank.get("why_text").is_none(), "{blank:?}");
+        assert!(blank.get("retracted_by").is_none(), "{blank:?}");
+        assert!(blank.get("warning").is_none(), "{blank:?}");
+        assert_eq!(blank["tombstone"], json!(true));
     }
 
     #[test]
@@ -4724,6 +6939,21 @@ mod tests {
         assert_eq!(slot["text"].as_str().unwrap().chars().count(), ATTACH_CAP);
     }
 
+    /// U+2024 is three bytes. A byte cut at the character cap falls inside
+    /// the leader when it is the last character kept.
+    #[test]
+    fn an_attachment_cut_keeps_the_leader_whole() {
+        let (_dir, svc) = service();
+        let mut body = "x".repeat(ATTACH_CAP - 1);
+        body.push('\u{2024}');
+        body.push('y');
+        let slot = svc.put_attach("w", &body, "note");
+        let text = slot["text"].as_str().unwrap();
+        assert_eq!(text.chars().count(), ATTACH_CAP);
+        assert!(text.ends_with('\u{2024}'), "{text:?}");
+        assert!(!text.contains('y'));
+    }
+
     #[test]
     fn status_counts_by_kind_and_names_the_home() {
         let (_dir, svc) = service();
@@ -4766,11 +6996,11 @@ mod tests {
         let _guard = crate::embed::EMBED
             .lock()
             .unwrap_or_else(|e| e.into_inner());
-        crate::embed::reset_for_test();
         let stub = broken_reranker();
         let old = std::env::var_os("PACKSET_EMBED");
         // Safety: EMBED is held, so no other test mutates this variable.
         unsafe { std::env::set_var("PACKSET_EMBED", &stub.path) };
+        crate::embed::reset_for_test();
         let before = svc.status(None, &panel).unwrap();
         let encoded = crate::embed::encode_query("a question");
         let after = svc.status(None, &panel).unwrap();
@@ -4789,6 +7019,166 @@ mod tests {
         assert_eq!(after["rerank"]["available"], json!(false), "{after}");
     }
 
+    /// `remaining_ms` is there while a load is running, and gone once the
+    /// encoder is answering or unavailable. The clock is set, so this does
+    /// not wait on a model.
+    #[test]
+    fn status_reports_remaining_ms_only_while_the_encoder_loads() {
+        let _guard = crate::embed::EMBED
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        crate::embed::reset_for_test();
+        let old_inside = std::env::var_os("INSIDE_EMBED");
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|elapsed| u64::try_from(elapsed.as_millis()).unwrap_or(u64::MAX))
+            .unwrap_or(0);
+        crate::embed::set_load_for_test(now.saturating_sub(200), 5_000);
+        let (_dir, svc) = service();
+        let panel = packset_core::Panel::default();
+        let loading = svc.status(None, &panel).unwrap();
+        crate::embed::set_dense_for_test(Some(true));
+        let answering = svc.status(None, &panel).unwrap();
+        crate::embed::set_dense_for_test(Some(false));
+        let failed = svc.status(None, &panel).unwrap();
+        crate::embed::reset_for_test();
+        unsafe { std::env::set_var("INSIDE_EMBED", "off") };
+        let off = svc.status(None, &panel).unwrap();
+        unsafe {
+            match old_inside {
+                Some(value) => std::env::set_var("INSIDE_EMBED", value),
+                None => std::env::remove_var("INSIDE_EMBED"),
+            }
+        }
+        crate::embed::reset_for_test();
+        drop(_guard);
+
+        assert!(loading["embedder"]["answering"].is_null(), "{loading}");
+        let ms = loading["embedder"]["remaining_ms"]
+            .as_u64()
+            .expect("remaining_ms while loading");
+        assert!((4_000..=5_000).contains(&ms), "{ms} from {loading}");
+        assert_eq!(
+            answering["embedder"]["answering"],
+            json!(true),
+            "{answering}"
+        );
+        assert!(
+            answering["embedder"].get("remaining_ms").is_none(),
+            "{answering}"
+        );
+        assert_eq!(failed["embedder"]["answering"], json!(false), "{failed}");
+        assert_eq!(failed["embedder"]["available"], json!(false), "{failed}");
+        assert!(failed["embedder"].get("remaining_ms").is_none(), "{failed}");
+        assert!(off["embedder"]["answering"].is_null(), "{off}");
+        assert_eq!(off["embedder"]["enabled"], json!(false), "{off}");
+        assert_eq!(off["embedder"]["available"], json!(false), "{off}");
+        assert!(off["embedder"].get("remaining_ms").is_none(), "{off}");
+    }
+
+    /// `INSIDE_EMBED=off` leaves the encoder unstarted. An encoder is named
+    /// and would answer, so a switch that only hid a missing binary would
+    /// still put a dense ballot on the search. Write and search answer, the
+    /// engine stays lexical, and status reads the encoder as off. No
+    /// `packset-embed` is required on `PATH`: the named binary is the one
+    /// that must not start.
+    #[test]
+    fn with_the_encoder_off_search_stays_lexical_and_status_says_so() {
+        let _guard = crate::embed::EMBED
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        crate::embed::reset_for_test();
+        let dir = tempfile::tempdir().unwrap();
+        let sentinel = dir.path().join("started");
+        let stub = dir.path().join("stub-embed");
+        crate::test_support::write_executable(
+            &stub,
+            format!(
+                r#"#!/usr/bin/env python3
+import json, pathlib, sys
+pathlib.Path(r"{sentinel}").write_text("started\n")
+if "--rerank" in sys.argv:
+    for line in sys.stdin:
+        line = line.strip()
+        if not line:
+            continue
+        req = json.loads(line)
+        n = len(req.get("d") or [])
+        print(json.dumps({{"id": req.get("id", "q"), "s": [float(i) for i in range(n)]}}), flush=True)
+else:
+    for line in sys.stdin:
+        line = line.strip()
+        if not line:
+            continue
+        print(json.dumps({{"v": [0.2, 0.1]}}), flush=True)
+"#,
+                sentinel = sentinel.display()
+            ),
+        );
+        let old_embed = std::env::var_os("PACKSET_EMBED");
+        let old_inside = std::env::var_os("INSIDE_EMBED");
+        // SAFETY: EMBED is held, so no other test reads these variables.
+        unsafe {
+            std::env::set_var("PACKSET_EMBED", &stub);
+            std::env::set_var("INSIDE_EMBED", "off");
+        }
+        let (_home, svc) = service();
+        svc.add(atom("Reviews open with a check.")).unwrap();
+        svc.add(atom("Prefer ripgrep for search.")).unwrap();
+        let panel = packset_core::Panel::default();
+        let found = svc
+            .search("w", "reviews search", 8, None, &panel, None, true, None)
+            .unwrap();
+        let status = svc.status(Some("w"), &panel).unwrap();
+        unsafe {
+            match old_embed {
+                Some(value) => std::env::set_var("PACKSET_EMBED", value),
+                None => std::env::remove_var("PACKSET_EMBED"),
+            }
+            match old_inside {
+                Some(value) => std::env::set_var("INSIDE_EMBED", value),
+                None => std::env::remove_var("INSIDE_EMBED"),
+            }
+        }
+        crate::embed::reset_for_test();
+        drop(_guard);
+        assert_eq!(status["embedder"]["enabled"], json!(false), "{status}");
+        assert_eq!(status["embedder"]["available"], json!(false), "{status}");
+        assert!(
+            status["embedder"]["answering"].is_null(),
+            "a dense call ran: {status}"
+        );
+        assert!(status["embedder"]["binary"].is_null(), "{status}");
+        assert_eq!(status["rerank"]["available"], json!(false), "{status}");
+        assert_ne!(found["engine"], json!("dense"), "{found}");
+        assert_eq!(found["rerank"], json!("absent"), "{found}");
+        let texts: Vec<_> = found["hits"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|hit| hit["text"].as_str())
+            .collect();
+        assert!(
+            texts.iter().any(|text| text.contains("Reviews")),
+            "{texts:?}"
+        );
+        assert!(
+            texts.iter().any(|text| text.contains("ripgrep")),
+            "{texts:?}"
+        );
+        assert!(
+            !sentinel.exists(),
+            "the encoder child was started with the switch off"
+        );
+        for stored in svc.store.live("w").unwrap().iter() {
+            let embedding = stored.get("embedding");
+            assert!(
+                embedding.is_none() || embedding.is_some_and(Value::is_null),
+                "a write stored a vector with the encoder off: {stored:?}"
+            );
+        }
+    }
+
     /// Twenty-four fresh lessons and one from January, all sharing the
     /// query words. The shipped order cuts the older lesson. Relevance
     /// mode returns it inside k. Status names the cut so an older writer,
@@ -4797,12 +7187,15 @@ mod tests {
     fn relevance_returns_the_older_lesson_the_default_cuts() {
         let (_dir, svc) = service();
         // The fresh lessons share the query words and nothing else, so none
-        // is a rewrite of another. The january lesson is the short one:
-        // BM25 likes it, and the half-life still puts the fresh ones ahead.
+        // is a rewrite of another. The january lesson is the short one and
+        // is held with twice the trust: BM25 likes it, the scan puts it a
+        // tenth ahead rather than tied, and the half-life still puts the
+        // fresh ones ahead. Tied, it would go behind them as the older write.
         let old = {
             let mut row = atom("Zeta quorum kept.");
             row.insert("id".into(), json!("a-january"));
             row.insert("kind".into(), json!("lesson"));
+            row.insert("trust".into(), json!(2.0));
             row.insert("ts".into(), json!("2025-01-15T00:00:00.000Z"));
             row.insert("entities".into(), json!([]));
             row
@@ -4883,6 +7276,78 @@ mod tests {
         assert!(empty["hits"].as_array().unwrap().is_empty());
     }
 
+    /// Claims that carry vectors rank by their text, the same order the
+    /// scorer returns over those records. The vectors stay stored.
+    #[test]
+    fn search_ranks_the_stored_text_the_way_the_scorer_does() {
+        let (_dir, svc) = service();
+        let embedding = json!([0.2, 0.4, 0.6, 0.1]);
+        for (id, text) in [
+            ("alpha", "The quartz lens sits on the bench."),
+            ("beta", "The river gate opens at dawn."),
+        ] {
+            let mut claim = atom(text);
+            claim.insert("id".into(), json!(id));
+            claim.insert("embedding".into(), embedding.clone());
+            svc.store.upsert(&claim).unwrap();
+        }
+        let panel = packset_core::Panel::default();
+        let found = svc
+            .search("w", "quartz lens", 5, None, &panel, None, false, None)
+            .unwrap();
+        let got: Vec<&str> = found["hits"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|hit| hit["id"].as_str())
+            .collect();
+        let live = svc.store.live("w").unwrap();
+        let documents: Vec<Vec<String>> = live
+            .iter()
+            .map(|atom| packset_core::search::atom_tokens(atom))
+            .collect();
+        let index = packset_core::bm25::Index::build(documents.iter().map(Vec::as_slice));
+        let now = packset_core::clock::utcnow();
+        let ask = packset_core::search::Ask {
+            user: "",
+            memory: "",
+            atoms: live.as_slice(),
+            query: "quartz lens",
+            limit: 5,
+            set: None,
+            kind: None,
+            now: &now,
+        };
+        let lexical = packset_core::search::search_linear_with_ranked(
+            &ask,
+            &documents,
+            packset_core::search::Rank::Fused,
+        );
+        let terms = packset_core::search::search_bm25_ranked(
+            &ask,
+            &index,
+            packset_core::search::Rank::Fused,
+        );
+        let merged = packset_core::search::merge_ballots_ranked(
+            &[lexical, terms],
+            5,
+            &panel,
+            &now,
+            packset_core::search::Rank::Fused,
+        );
+        let expect: Vec<&str> = merged.iter().filter_map(|hit| hit["id"].as_str()).collect();
+        assert_eq!(got, expect, "{found}");
+        assert_eq!(got.first().copied(), Some("alpha"));
+        for id in ["alpha", "beta"] {
+            assert_eq!(
+                svc.store.get("w", id).unwrap().unwrap()["embedding"]
+                    .as_array()
+                    .map(Vec::len),
+                Some(4)
+            );
+        }
+    }
+
     /// A requested rerank over a lone hit never reaches the model: one
     /// candidate cannot be reordered, so the stage settles it without a
     /// forward pass. The stub records any invocation in a sentinel file;
@@ -4901,7 +7366,7 @@ mod tests {
         let stub = dir.path().join("packset-embed");
         // The dense ballot still asks its encoder; only a `--rerank`
         // invocation may touch the sentinel.
-        std::fs::write(
+        crate::test_support::write_executable(
             &stub,
             format!(
                 r#"#!/usr/bin/env python3
@@ -4914,12 +7379,7 @@ for line in sys.stdin:
 "#,
                 sentinel = sentinel.display()
             ),
-        )
-        .unwrap();
-        use std::os::unix::fs::PermissionsExt;
-        let mut perm = std::fs::metadata(&stub).unwrap().permissions();
-        perm.set_mode(0o755);
-        std::fs::set_permissions(&stub, perm).unwrap();
+        );
         let old = std::env::var_os("PACKSET_EMBED");
         // Safety: EMBED is held, so no other test mutates this variable.
         unsafe { std::env::set_var("PACKSET_EMBED", &stub) };
@@ -5117,11 +7577,7 @@ for line in sys.stdin:
     fn write_stub(body: &str) -> StubEmbed {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("packset-embed");
-        std::fs::write(&path, body).unwrap();
-        use std::os::unix::fs::PermissionsExt;
-        let mut perm = std::fs::metadata(&path).unwrap().permissions();
-        perm.set_mode(0o755);
-        std::fs::set_permissions(&path, perm).unwrap();
+        crate::test_support::write_executable(&path, body);
         StubEmbed { path, _dir: dir }
     }
 
@@ -5181,5 +7637,64 @@ for line in sys.stdin:
         for accession in listed {
             assert_eq!(svc.citers("w", &accession).unwrap().len(), 1, "{accession}");
         }
+    }
+
+    /// Concurrent writers through the flat-combining add queue preserve exact
+    /// deduplication, visibility, and durability across threads.
+    #[test]
+    fn concurrent_flat_combined_adds_dedupe_and_persist() {
+        let (_dir, svc) = service();
+        let svc = Arc::new(svc);
+        let barrier = Arc::new(std::sync::Barrier::new(16));
+        let mut handles = Vec::new();
+        for tid in 0..16usize {
+            let svc = Arc::clone(&svc);
+            let barrier = Arc::clone(&barrier);
+            handles.push(std::thread::spawn(move || {
+                barrier.wait();
+                let mut ids = Vec::new();
+                // 4 distinct per-thread atoms (disjoint vocabulary so they do not
+                // supersede one another) + 2 unrelated shared duplicate claims.
+                for i in 0..4usize {
+                    let rec = svc
+                        .add(atom(&format!(
+                            "alpha{tid}beta{i} gamma{tid}_{i} delta{i}_{tid} epsilon{tid}x{i}"
+                        )))
+                        .unwrap();
+                    ids.push(rec["id"].as_str().unwrap().to_string());
+                }
+                for text in [
+                    "quartzite basalt feldspar granite obsidian",
+                    "cumulus stratus cirrus nimbus altostratus",
+                ] {
+                    let rec = svc.add(atom(text)).unwrap();
+                    ids.push(rec["id"].as_str().unwrap().to_string());
+                }
+                ids
+            }));
+        }
+        let mut dup0_ids = std::collections::HashSet::new();
+        let mut dup1_ids = std::collections::HashSet::new();
+        for h in handles {
+            let ids = h.join().unwrap();
+            dup0_ids.insert(ids[4].clone());
+            dup1_ids.insert(ids[5].clone());
+        }
+        assert_eq!(
+            dup0_ids.len(),
+            1,
+            "shared duplicate 0 must converge to one id"
+        );
+        assert_eq!(
+            dup1_ids.len(),
+            1,
+            "shared duplicate 1 must converge to one id"
+        );
+        let live = svc.store().live("w").unwrap();
+        assert_eq!(
+            live.len(),
+            16 * 4 + 2,
+            "expected 64 unique + 2 shared live atoms"
+        );
     }
 }

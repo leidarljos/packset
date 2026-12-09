@@ -5,7 +5,7 @@
 //! is either that question or a thin read of `/v1`.
 //!
 //! ```console
-//! packset ensure | start | stop | status | port | url | which
+//! packset ensure [--owned] | start [--owned] | stop | status | port | url | which
 //! packset remember [--workspace WS] TEXT...
 //! packset prefer [--workspace WS] TEXT...
 //! packset search [--workspace WS] [--as-of TS] [--rerank] [--rank MODE] QUERY...
@@ -15,6 +15,7 @@
 //! packset fire [--workspace WS] ID ID...
 //! packset grade ID [--lapsed] [WORKSPACE]
 //! packset forget WORKSPACE
+//! packset retract ID [--workspace WS] [--why ACCESSION]
 //! packset pin [NAME]
 //! packset accessions [WORKSPACE]
 //! packset atoms [--as-of TS] [WORKSPACE]
@@ -27,9 +28,10 @@ mod procfs;
 
 use std::env;
 use std::fs::{self, OpenOptions};
+use std::io::Write;
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
 
 use packset_client::PacksetClient;
@@ -39,6 +41,9 @@ const STARTUP: Duration = Duration::from_secs(5);
 
 /// What `/health` says when the answer came from our own writer.
 const OURS: &[&str] = &["packsetd", "inside-memd"];
+
+/// Two spaces between the fields a command prints. The pages use the same gap.
+const FIELD: &str = "  ";
 
 fn main() -> std::process::ExitCode {
     // A closed pipe ends the run quietly, so `packset status | head` is not a panic.
@@ -97,19 +102,58 @@ fn run() -> anyhow::Result<()> {
 
     match verb {
         "ensure" => {
-            if procfs::listening(port) && !is_ours(port) {
-                anyhow::bail!("port {port} is held by something else; set PACKSET_PORT");
+            let owned = args.switch("--owned");
+            let home = pack_home();
+            // Taken before start: the writer creates the database, and a
+            // later ensure on that home is not the first one.
+            let fresh = home_is_fresh(&home);
+            let already = procfs::listening(port);
+            if already && !is_ours(port) {
+                anyhow::bail!("{}", held_by(port));
             }
-            if !procfs::listening(port) {
-                start(port)?;
-            }
+            let held = if already {
+                if owned {
+                    eprintln!(
+                        "packset: a writer is already listening on 127.0.0.1:{port}; --owned leaves it running"
+                    );
+                }
+                None
+            } else {
+                start(port, owned)?
+            };
             wait_healthy(port)?;
+            // A writer this call just started is the binary and the home
+            // this process passed it. Asking it for status would scan the
+            // pack, and an upgrade open has to answer inside the startup
+            // budget. A writer that was already up can be another home or
+            // another build, and that question is one status.
+            if already {
+                if let Some(line) = writer_problem(port) {
+                    anyhow::bail!("{line}");
+                }
+            }
+            if !already && fresh {
+                eprintln!("{}", first_run_line(&home, embed_present()));
+            }
             print_url(port);
+            if let Some(held) = held {
+                wait_for_owned(held)?;
+            }
             Ok(())
         }
-        "start" => start(port),
+        "start" => {
+            if let Some(held) = start(port, args.switch("--owned"))? {
+                wait_for_owned(held)?;
+            }
+            Ok(())
+        }
         "stop" => stop(port),
-        "status" => status(port, args.switch("--all"), args.first()),
+        "status" => status(
+            port,
+            args.switch("--all"),
+            args.switch("--capnp"),
+            args.first(),
+        ),
         "port" => {
             println!("{port}");
             Ok(())
@@ -120,8 +164,7 @@ fn run() -> anyhow::Result<()> {
         }
         "migrate-home" => migrate_home(port),
         "which" => {
-            let daemon = resolve_daemon()
-                .ok_or_else(|| anyhow::anyhow!("no packsetd binary; cargo build --release"))?;
+            let daemon = resolve_daemon().ok_or_else(missing_daemon)?;
             println!("{}", daemon.display());
             Ok(())
         }
@@ -131,13 +174,14 @@ fn run() -> anyhow::Result<()> {
         "due" => due(args.first()),
         "sweep" => sweep(args.first()),
         "forget" => forget(args.first()),
+        "retract" => retract(&args),
         "islands" => islands(args.first()),
         "hubs" => hubs(args.first()),
         "island" => island(&args),
         "fire" => fire(&args),
         "grade" => grade(&args),
         "pin" => pin(args.first()),
-        "accessions" => accessions(args.first()),
+        "accessions" => accessions(args.first(), args.switch("--capnp")),
         "atoms" => atoms(&args),
         "export" => export(&args),
         "citers" => citers(args.first(), args.second()),
@@ -177,12 +221,26 @@ const ONE_WORKSPACE: Spec = Spec {
 /// The arguments each verb takes, or `None` for a verb packset does not have.
 fn spec(verb: &str) -> Option<Spec> {
     Some(match verb {
-        "ensure" | "start" | "stop" | "port" | "url" | "which" | "migrate-home" => NOTHING,
+        "ensure" | "start" => Spec {
+            switches: &["--owned"],
+            ..NOTHING
+        },
+        "stop" | "port" | "url" | "which" | "migrate-home" => NOTHING,
         "status" => Spec {
-            switches: &["--all"],
+            switches: &["--all", "--capnp"],
             ..ONE_WORKSPACE
         },
-        "due" | "sweep" | "forget" | "islands" | "hubs" | "pin" | "accessions" => ONE_WORKSPACE,
+        "due" | "sweep" | "forget" | "islands" | "hubs" | "pin" => ONE_WORKSPACE,
+        "accessions" => Spec {
+            switches: &["--capnp"],
+            ..ONE_WORKSPACE
+        },
+        "retract" => Spec {
+            values: &["--workspace", "--why"],
+            switches: &[],
+            most: Some(1),
+            text: false,
+        },
         "remember" | "prefer" => Spec {
             values: &["--workspace"],
             switches: &[],
@@ -191,13 +249,13 @@ fn spec(verb: &str) -> Option<Spec> {
         },
         "search" => Spec {
             values: &["--workspace", "--as-of", "--rank"],
-            switches: &["--rerank"],
+            switches: &["--rerank", "--capnp"],
             most: None,
             text: true,
         },
         "island" => Spec {
             values: &["--workspace"],
-            switches: &["--fire"],
+            switches: &["--fire", "--ppr"],
             most: None,
             text: true,
         },
@@ -215,6 +273,7 @@ fn spec(verb: &str) -> Option<Spec> {
         },
         "atoms" => Spec {
             values: &["--as-of"],
+            switches: &["--capnp"],
             ..ONE_WORKSPACE
         },
         "export" => Spec {
@@ -388,27 +447,29 @@ fn verb_usage(verb: &str) -> String {
 fn usage() -> String {
     "packset: start, stop and inspect the pack writer\n\
      \n\
-         ensure                 start if down, then print the URL\n\
+         ensure [--owned]       start if down, then print the URL. With --owned this process stays, and the writer exits when it does\n\
          sweep [WS]             lapse the reviews left due past twice their interval; the third miss forgets a never-recalled lesson\n\
          forget WS              drop a scratch workspace's live atoms, keep its tombstones; smoke and herd runs call this on the way out\n\
-         start | stop\n\
-         status [--all | WORKSPACE]  counts by kind, pin, index; --all over every workspace\n\
+         retract ID [--workspace WS] [--why ACCESSION]  withdraw one claim; the deed that showed it wrong, or none\n\
+         start [--owned]        the writer alone. With --owned this process stays, and the writer exits when it does\n\
+         stop                   stop the writer\n\
+         status [--all | WORKSPACE] [--capnp]  counts by kind, pin, index; --all over every workspace\n\
          port | url | which\n\
          migrate-home           move ~/.ljos/memory to $XDG_DATA_HOME/packset; the writer must be stopped\n\
-         remember [--workspace WS] TEXT   one lesson, two sentences at most\n\
+         remember [--workspace WS] TEXT   one lesson\n\
          prefer [--workspace WS] TEXT     one standing preference\n\
-         search [--workspace WS] [--as-of TS] [--rerank] [--rank MODE] QUERY  ranked claims live now, or at TS\n\
+         search [--workspace WS] [--as-of TS] [--rerank] [--rank MODE] [--capnp] QUERY  ranked claims live now, or at TS\n\
          due [WORKSPACE]        claims whose review clock has run out\n\
          islands [WORKSPACE]    the link graph's clusters, largest first\n\
          hubs [WORKSPACE]       the claims the link graph turns on, highest first\n\
-         island [--workspace WS] [--fire] CUE   the memories a cue activates\n\
+         island [--workspace WS] [--fire] [--ppr] CUE   the memories a cue activates (or PPR)\n\
          fire [--workspace WS] ID ID...   these claims fired together; their links gain weight\n\
          grade ID [--lapsed] [WS]  mark a review recalled, or lapsed\n\
          pin [NAME]             read, or set, the pinned set\n\
-         accessions [WORKSPACE] deed accessions live atoms cite\n\
-         atoms [--as-of TS] [WS] live-now atoms, or those live at TS\n\
+         accessions [--capnp] [WORKSPACE] deed accessions live atoms cite\n\
+         atoms [--as-of TS] [--capnp] [WS] live-now atoms, or those live at TS\n\
          citers ACCESSION [WS]  the live atoms citing one accession\n\
-         export --into DIR [WS] atoms to a satchel; cited accessions to stdout"
+         export --into DIR [WS] atoms to a satchel; the count on stderr; cited accessions on stdout"
         .to_string()
 }
 
@@ -450,8 +511,10 @@ fn client() -> anyhow::Result<PacksetClient> {
 /// purpose: writer management answers about the port even when a named
 /// PACKSET_URL points the data commands elsewhere.
 fn is_ours(port: u16) -> bool {
+    // One probe. The retrying health call waits out the client budget on a
+    // refused connection and starts a writer when PACKSET_HOME is set.
     PacksetClient::new(format!("http://127.0.0.1:{port}"))
-        .health()
+        .health_once()
         .is_ok_and(|body| OURS.iter().any(|name| body.trim_start().starts_with(name)))
 }
 
@@ -494,8 +557,8 @@ fn load_seat_env() {
 
 /// The workspace a command was given, or the one the environment names.
 /// The workspace a verb acts on: the argument, else `PACKSET_WORKSPACE`, else
-/// what the client derives from the working directory's git remote, else
-/// `default`. The same answer every other client gives.
+/// the normalized origin remote (`git:host/owner/repo`), else `dir:` and the
+/// absolute path. The same answer every other client gives.
 fn workspace(given: Option<&str>) -> anyhow::Result<String> {
     if let Some(w) = given
         .map(str::to_string)
@@ -533,34 +596,224 @@ fn resolve_daemon() -> Option<PathBuf> {
         .find(|path| procfs::executable(path))
 }
 
+/// The write end of an owned writer's pipe, held for this process's life.
+///
+/// The writer has the read end as its stdin. This end is close-on-exec, so
+/// the writer does not inherit it. When this process dies, including by a
+/// signal it cannot catch, the kernel closes the end and the writer sees
+/// EOF.
+struct OwnedHold {
+    child: Child,
+    pipe: std::io::PipeWriter,
+}
+
+/// The build that produces `packset` and `packsetd` together.
+const BUILD_HINT: &str = "cargo build --release -p packset";
+
+/// `packsetd` is not beside this binary and not on `PATH`.
+fn missing_daemon() -> anyhow::Error {
+    anyhow::anyhow!("no packsetd binary beside packset; {BUILD_HINT}")
+}
+
+/// Who holds `port`, and what to run instead.
+fn held_by(port: u16) -> String {
+    match procfs::pid_on_port(port) {
+        Some(pid) => {
+            let name = procfs::process_name(pid)
+                .map(|name| format!(" ({name})"))
+                .unwrap_or_default();
+            format!(
+                "port {port} is held by pid {pid}{name}; stop that process, or set PACKSET_PORT to a free port and run packset ensure"
+            )
+        }
+        None => format!(
+            "port {port} is held by another process; stop that process, or set PACKSET_PORT to a free port and run packset ensure"
+        ),
+    }
+}
+
+/// Whether `a` and `b` are the same directory, following links when both exist.
+fn same_path(a: &Path, b: &Path) -> bool {
+    if a == b {
+        return true;
+    }
+    match (a.canonicalize(), b.canonicalize()) {
+        (Ok(left), Ok(right)) => left == right,
+        _ => false,
+    }
+}
+
+/// The running writer's build against this binary. `None` when they match,
+/// or when the writer did not name a build.
+fn build_mismatch(
+    ours_version: &str,
+    ours_commit: &str,
+    status: &serde_json::Value,
+) -> Option<String> {
+    let theirs_v = status
+        .get("version")
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or("");
+    let theirs_c = status
+        .get("commit")
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or("");
+    if theirs_v.is_empty() && theirs_c.is_empty() {
+        return None;
+    }
+    if theirs_v == ours_version && (theirs_c.is_empty() || theirs_c == ours_commit) {
+        return None;
+    }
+    let shown = if theirs_c.is_empty() {
+        "no commit"
+    } else {
+        theirs_c
+    };
+    Some(format!(
+        "writer is packsetd {theirs_v} ({shown}); this client is {ours_version} ({ours_commit}); packset stop && packset ensure replaces the writer"
+    ))
+}
+
+/// Who is listening on `port`, for an error a person can act on.
+fn holder_on(port: u16) -> String {
+    match procfs::pid_on_port(port) {
+        Some(pid) => {
+            let name = procfs::process_name(pid)
+                .map(|name| format!(" ({name})"))
+                .unwrap_or_default();
+            format!("pid {pid}{name}")
+        }
+        None => "another process".to_string(),
+    }
+}
+
+/// The command that starts this pack on a port `avoid` is not using.
+fn second_port_command(avoid: u16) -> String {
+    format!(
+        "PACKSET_PORT={} packset ensure",
+        procfs::suggest_port(avoid)
+    )
+}
+
+/// The running writer's home against the one this client would open.
+fn home_mismatch_line(port: u16, theirs: &str, ours: &Path) -> Option<String> {
+    if theirs.is_empty() || same_path(Path::new(theirs), ours) {
+        return None;
+    }
+    Some(format!(
+        "writer on 127.0.0.1:{port} is {} for home {theirs}; this client uses {}. A second pack needs its own port: {}",
+        holder_on(port),
+        ours.display(),
+        second_port_command(port)
+    ))
+}
+
+/// The token on this home was refused by the writer already on `port`.
+///
+/// `packset stop` is not the next command. It stops whatever writer is on
+/// `port`, which is the other pack.
+fn refused_token(port: u16) -> String {
+    let home = packset_core::home::resolve()
+        .map(|path| path.display().to_string())
+        .unwrap_or_else(|| "the default pack home".to_string());
+    format!(
+        "port {port} is held by {} for another pack; this client uses {home}, and the writer refused its token (401). A second pack needs its own port: {}",
+        holder_on(port),
+        second_port_command(port)
+    )
+}
+
+/// Why this client should not keep the writer already on `port`.
+///
+/// A transport error is not one of those reasons: `/health` already
+/// answered, and a status that failed for another cause leaves ensure
+/// to print the URL.
+fn writer_problem(port: u16) -> Option<String> {
+    let client = PacksetClient::new(format!("http://127.0.0.1:{port}"));
+    match client.status(None) {
+        Ok(status) => {
+            let mut lines = Vec::new();
+            if let Some(theirs) = status.get("home").and_then(serde_json::Value::as_str) {
+                if let Some(ours) = packset_core::home::resolve() {
+                    if let Some(line) = home_mismatch_line(port, theirs, &ours) {
+                        lines.push(line);
+                    }
+                }
+            }
+            if let Some(line) =
+                build_mismatch(env!("CARGO_PKG_VERSION"), env!("PACKSET_COMMIT"), &status)
+            {
+                lines.push(line);
+            }
+            if lines.is_empty() {
+                None
+            } else {
+                Some(lines.join("\n"))
+            }
+        }
+        Err(err) if err.to_string().contains("401") => Some(refused_token(port)),
+        Err(_) => None,
+    }
+}
+
 /// Start the daemon and wait for it to bind.
-fn start(port: u16) -> anyhow::Result<()> {
+///
+/// `owned` keeps the returned pipe open in this process and passes the read
+/// end as the writer's stdin. The caller waits on the child, so the pipe
+/// stays open until this process dies. A shared start returns `None` and
+/// detaches, as before.
+fn start(port: u16, owned: bool) -> anyhow::Result<Option<OwnedHold>> {
     if procfs::listening(port) {
         if is_ours(port) {
             eprintln!("packset: already listening on 127.0.0.1:{port}");
-            return Ok(());
+            return Ok(None);
         }
-        anyhow::bail!("port {port} is held by something else; set PACKSET_PORT");
+        anyhow::bail!("{}", held_by(port));
     }
-    let daemon = resolve_daemon().ok_or_else(|| {
-        anyhow::anyhow!("no packsetd binary; cargo build --release -p packset-daemon")
-    })?;
+    let daemon = resolve_daemon().ok_or_else(missing_daemon)?;
     let log = log_path();
     if let Some(dir) = log.parent() {
-        fs::create_dir_all(dir)?;
+        fs::create_dir_all(dir).map_err(|err| {
+            anyhow::anyhow!(
+                "cannot write the log directory {} ({err}); set PACKSET_LOG or XDG_STATE_HOME to a directory this user can write",
+                dir.display()
+            )
+        })?;
     }
-    let out = OpenOptions::new().create(true).append(true).open(&log)?;
+    let out = OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(&log)
+        .map_err(|err| {
+            anyhow::anyhow!(
+                "cannot write the log {} ({err}); set PACKSET_LOG to a file this user can write",
+                log.display()
+            )
+        })?;
     let errs = out.try_clone()?;
 
     let mut command = Command::new(&daemon);
     command
         .arg("--port")
         .arg(port.to_string())
-        .stdin(Stdio::null())
         .stdout(Stdio::from(out))
         .stderr(Stdio::from(errs));
-    // A new session, so closing the terminal that ran `packset ensure` does not
-    // take the writer with it.
+    // The read end becomes the writer's stdin. The write end stays here.
+    // `std::io::pipe` marks both ends close-on-exec, and only the read end
+    // is handed to the child, so the writer's own copy of the write end
+    // cannot keep the pipe open after we die.
+    let pipe = if owned {
+        let (reader, writer) = std::io::pipe()?;
+        command.arg("--owned").stdin(Stdio::from(reader));
+        Some(writer)
+    } else {
+        command.stdin(Stdio::null());
+        None
+    };
+    // A new session, so a hangup reaches this process and not the writer.
+    // A shared writer then stays up. An owned writer still exits: this
+    // process holds its pipe, the hangup or any other signal kills us, the
+    // kernel closes the pipe, and the writer flushes.
     unsafe {
         command.pre_exec(|| {
             if libc::setsid() == -1 {
@@ -575,18 +828,33 @@ fn start(port: u16) -> anyhow::Result<()> {
     while Instant::now() < deadline {
         if procfs::listening(port) {
             eprintln!("packset: listening on 127.0.0.1:{port}");
-            return Ok(());
+            return match pipe {
+                Some(pipe) => Ok(Some(OwnedHold { child, pipe })),
+                None => Ok(None),
+            };
         }
         if let Ok(Some(code)) = child.try_wait() {
+            // The home is already open by a writer on some other port.
+            // That writer will not bind this one, so the startup wait
+            // would only hold the error back.
+            if packset_core::home::resolve()
+                .is_some_and(|home| home_open_on_another_port(&home, port, &log))
+            {
+                anyhow::bail!(
+                    "packsetd exited {code}; see {}{}",
+                    log.display(),
+                    tail(&log)
+                );
+            }
             // Many seats run `ensure` at once when a herd starts; the losers
             // exit on the port or the store lock while the winner is coming
             // up. A writer listening on our port is the outcome asked for,
-            // whichever process it is.
+            // whichever process it is. It is not owned by us.
             let sibling = Instant::now() + STARTUP;
             while Instant::now() < sibling {
                 if procfs::listening(port) {
                     eprintln!("packset: another seat's writer came up on 127.0.0.1:{port}");
-                    return Ok(());
+                    return Ok(None);
                 }
                 std::thread::sleep(Duration::from_millis(50));
             }
@@ -601,6 +869,26 @@ fn start(port: u16) -> anyhow::Result<()> {
     anyhow::bail!("did not come up; see {}{}", log.display(), tail(&log))
 }
 
+/// Block until the owned writer exits. The pipe in `held` stays open until
+/// then, which is what keeps the writer alive.
+fn wait_for_owned(mut held: OwnedHold) -> anyhow::Result<()> {
+    // The URL was just printed. On a pipe, stdout is block-buffered, and
+    // the next line waits until this process dies, so the seat would never
+    // see the URL it is waiting on.
+    let _ = std::io::stdout().flush();
+    let status = held.child.wait()?;
+    drop(held.pipe);
+    if status.success() {
+        return Ok(());
+    }
+    let log = log_path();
+    anyhow::bail!(
+        "packsetd exited {status}; see {}{}",
+        log.display(),
+        tail(&log)
+    )
+}
+
 /// A bound port is not yet an answering writer: the store opens after the
 /// listener, so a seat that asks the moment `ensure` returns can still be
 /// refused. Wait for `/health` to say it is ours, within the startup budget.
@@ -613,6 +901,24 @@ fn wait_healthy(port: u16) -> anyhow::Result<()> {
         std::thread::sleep(Duration::from_millis(50));
     }
     anyhow::bail!("127.0.0.1:{port} is bound but /health does not answer as packsetd")
+}
+
+/// The child lost the home lock, and the writer that holds the home is
+/// listening on a port other than `port`.
+fn home_open_on_another_port(home: &Path, port: u16, log: &Path) -> bool {
+    let Ok(text) = fs::read_to_string(log) else {
+        return false;
+    };
+    if !text.contains("already open") {
+        return false;
+    }
+    let Ok(raw) = fs::read_to_string(home.join("port")) else {
+        return false;
+    };
+    let Some(other) = raw.trim().parse::<u16>().ok() else {
+        return false;
+    };
+    other != port && procfs::listening(other)
 }
 
 /// The last few log lines, for an error that would otherwise say only a path.
@@ -634,13 +940,20 @@ fn tail(log: &Path) -> String {
 }
 
 fn stop(port: u16) -> anyhow::Result<()> {
-    if !is_ours(port) {
+    // Nothing is listening. Ask nothing: a health probe would retry the
+    // refusal for the whole budget, and with PACKSET_HOME set it would
+    // start a writer and then this command would kill it.
+    if !procfs::listening(port) {
         eprintln!("packset: nothing of ours to stop on {port}");
         return Ok(());
     }
+    if !is_ours(port) {
+        anyhow::bail!("{}", held_by(port));
+    }
     let Some(pid) = procfs::pid_on_port(port) else {
-        eprintln!("packset: listening on {port} but the holder is not visible");
-        return Ok(());
+        anyhow::bail!(
+            "listening on {port} but the holder is not visible; the port stays taken until that process exits"
+        );
     };
     procfs::terminate(pid)?;
     // A writer flushes on the signal before it lets the port go; `stop`
@@ -704,33 +1017,145 @@ fn home_is_held(home: &std::path::Path) -> bool {
     unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) != 0 }
 }
 
+/// What `status` and `search` say when the local writer is not listening.
+fn writer_down(port: u16) -> String {
+    format!("writer is not running on 127.0.0.1:{port}; packset ensure starts it")
+}
+
 fn print_url(port: u16) {
     println!("PACKSET_URL=http://127.0.0.1:{port}");
     println!("INSIDE_MEMORY_URL=http://127.0.0.1:{port}");
 }
 
-fn status(port: u16, all: bool, given: Option<&str>) -> anyhow::Result<()> {
+fn write_capnp_stdout(path: &str, value: &serde_json::Value) -> anyhow::Result<()> {
+    let bytes = packset_core::wire::encode_http_envelope(200, path, value)
+        .map_err(|e| anyhow::anyhow!(e))?;
+    let mut out = std::io::stdout().lock();
+    out.write_all(&bytes)?;
+    out.flush()?;
+    Ok(())
+}
+
+/// The directory this ensure will open. The same resolution the writer uses.
+fn pack_home() -> PathBuf {
+    packset_core::home::resolve().unwrap_or_else(|| PathBuf::from(".").join("packset"))
+}
+
+/// A home that has never held a pack. The writer creates `data.mdb` on start.
+fn home_is_fresh(home: &Path) -> bool {
+    !home.join("memory.lmdb").join("data.mdb").is_file()
+}
+
+/// What the first ensure on a new home says.
+///
+/// The directory is where the pack lives. Search stays lexical until the
+/// embed component is present: `packset-embed` beside this binary, named by
+/// `PACKSET_EMBED`, or on `PATH`, and not switched off.
+fn first_run_line(home: &Path, embed: bool) -> String {
+    if embed {
+        format!("packset: home is {}", home.display())
+    } else {
+        format!(
+            "packset: home is {}; search is lexical (no embeddings)",
+            home.display()
+        )
+    }
+}
+
+/// Whether this seat has an encoder to run.
+///
+/// The same places the writer looks: an explicit path, beside this binary,
+/// the checkout's build, then `PATH`. `INSIDE_EMBED` set off means the
+/// component is not in use, and search stays lexical.
+fn embed_present() -> bool {
+    embed_present_from(
+        env::var("INSIDE_EMBED").ok().as_deref(),
+        env::var_os("PACKSET_EMBED").as_deref(),
+        env::current_exe().ok().as_deref(),
+        env::var_os("PATH").as_deref(),
+    )
+}
+
+fn embed_present_from(
+    inside_embed: Option<&str>,
+    named: Option<&std::ffi::OsStr>,
+    exe: Option<&Path>,
+    path: Option<&std::ffi::OsStr>,
+) -> bool {
+    if inside_embed.is_some_and(embed_switched_off) {
+        return false;
+    }
+    if named.is_some_and(|raw| procfs::executable(Path::new(raw))) {
+        return true;
+    }
+    if let Some(exe) = exe {
+        if exe
+            .parent()
+            .is_some_and(|dir| procfs::executable(&dir.join("packset-embed")))
+        {
+            return true;
+        }
+        if let Some(root) = exe.parent().and_then(Path::parent).and_then(Path::parent) {
+            for candidate in [
+                root.join("bin/packset-embed"),
+                root.join("crates/packset-embed/target/release/packset-embed"),
+            ] {
+                if procfs::executable(&candidate) {
+                    return true;
+                }
+            }
+        }
+    }
+    path.is_some_and(|path| {
+        env::split_paths(path).any(|dir| procfs::executable(&dir.join("packset-embed")))
+    })
+}
+
+/// `INSIDE_EMBED=off` and the other spellings the writer already accepts.
+fn embed_switched_off(raw: &str) -> bool {
+    matches!(
+        raw.trim().to_ascii_lowercase().as_str(),
+        "0" | "off" | "none" | "false" | "no"
+    )
+}
+
+fn status(port: u16, all: bool, capnp: bool, given: Option<&str>) -> anyhow::Result<()> {
     let client = client()?;
     // A named PACKSET_URL points the read at that writer; the loopback
     // port gates only when the URL did not name one.
     if client.base() == format!("http://127.0.0.1:{port}") {
         if !procfs::listening(port) {
-            anyhow::bail!("down");
+            anyhow::bail!("{}", writer_down(port));
         }
         if !is_ours(port) {
-            anyhow::bail!("port {port} is held by another process");
+            anyhow::bail!("{}", held_by(port));
         }
     }
-    let health = client.health().unwrap_or_default();
-    if health.is_empty() {
-        anyhow::bail!("down");
-    }
-    println!("packset: up on {} ({})", client.base(), health.trim());
+    let health = match client.health() {
+        Ok(health) if !health.trim().is_empty() => health,
+        Ok(_) => anyhow::bail!(
+            "writer at {} did not answer /health; check PACKSET_URL, or packset ensure when it is the local writer",
+            client.base()
+        ),
+        Err(err) => anyhow::bail!(
+            "writer at {} did not answer ({err}); check PACKSET_URL, or packset ensure when it is the local writer",
+            client.base()
+        ),
+    };
     if all && given.is_some() {
         anyhow::bail!("status: --all counts every workspace; drop the workspace or the flag");
     }
     let scope = if all { None } else { Some(workspace(given)?) };
+    // Print the up line only once this client can read the pack. A writer
+    // for another home answers /health and then refuses the token; saying
+    // up before that refusal looks like the pack opened.
     let detail = client.status(scope.as_deref())?;
+    if capnp {
+        return write_capnp_stdout("/v1/status", &detail);
+    }
+    // The up line is for a person. Stdout stays the object, so
+    // `packset status seat | jq .embedder` reads it.
+    eprintln!("packset: up on {} ({})", client.base(), health.trim());
     println!("{}", serde_json::to_string_pretty(&detail)?);
     Ok(())
 }
@@ -760,7 +1185,20 @@ fn citers(accession: Option<&str>, given: Option<&str>) -> anyhow::Result<()> {
     let accession =
         accession.ok_or_else(|| anyhow::anyhow!("name an accession: packset citers ACCESSION"))?;
     let workspace = workspace(given)?;
-    for atom in client()?.citers(&workspace, accession)? {
+    let held = client()?;
+    let found = held.citers(&workspace, accession)?;
+    if found.is_empty() {
+        let live = held
+            .status(Some(&workspace))?
+            .get("live")
+            .and_then(serde_json::Value::as_u64)
+            .unwrap_or(0);
+        if live == 0 {
+            eprintln!("{}", empty_pack_line(&workspace));
+        }
+        return Ok(());
+    }
+    for atom in found {
         let id = atom
             .get("id")
             .and_then(serde_json::Value::as_str)
@@ -769,7 +1207,7 @@ fn citers(accession: Option<&str>, given: Option<&str>) -> anyhow::Result<()> {
             .get("text")
             .and_then(serde_json::Value::as_str)
             .unwrap_or("");
-        println!("{id}\t{text}");
+        println!("{id}{FIELD}{text}");
     }
     Ok(())
 }
@@ -778,15 +1216,17 @@ fn citers(accession: Option<&str>, given: Option<&str>) -> anyhow::Result<()> {
 ///
 /// What a seat learned is the third thing a handover carries, beside the work
 /// and what the work produced. The atoms go in as one JSON object a line,
-/// which is what every other export in this stack is, and the accessions they
-/// cite go to stdout so a deed store can be handed them on a pipe:
+/// which is what every other export in this stack is. The count
+/// (`N atoms to PATH`) goes to stderr. The accessions they cite go to
+/// stdout, one a line, so a deed store can be handed them on a pipe and the
+/// count does not join that list:
 ///
 ///   packset export --into bag/data/atoms | deedar export --into bag/data/deeds -
 ///
-/// Two streams because they have two destinations. Writing the accessions into
-/// the satchel would make this the thing that decides what a satchel needs,
-/// and that is the tracker's call: the pack only knows what its own atoms
-/// mention.
+/// A pack that cites nothing leaves stdout empty. The summary stays on
+/// stderr either way. Writing the accessions into the satchel would make
+/// this the thing that decides what a satchel needs, and that is the
+/// tracker's call: the pack only knows what its own atoms mention.
 fn export(args: &Args) -> anyhow::Result<()> {
     let into = args
         .value("--into")
@@ -815,7 +1255,17 @@ fn export(args: &Args) -> anyhow::Result<()> {
     Ok(())
 }
 
+/// The writer's warning lines, `warning` then `prose.warning`.
+fn warning_lines(stored: &serde_json::Value) -> Vec<&str> {
+    [stored.get("warning"), stored.pointer("/prose/warning")]
+        .into_iter()
+        .filter_map(|line| line.and_then(serde_json::Value::as_str))
+        .filter(|line| !line.is_empty())
+        .collect()
+}
+
 /// POST one explicit claim of `kind`; the text is stored as given.
+/// A warning on the answer goes to stderr. Stdout stays the one id line.
 fn write(kind: &str, args: &Args) -> anyhow::Result<()> {
     let text = args.positional.join(" ").trim().to_string();
     if text.is_empty() {
@@ -831,11 +1281,14 @@ fn write(kind: &str, args: &Args) -> anyhow::Result<()> {
     });
     let stored = client()?.post_atom(&atom)?;
     println!(
-        "{}\t{}\tdue {}",
+        "{}{FIELD}{}{FIELD}due {}",
         stored["id"].as_str().unwrap_or("-"),
         kind,
         stored["due_at"].as_str().unwrap_or("-")
     );
+    for line in warning_lines(&stored) {
+        eprintln!("packset: warning: {line}");
+    }
     Ok(())
 }
 
@@ -849,25 +1302,64 @@ fn search(args: &Args) -> anyhow::Result<()> {
     if query.is_empty() {
         anyhow::bail!("search: pass a question");
     }
+    let held = client()?;
+    // Before the workspace lookup. That lookup asks the writer, and a
+    // refused connection there would wait out the budget.
+    if held.base() == format!("http://127.0.0.1:{}", port()) && !procfs::listening(port()) {
+        anyhow::bail!("{}", writer_down(port()));
+    }
     let workspace = workspace(args.value("--workspace"))?;
     eprintln!("packset: workspace {workspace}");
-    for hit in client()?.search_ranked(
+    let found = held.search_ranked(
         &workspace,
         &query,
         10,
         args.value("--as-of"),
         args.switch("--rerank"),
         args.value("--rank"),
-    )? {
+    )?;
+    if args.switch("--capnp") {
+        return write_capnp_stdout("/v1/search", &serde_json::json!({ "hits": found.hits }));
+    }
+    // The stage is what the howto says this command reports. A search that
+    // did not ask for one keeps the workspace line and the rows.
+    if args.switch("--rerank") {
+        if let Some(stage) = found.rerank.as_deref().filter(|s| !s.is_empty()) {
+            eprintln!("packset: rerank: {stage}");
+        }
+    }
+    if args
+        .value("--rank")
+        .is_some_and(|rank| !rank.trim().is_empty())
+    {
+        if let Some(rank) = found.rank.as_deref().filter(|s| !s.is_empty()) {
+            eprintln!("packset: rank: {rank}");
+        }
+    }
+    if found.hits.is_empty() {
+        eprintln!("packset: no claims matched {query:?} in {workspace}");
+    }
+    for hit in found.hits {
         let id = hit.id.as_deref().unwrap_or("-");
         // The fifth column is the cross-encoder score, and only when the
         // stage scored this hit. A search without it keeps the four columns.
-        match hit.rerank_score {
-            Some(rerank) => println!(
-                "{:.4}\t{}\t{}\t{}\t{:.4}",
+        // Labels, when the hit has any, are one more column after that, so
+        // an unlabelled line keeps the columns it had. A comma joins the
+        // names: they are tokens, and the text stays the fourth field.
+        let line = match hit.rerank_score {
+            Some(rerank) => format!(
+                "{:.4}{FIELD}{}{FIELD}{}{FIELD}{}{FIELD}{:.4}",
                 hit.score, hit.kind, id, hit.text, rerank
             ),
-            None => println!("{:.4}\t{}\t{}\t{}", hit.score, hit.kind, id, hit.text),
+            None => format!(
+                "{:.4}{FIELD}{}{FIELD}{}{FIELD}{}",
+                hit.score, hit.kind, id, hit.text
+            ),
+        };
+        if hit.labels.is_empty() {
+            println!("{line}");
+        } else {
+            println!("{line}{FIELD}{}", hit.labels.join(","));
         }
     }
     Ok(())
@@ -884,7 +1376,7 @@ fn sweep(given: Option<&str>) -> anyhow::Result<()> {
         report["forgotten"].as_u64().unwrap_or(0)
     );
     for id in report["forgotten_ids"].as_array().into_iter().flatten() {
-        println!("forgotten\t{}", id.as_str().unwrap_or("-"));
+        println!("forgotten{FIELD}{}", id.as_str().unwrap_or("-"));
     }
     Ok(())
 }
@@ -908,22 +1400,56 @@ fn forget(given: Option<&str>) -> anyhow::Result<()> {
     Ok(())
 }
 
+/// Withdraw one claim. `--why` is the deed accession that showed it wrong;
+/// the daemon refuses one that is not an accession. The line is the id,
+/// `retracted`, and that deed, or `-` when the seat named none.
+///
+/// This is not [`forget`]. Forget drops a scratch workspace and names no
+/// deed. A retraction leaves the record, so search from now does not list
+/// the claim and a dated read from before the retraction still does.
+fn retract(args: &Args) -> anyhow::Result<()> {
+    let id = args
+        .first()
+        .filter(|id| !id.trim().is_empty())
+        .ok_or_else(|| anyhow::anyhow!("retract needs an atom id"))?;
+    let workspace = workspace(args.value("--workspace"))?;
+    let why = args.value("--why").map(str::trim).filter(|w| !w.is_empty());
+    client()?.delete_atom(&workspace, id, why)?;
+    println!("{id}{FIELD}retracted{FIELD}{}", why.unwrap_or("-"));
+    Ok(())
+}
+
 fn due(given: Option<&str>) -> anyhow::Result<()> {
     let workspace = workspace(given)?;
     let now = packset_core::clock::utcnow();
-    let mut atoms: Vec<serde_json::Value> = client()?
-        .atoms_as_of(&workspace, None)?
-        .into_iter()
+    let held = client()?.atoms_without_vectors(&workspace, None)?;
+    let mut atoms: Vec<serde_json::Value> = held
+        .iter()
         .filter(|a| {
             a["due_at"]
                 .as_str()
                 .is_some_and(|d| !d.is_empty() && d <= now.as_str())
         })
+        .cloned()
         .collect();
+    if atoms.is_empty() {
+        let next = held
+            .iter()
+            .filter_map(|atom| atom["due_at"].as_str())
+            .filter(|due| !due.is_empty())
+            .min();
+        match next {
+            Some(next) => {
+                eprintln!("packset: nothing is due in {workspace}; the next review is {next}")
+            }
+            None => eprintln!("packset: nothing is due in {workspace}"),
+        }
+        return Ok(());
+    }
     atoms.sort_by(|a, b| a["due_at"].as_str().cmp(&b["due_at"].as_str()));
     for atom in atoms {
         println!(
-            "{}\t{}\t{}",
+            "{}{FIELD}{}{FIELD}{}",
             atom["due_at"].as_str().unwrap_or(""),
             atom["id"].as_str().unwrap_or("-"),
             atom["text"].as_str().unwrap_or("")
@@ -935,14 +1461,11 @@ fn due(given: Option<&str>) -> anyhow::Result<()> {
 /// One line per island: size, then the first claim in it.
 /// One line per hub: score, links, id, text.
 fn hubs(given: Option<&str>) -> anyhow::Result<()> {
-    let workspace = match given {
-        Some(w) => w.to_string(),
-        None => client()?.workspace(),
-    };
+    let workspace = workspace(given)?;
     let body = client()?.hubs(&workspace, 10)?;
     for hub in body["hubs"].as_array().into_iter().flatten() {
         println!(
-            "{:.4}\t{}\t{}\t{}",
+            "{:.4}{FIELD}{}{FIELD}{}{FIELD}{}",
             hub["score"].as_f64().unwrap_or(0.0),
             hub["links"].as_u64().unwrap_or(0),
             hub["id"].as_str().unwrap_or("-"),
@@ -955,11 +1478,59 @@ fn hubs(given: Option<&str>) -> anyhow::Result<()> {
 fn islands(given: Option<&str>) -> anyhow::Result<()> {
     let workspace = workspace(given)?;
     let body = client()?.islands(&workspace)?;
-    for island in body["islands"].as_array().into_iter().flatten() {
+    let rows = body
+        .get("islands")
+        .and_then(serde_json::Value::as_array)
+        .map(Vec::as_slice)
+        .unwrap_or(&[]);
+    if rows.is_empty() {
+        if body
+            .get("atoms")
+            .and_then(serde_json::Value::as_u64)
+            .unwrap_or(0)
+            == 0
+        {
+            eprintln!("{}", empty_pack_line(&workspace));
+        }
+        return Ok(());
+    }
+    for island in rows {
         let first = island["atoms"][0]["text"].as_str().unwrap_or("");
-        println!("{}\t{}", island["size"], first);
+        println!("{}{FIELD}{}", island["size"], first);
     }
     Ok(())
+}
+
+/// One line when a workspace has no live claim. The same shape as an empty island.
+fn empty_pack_line(workspace: &str) -> String {
+    format!("packset: nothing to show in {workspace}; the workspace has nothing yet")
+}
+
+/// Resolve one fired id the way git resolves a commit: an exact id wins, and
+/// otherwise a unique prefix. A trailing `...` is the shortening the pages use.
+fn resolve_fired_id<'a>(raw: &str, live: &[&'a str]) -> Result<&'a str, String> {
+    let raw = raw.trim();
+    if raw.is_empty() {
+        return Err("fire: an id is empty".to_string());
+    }
+    if let Some(exact) = live.iter().copied().find(|id| *id == raw) {
+        return Ok(exact);
+    }
+    let key = raw.strip_suffix("...").unwrap_or(raw);
+    if key.is_empty() {
+        return Err(format!("fire: {raw} matches no claim"));
+    }
+    if let Some(exact) = live.iter().copied().find(|id| *id == key) {
+        return Ok(exact);
+    }
+    let mut found = live.iter().copied().filter(|id| id.starts_with(key));
+    let Some(first) = found.next() else {
+        return Err(format!("fire: {raw} matches no claim"));
+    };
+    if found.next().is_some() {
+        return Err(format!("fire: {raw} matches more than one claim"));
+    }
+    Ok(first)
 }
 
 /// Two or more claims fired together.
@@ -969,23 +1540,47 @@ fn fire(args: &Args) -> anyhow::Result<()> {
         anyhow::bail!("fire: pass two or more claim ids that fired together");
     }
     let workspace = workspace(args.value("--workspace"))?;
-    let body = client()?.fire(&workspace, ids)?;
+    let held = client()?;
+    let live = held.atoms_without_vectors(&workspace, None)?;
+    let known: Vec<&str> = live
+        .iter()
+        .filter_map(|atom| atom.get("id").and_then(serde_json::Value::as_str))
+        .collect();
+    let mut resolved = Vec::with_capacity(ids.len());
+    for id in ids {
+        resolved.push(
+            resolve_fired_id(id, &known)
+                .map_err(anyhow::Error::msg)?
+                .to_string(),
+        );
+    }
+    let body = held.fire(&workspace, &resolved)?;
     println!("{} fired, {} changed", body["fired"], body["changed"]);
     Ok(())
 }
 
 /// The memories a cue activates: activation, seed mark, id, text.
+///
+/// An empty island is one line on stderr: nothing to show, and why.
+/// Stdout stays the table, so a miss does not look like a row.
 fn island(args: &Args) -> anyhow::Result<()> {
     let firing = args.switch("--fire");
+    let ppr = args.switch("--ppr");
     let cue = args.positional.join(" ").trim().to_string();
     if cue.is_empty() {
         anyhow::bail!("island: pass the cue, the task or question at hand");
     }
     let workspace = workspace(args.value("--workspace"))?;
-    let body = client()?.activate(&workspace, &cue, 24, firing)?;
-    for atom in body["island"].as_array().into_iter().flatten() {
+    let mode = ppr.then_some("ppr");
+    let body = client()?.activate_mode(&workspace, &cue, 24, firing, None, mode)?;
+    let rows = body["island"].as_array().map(Vec::as_slice).unwrap_or(&[]);
+    if rows.is_empty() {
+        eprintln!("{}", island_empty_line(&workspace, &cue, &body));
+        return Ok(());
+    }
+    for atom in rows {
         println!(
-            "{:.3}\t{}\t{}\t{}",
+            "{:.3}{FIELD}{}{FIELD}{}{FIELD}{}",
             atom["activation"].as_f64().unwrap_or(0.0),
             if atom["seed"].as_bool().unwrap_or(false) {
                 "seed"
@@ -997,6 +1592,27 @@ fn island(args: &Args) -> anyhow::Result<()> {
         );
     }
     Ok(())
+}
+
+/// One line when a cue activates nothing. The clause after the semicolon
+/// is why: no claim matched, the seeds were weak, or activation did not spread.
+fn island_empty_line(workspace: &str, cue: &str, body: &serde_json::Value) -> String {
+    let seeds = body
+        .get("seeds")
+        .and_then(serde_json::Value::as_u64)
+        .unwrap_or(0);
+    let why = if seeds == 0 {
+        format!("no claim matched {cue:?}")
+    } else if body
+        .get("weak")
+        .and_then(serde_json::Value::as_bool)
+        .unwrap_or(false)
+    {
+        "no seed both scorers agreed on".to_string()
+    } else {
+        "activation did not spread".to_string()
+    };
+    format!("packset: nothing to show in {workspace}; {why}")
 }
 
 /// Grade one review: recalled unless `--lapsed`.
@@ -1027,19 +1643,41 @@ fn export_file_name(workspace: &str) -> String {
     format!("{flat}.jsonl")
 }
 
-/// Live-now atoms, or those live at `--as-of`, one JSON object a line.
+/// One line when `--as-of` finds no claim whose window contained `ts`.
+fn nothing_live_line(ts: &str) -> String {
+    format!("packset: nothing was live at {ts}")
+}
+
+/// Live-now atoms, or those live at `--as-of`, one JSON object a line (or Cap'n Proto with `--capnp`).
 fn atoms(args: &Args) -> anyhow::Result<()> {
     let workspace = workspace(args.first())?;
+    let as_of = args.value("--as-of");
     eprintln!("packset: workspace {workspace}");
-    for atom in client()?.atoms_as_of(&workspace, args.value("--as-of"))? {
+    let found = client()?.atoms_as_of(&workspace, as_of)?;
+    if args.switch("--capnp") {
+        return write_capnp_stdout("/v1/atoms", &serde_json::json!({ "atoms": found }));
+    }
+    if found.is_empty() {
+        if let Some(ts) = as_of.filter(|ts| !ts.is_empty()) {
+            eprintln!("{}", nothing_live_line(ts));
+        }
+    }
+    for atom in found {
         println!("{}", serde_json::to_string(&atom)?);
     }
     Ok(())
 }
 
-fn accessions(given: Option<&str>) -> anyhow::Result<()> {
+fn accessions(given: Option<&str>, capnp: bool) -> anyhow::Result<()> {
     let workspace = workspace(given)?;
-    for accession in client()?.accessions(&workspace)? {
+    let list = client()?.accessions(&workspace)?;
+    if capnp {
+        return write_capnp_stdout(
+            "/v1/accessions",
+            &serde_json::json!({ "workspace": workspace, "accessions": list }),
+        );
+    }
+    for accession in list {
         println!("{accession}");
     }
     Ok(())
@@ -1048,6 +1686,14 @@ fn accessions(given: Option<&str>) -> anyhow::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::{parse, spec, verb_usage, Args, Parsed};
+
+    #[allow(dead_code)]
+    mod support {
+        include!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../test_support/harness.rs"
+        ));
+    }
 
     fn strings(args: &[&str]) -> Vec<String> {
         args.iter().map(|s| s.to_string()).collect()
@@ -1083,6 +1729,7 @@ mod tests {
         "due",
         "sweep",
         "forget",
+        "retract",
         "islands",
         "hubs",
         "island",
@@ -1139,6 +1786,7 @@ mod tests {
     fn an_unknown_flag_is_refused_not_read_as_a_workspace() {
         for verb in [
             "forget",
+            "retract",
             "sweep",
             "pin",
             "status",
@@ -1258,8 +1906,9 @@ mod tests {
         assert_eq!(args.positional, ["fusion"]);
         assert!(args.value("--as-of").is_none());
         // A known flag after the words is still the flag.
-        let args = run_args("island", &["the", "cue", "--fire"]);
+        let args = run_args("island", &["the", "cue", "--fire", "--ppr"]);
         assert!(args.switch("--fire"));
+        assert!(args.switch("--ppr"));
         assert_eq!(args.positional, ["the", "cue"]);
     }
 
@@ -1267,6 +1916,27 @@ mod tests {
     fn search_as_of_needs_a_timestamp() {
         let err = refused("search", &["--as-of"]);
         assert!(err.contains("--as-of needs a value"), "{err}");
+    }
+
+    #[test]
+    fn retract_keeps_the_id_and_the_deed_apart() {
+        let args = run_args("retract", &["abc", "--why", "deed-test-x"]);
+        assert_eq!(args.first(), Some("abc"));
+        assert_eq!(args.value("--why"), Some("deed-test-x"));
+        assert!(args.value("--workspace").is_none());
+        let args = run_args(
+            "retract",
+            &["--workspace", "seat", "--why", "deed-test-x", "abc"],
+        );
+        assert_eq!(args.value("--workspace"), Some("seat"));
+        assert_eq!(args.value("--why"), Some("deed-test-x"));
+        assert_eq!(args.first(), Some("abc"));
+        let args = run_args("retract", &["abc"]);
+        assert!(args.value("--why").is_none());
+        assert_eq!(args.first(), Some("abc"));
+        let err = refused("retract", &["abc", "extra"]);
+        assert!(err.contains("at most 1 argument"), "{err}");
+        assert!(verb_usage("retract").contains("packset retract ID"));
     }
 
     #[test]
@@ -1304,10 +1974,19 @@ mod tests {
     fn status_all_is_the_global_count() {
         let args = run_args("status", &["--all"]);
         assert!(args.switch("--all"));
+        assert!(!args.switch("--capnp"));
         assert!(args.first().is_none());
-        let args = run_args("status", &["seat"]);
+        let args = run_args("status", &["--capnp", "seat"]);
         assert!(!args.switch("--all"));
+        assert!(args.switch("--capnp"));
         assert_eq!(args.first(), Some("seat"));
+    }
+
+    #[test]
+    fn capnp_switch_is_accepted_on_read_verbs() {
+        assert!(run_args("search", &["--capnp", "fusion"]).switch("--capnp"));
+        assert!(run_args("atoms", &["--capnp", "seat"]).switch("--capnp"));
+        assert!(run_args("accessions", &["--capnp", "seat"]).switch("--capnp"));
     }
 
     #[test]
@@ -1339,5 +2018,223 @@ mod tests {
             Some(v) => std::env::set_var("INSIDE_MEMORY_URL", v),
             None => std::env::remove_var("INSIDE_MEMORY_URL"),
         }
+    }
+
+    #[test]
+    fn a_different_build_names_the_two_versions_and_the_next_command() {
+        let status = serde_json::json!({"version": "0.9.21", "commit": "deadbeef"});
+        let line = super::build_mismatch("0.17.10", "84a2b0f0", &status).unwrap();
+        assert!(line.contains("0.9.21"), "{line}");
+        assert!(line.contains("deadbeef"), "{line}");
+        assert!(line.contains("0.17.10"), "{line}");
+        assert!(line.contains("84a2b0f0"), "{line}");
+        assert!(line.contains("packset stop && packset ensure"), "{line}");
+        assert!(super::build_mismatch(
+            "0.17.10",
+            "84a2b0f0",
+            &serde_json::json!({"version": "0.17.10", "commit": "84a2b0f0"})
+        )
+        .is_none());
+    }
+
+    #[test]
+    fn an_open_home_on_another_port_is_reported_without_the_sibling_wait() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path();
+        let log = home.join("log");
+        std::fs::write(&log, "the home is already open by pid 4\n").unwrap();
+        // Reserve below the ephemeral range so another parallel test's
+        // `bind(0)` cannot reclaim `other` right after `drop(listener)`.
+        let listener = support::bind();
+        let other = listener.local_addr().unwrap().port();
+        std::fs::write(home.join("port"), format!("{other}\n")).unwrap();
+        let asked = if other == 1 { 2 } else { other - 1 };
+        assert!(super::home_open_on_another_port(home, asked, &log));
+        assert!(!super::home_open_on_another_port(home, other, &log));
+        std::fs::write(&log, "cannot bind\n").unwrap();
+        assert!(!super::home_open_on_another_port(home, asked, &log));
+        drop(listener);
+        std::fs::write(&log, "already open\n").unwrap();
+        assert!(!super::home_open_on_another_port(home, asked, &log));
+    }
+
+    #[test]
+    fn a_different_home_names_both_paths_and_the_next_command() {
+        let line = super::home_mismatch_line(
+            8761,
+            "/tmp/other/pack",
+            std::path::Path::new("/tmp/this/pack"),
+        )
+        .unwrap();
+        assert!(line.contains("/tmp/other/pack"), "{line}");
+        assert!(line.contains("/tmp/this/pack"), "{line}");
+        assert!(line.contains("PACKSET_PORT="), "{line}");
+        assert!(line.contains("packset ensure"), "{line}");
+        assert!(
+            !line.contains("packset stop"),
+            "stopping would take the other pack down: {line}"
+        );
+        assert!(super::home_mismatch_line(
+            8761,
+            "/tmp/this/pack",
+            std::path::Path::new("/tmp/this/pack")
+        )
+        .is_none());
+    }
+
+    #[test]
+    fn the_first_run_line_names_the_home_and_lexical_search_without_an_embedder() {
+        let home = std::path::Path::new("/tmp/pack");
+        let lexical = super::first_run_line(home, false);
+        assert_eq!(
+            lexical,
+            "packset: home is /tmp/pack; search is lexical (no embeddings)"
+        );
+        assert_eq!(lexical.lines().count(), 1, "{lexical}");
+        let present = super::first_run_line(home, true);
+        assert_eq!(present, "packset: home is /tmp/pack");
+        assert!(
+            !present.contains("lexical") && !present.contains("embeddings"),
+            "{present}"
+        );
+        let dir = tempfile::tempdir().unwrap();
+        assert!(super::home_is_fresh(dir.path()));
+        std::fs::create_dir_all(dir.path().join("memory.lmdb")).unwrap();
+        assert!(super::home_is_fresh(dir.path()));
+        std::fs::write(dir.path().join("memory.lmdb").join("data.mdb"), b"x").unwrap();
+        assert!(!super::home_is_fresh(dir.path()));
+    }
+
+    #[test]
+    fn an_embedder_is_present_on_path_or_by_name_and_absent_when_switched_off() {
+        let dir = tempfile::tempdir().unwrap();
+        let bin = dir.path().join("packset-embed");
+        std::fs::write(&bin, b"#!/bin/sh\nexit 0\n").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mut perms = std::fs::metadata(&bin).unwrap().permissions();
+            perms.set_mode(0o755);
+            std::fs::set_permissions(&bin, perms).unwrap();
+        }
+        let path = dir.path().as_os_str();
+        assert!(super::embed_present_from(None, None, None, Some(path)));
+        for off in ["off", "0", "none", "false", "no", "OFF"] {
+            assert!(
+                !super::embed_present_from(Some(off), None, None, Some(path)),
+                "{off}"
+            );
+        }
+        assert!(super::embed_present_from(
+            Some("on"),
+            None,
+            None,
+            Some(path)
+        ));
+        let missing = dir.path().join("missing-embed");
+        let nowhere = std::ffi::OsStr::new("/no/such/packset/path");
+        assert!(!super::embed_present_from(
+            None,
+            Some(missing.as_os_str()),
+            None,
+            Some(nowhere)
+        ));
+        assert!(super::embed_present_from(
+            None,
+            Some(bin.as_os_str()),
+            None,
+            Some(nowhere)
+        ));
+    }
+
+    #[test]
+    fn an_empty_island_is_one_line_that_says_why() {
+        let missed = super::island_empty_line(
+            "demo",
+            "fusing two ballots",
+            &serde_json::json!({"seeds": 0, "weak": true, "island": []}),
+        );
+        assert_eq!(
+            missed,
+            "packset: nothing to show in demo; no claim matched \"fusing two ballots\""
+        );
+        assert_eq!(missed.lines().count(), 1, "{missed}");
+        let weak = super::island_empty_line(
+            "demo",
+            "ballots",
+            &serde_json::json!({"seeds": 1, "weak": true, "island": []}),
+        );
+        assert_eq!(
+            weak,
+            "packset: nothing to show in demo; no seed both scorers agreed on"
+        );
+        let quiet = super::island_empty_line(
+            "demo",
+            "ballots",
+            &serde_json::json!({"seeds": 2, "weak": false, "island": []}),
+        );
+        assert_eq!(
+            quiet,
+            "packset: nothing to show in demo; activation did not spread"
+        );
+    }
+
+    #[test]
+    fn an_empty_workspace_says_it_has_nothing_yet() {
+        let line = super::empty_pack_line("demo");
+        assert_eq!(
+            line,
+            "packset: nothing to show in demo; the workspace has nothing yet"
+        );
+        assert_eq!(line.lines().count(), 1, "{line}");
+    }
+
+    #[test]
+    fn an_as_of_with_nothing_live_says_so() {
+        let line = super::nothing_live_line("2026-08-01T00:00:00Z");
+        assert_eq!(line, "packset: nothing was live at 2026-08-01T00:00:00Z");
+        assert_eq!(line.lines().count(), 1, "{line}");
+    }
+
+    #[test]
+    fn printed_fields_are_two_spaces_apart() {
+        assert_eq!(super::FIELD, "  ");
+        assert!(!super::FIELD.contains('\t'));
+    }
+
+    #[test]
+    fn a_fired_id_resolves_a_unique_prefix_and_the_page_shortening() {
+        let live = [
+            "1bd8ee9e370dc5d1b6eb86aca804b15a",
+            "e7574b841812abff43b3c83e6a704d5e",
+            "abcdef01000000000000000000000000",
+            "abcdef02000000000000000000000000",
+        ];
+        assert_eq!(
+            super::resolve_fired_id("1bd8ee9e...", &live).unwrap(),
+            live[0]
+        );
+        assert_eq!(super::resolve_fired_id("e7574b84", &live).unwrap(), live[1]);
+        assert_eq!(super::resolve_fired_id(live[0], &live).unwrap(), live[0]);
+        let missed = super::resolve_fired_id("ffff...", &live).unwrap_err();
+        assert_eq!(missed, "fire: ffff... matches no claim");
+        let vague = super::resolve_fired_id("abcdef...", &live).unwrap_err();
+        assert_eq!(vague, "fire: abcdef... matches more than one claim");
+        assert_eq!(
+            super::resolve_fired_id("...", &live).unwrap_err(),
+            "fire: ... matches no claim"
+        );
+        // An exact id wins when it is also a prefix of another.
+        let nested = ["abc", "abcd"];
+        assert_eq!(super::resolve_fired_id("abc", &nested).unwrap(), "abc");
+        assert_eq!(super::resolve_fired_id("abc...", &nested).unwrap(), "abc");
+    }
+
+    #[test]
+    fn a_missing_daemon_names_the_packset_package() {
+        let err = super::missing_daemon().to_string();
+        assert!(err.contains("cargo build --release -p packset"), "{err}");
+        assert!(!err.contains("packset-daemon"), "{err}");
+        assert!(!err.contains("packset-cli"), "{err}");
     }
 }

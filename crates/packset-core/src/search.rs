@@ -9,6 +9,10 @@ use crate::{clock, record};
 
 /// A query token shorter than this matches exactly or not at all.
 pub const SHORT_EXACT: usize = 4;
+/// The most a proper prefix can score before coverage scales it down.
+/// Exact is 4. This cap plus a full point of recency stays under that,
+/// so a fresh prefix cannot tie an exact word that has aged out.
+const PREFIX_CAP: f64 = 2.5;
 /// Days over which a hit's recency weight halves.
 pub const RECENCY_HALF_LIFE_DAYS: f64 = 14.0;
 
@@ -17,8 +21,9 @@ pub const RECENCY_HALF_LIFE_DAYS: f64 = 14.0;
 /// [`Rank::Fused`] is the shipped order: a lexical ballot adds the
 /// fourteen-day half-life, and the fuse then scales by retrievability.
 /// [`Rank::Relevance`] keeps the lexical, BM25 and cosine scores and
-/// leaves that decay off, so an older lesson that shares the question's
-/// words is not cut for a fresher lookalike.
+/// leaves that decay off, so an older lesson that scores above a fresher
+/// lookalike is not cut for it. Age leaves the score, not the tie: at an
+/// equal score the newer write still leads, as in every mode ([`Tie`]).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum Rank {
     /// Recency on the lexical ballots, then the panel's retrievability.
@@ -54,14 +59,16 @@ impl Rank {
 /// The half-life added to a lexical ballot. Relevance mode adds none:
 /// one day of age is enough to put a fresh lookalike ahead of the
 /// lesson that shares its words, and the cut at k then drops the lesson.
-fn age_weight(ts: Option<&str>, now: &str, rank: Rank) -> f64 {
+#[inline]
+fn age_weight_ms(ts: Option<&str>, now_ms: Option<i64>, rank: Rank) -> f64 {
     match rank {
         Rank::Relevance => 0.0,
-        Rank::Fused => recency(ts, now),
+        Rank::Fused => recency_ms(ts, now_ms),
     }
 }
 
 /// Words carrying no signal, dropped from a query and from the text.
+/// Kept sorted for O(log N) lookup.
 pub const STOP: &[&str] = &[
     "a", "an", "and", "are", "as", "at", "be", "been", "being", "but", "by", "can", "could", "do",
     "does", "for", "from", "if", "in", "is", "it", "its", "me", "my", "no", "not", "of", "on",
@@ -70,22 +77,27 @@ pub const STOP: &[&str] = &[
     "you", "your",
 ];
 
+#[inline]
+fn is_stopword(token: &str) -> bool {
+    // Longest stopword in STOP is 6 bytes ("please", "should").
+    token.len() <= 6 && STOP.binary_search(&token).is_ok()
+}
+
 /// One atom.
 pub type Record = Map<String, Value>;
 
-/// Lowercase tokens with the stopwords dropped.
-#[must_use]
 /// Whether the lexical path folds a word to its stem. On by default;
 /// `PACKSET_STEM=off` turns it off. Measured in the README's retrieval table.
+#[must_use]
 fn stemming() -> bool {
-    !matches!(
-        std::env::var("PACKSET_STEM")
-            .unwrap_or_default()
-            .trim()
-            .to_ascii_lowercase()
-            .as_str(),
-        "off" | "0" | "no" | "false"
-    )
+    let Ok(val) = std::env::var("PACKSET_STEM") else {
+        return true;
+    };
+    let trimmed = val.trim();
+    !(trimmed.eq_ignore_ascii_case("off")
+        || trimmed == "0"
+        || trimmed.eq_ignore_ascii_case("no")
+        || trimmed.eq_ignore_ascii_case("false"))
 }
 
 /// The stemmer, built once. Snowball's English, which is Porter's suffix
@@ -95,47 +107,171 @@ fn stemmer() -> &'static rust_stemmers::Stemmer {
     ENGLISH.get_or_init(|| rust_stemmers::Stemmer::create(rust_stemmers::Algorithm::English))
 }
 
-/// Fold one token to its stem. Applied to both index and query, or neither.
-#[must_use]
-pub fn fold(token: &str) -> String {
-    if !stemming() {
-        return token.to_string();
-    }
-    // Digits or a hyphen mark an identifier, version or accession: not stemmed.
-    if token
-        .bytes()
-        .any(|b| b.is_ascii_digit() || b == b'-' || b == b'_')
-    {
+/// `_`, `-`, `.` and `/` stay inside an identifier and also divide it.
+fn is_connector(byte: u8) -> bool {
+    matches!(byte, b'_' | b'-' | b'.' | b'/')
+}
+
+#[inline]
+fn fold_with(token: &str, do_stem: bool) -> String {
+    if !do_stem || token.bytes().any(|b| b.is_ascii_digit() || is_connector(b)) {
         return token.to_string();
     }
     stemmer().stem(token).into_owned()
 }
 
-pub fn tokens(text: &str) -> Vec<String> {
-    let lower = text.to_ascii_lowercase();
-    let bytes = lower.as_bytes();
-    let mut out = Vec::new();
-    let mut i = 0usize;
-    while i < bytes.len() {
-        if bytes[i].is_ascii_alphanumeric() {
-            let start = i;
-            i += 1;
-            while i < bytes.len()
-                && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_' || bytes[i] == b'-')
-            {
-                i += 1;
+/// Fold one token to its stem. Applied to both index and query, or neither.
+#[must_use]
+pub fn fold(token: &str) -> String {
+    fold_with(token, stemming())
+}
+
+/// A camelCase or letter/digit boundary falls just before `index`.
+fn splits_before(bytes: &[u8], index: usize) -> bool {
+    let prev = bytes[index - 1];
+    let cur = bytes[index];
+    if is_connector(prev) || is_connector(cur) {
+        return false;
+    }
+    let prev_letter = prev.is_ascii_alphabetic();
+    let cur_letter = cur.is_ascii_alphabetic();
+    if (prev_letter && cur.is_ascii_digit()) || (prev.is_ascii_digit() && cur_letter) {
+        return true;
+    }
+    if prev.is_ascii_lowercase() && cur.is_ascii_uppercase() {
+        return true;
+    }
+    // `HTTPResponse` splits before the last capital of the run. A single
+    // lower letter before a digit, as in `IPv6`, stays with the run.
+    if prev.is_ascii_uppercase() && cur.is_ascii_uppercase() {
+        let Some(&next) = bytes.get(index + 1) else {
+            return false;
+        };
+        if !next.is_ascii_lowercase() {
+            return false;
+        }
+        let mut end = index + 1;
+        while end < bytes.len() && bytes[end].is_ascii_lowercase() {
+            end += 1;
+        }
+        return end - (index + 1) > 1 || bytes.get(end).is_some_and(u8::is_ascii_alphabetic);
+    }
+    false
+}
+
+/// The pieces of one identifier. Connectors are the boundaries, not pieces.
+fn identifier_parts(span: &str) -> Vec<&str> {
+    let bytes = span.as_bytes();
+    let mut parts = Vec::new();
+    let mut start = 0usize;
+    let mut index = 1usize;
+    while index < bytes.len() {
+        if is_connector(bytes[index]) {
+            if start < index {
+                parts.push(&span[start..index]);
             }
-            let token = &lower[start..i];
-            // Stopwords are dropped before folding, because the list is of
-            // words as written and a stemmer would not leave them matching it.
-            if !STOP.contains(&token) {
-                out.push(fold(token));
+            index += 1;
+            while index < bytes.len() && is_connector(bytes[index]) {
+                index += 1;
+            }
+            start = index;
+            continue;
+        }
+        if splits_before(bytes, index) {
+            parts.push(&span[start..index]);
+            start = index;
+        }
+        index += 1;
+    }
+    if start < bytes.len() {
+        parts.push(&span[start..]);
+    }
+    parts
+}
+
+/// Each maximal identifier in `text`, with connectors trimmed off the ends.
+fn for_each_span(text: &str, mut each: impl FnMut(&str)) {
+    let bytes = text.as_bytes();
+    let mut index = 0usize;
+    while index < bytes.len() {
+        if bytes[index].is_ascii_alphanumeric() || is_connector(bytes[index]) {
+            let start = index;
+            index += 1;
+            while index < bytes.len()
+                && (bytes[index].is_ascii_alphanumeric() || is_connector(bytes[index]))
+            {
+                index += 1;
+            }
+            let mut from = start;
+            let mut to = index;
+            while from < to && is_connector(bytes[from]) {
+                from += 1;
+            }
+            while to > from && is_connector(bytes[to - 1]) {
+                to -= 1;
+            }
+            if from < to {
+                each(&text[from..to]);
             }
         } else {
-            i += 1;
+            index += 1;
         }
     }
+}
+
+/// One indexed word: the spelling, and the stem the postings store.
+struct Piece {
+    surface: String,
+    folded: String,
+}
+
+/// The words [`tokens`] returns, with the spelling kept beside the stem.
+///
+/// The index and the query are both built from [`Piece::folded`], so one
+/// form of a word finds the other. [`Piece::surface`] is what was written,
+/// and search uses it to keep that spelling above a stem-only hit.
+fn pieces(text: &str) -> Vec<Piece> {
+    let do_stem = stemming();
+    let mut out = Vec::new();
+    for_each_span(text, |span| {
+        let parts = identifier_parts(span);
+        if parts.len() > 1 {
+            let joined = span.to_ascii_lowercase();
+            // The joined form is a name, so it is not stemmed.
+            if !is_stopword(&joined) {
+                out.push(Piece {
+                    folded: joined.clone(),
+                    surface: joined,
+                });
+            }
+        }
+        for part in parts {
+            let lower = part.to_ascii_lowercase();
+            // Stopwords are dropped before folding. The list is the words
+            // as written, and a stemmer would not leave them matching it.
+            if !is_stopword(&lower) {
+                out.push(Piece {
+                    folded: fold_with(&lower, do_stem),
+                    surface: lower,
+                });
+            }
+        }
+    });
     out
+}
+
+/// Lowercase tokens with the stopwords dropped.
+///
+/// An identifier is kept whole and also split on `_`, `-`, `.`, `/`, a
+/// letter/digit edge and a camelCase boundary. `list_scans` and `list scans`
+/// share `list` and the stem of `scans`, and `SHA-1` shares its pieces with
+/// `sha1`. The joined form is the name as written, so a query that spells
+/// the identifier still matches it exactly. The lexical index is built from
+/// these tokens when a pack is searched. The atoms on disk are unchanged,
+/// so an existing pack needs no rebuild.
+#[must_use]
+pub fn tokens(text: &str) -> Vec<String> {
+    pieces(text).into_iter().map(|piece| piece.folded).collect()
 }
 
 /// Paragraphs, or lines when the text is one block.
@@ -189,10 +325,10 @@ pub fn edits(a: &str, b: &str) -> usize {
     if a.len().abs_diff(b.len()) > 1 {
         return 2;
     }
-    let (short, long) = if a.len() > b.len() { (b, a) } else { (a, b) };
-    if short.len() == long.len() {
-        return short.iter().zip(long).filter(|(x, y)| x != y).count();
+    if a.len() == b.len() {
+        return a.iter().zip(b).filter(|(x, y)| x != y).count();
     }
+    let (short, long) = if a.len() > b.len() { (b, a) } else { (a, b) };
     let (mut i, mut j, mut diffs) = (0usize, 0usize, 0usize);
     while i < short.len() && j < long.len() {
         if short[i] == long[j] {
@@ -207,6 +343,42 @@ pub fn edits(a: &str, b: &str) -> usize {
         }
     }
     diffs + (long.len() - j)
+}
+
+/// Fast-path check for `edits(a, b) <= 1` with early exit on the 2nd mismatch.
+#[inline]
+fn edits_within_one(a: &str, b: &str) -> bool {
+    let (a, b) = (a.as_bytes(), b.as_bytes());
+    if a.len() == b.len() {
+        let mut diffs = 0usize;
+        for (&x, &y) in a.iter().zip(b) {
+            if x != y {
+                diffs += 1;
+                if diffs > 1 {
+                    return false;
+                }
+            }
+        }
+        return true;
+    }
+    if a.len().abs_diff(b.len()) > 1 {
+        return false;
+    }
+    let (short, long) = if a.len() > b.len() { (b, a) } else { (a, b) };
+    let (mut i, mut j, mut diffs) = (0usize, 0usize, 0usize);
+    while i < short.len() && j < long.len() {
+        if short[i] == long[j] {
+            i += 1;
+            j += 1;
+            continue;
+        }
+        diffs += 1;
+        j += 1;
+        if diffs > 1 {
+            return false;
+        }
+    }
+    diffs + (long.len() - j) <= 1
 }
 
 /// How well one query token answers to one text token.
@@ -224,28 +396,43 @@ pub fn token_score(query: &str, hay: &str) -> f64 {
         return 0.0;
     }
     if hay.starts_with(query) {
-        return 3.0;
+        // Four letters of a long identifier cover little of it and score
+        // far under a word. A near-complete prefix stays under the cap.
+        let coverage = query.len() as f64 / hay.len() as f64;
+        return PREFIX_CAP * coverage;
     }
-    if hay.contains(query) {
+    if hay.len() > query.len() && hay.contains(query) {
         return 2.0;
     }
-    if edits(query, hay) <= 1 {
+    if edits_within_one(query, hay) {
         return 1.5;
     }
     0.0
 }
 
-/// Half-life decay on a timestamp. A missing one counts as current.
-#[must_use]
-pub fn recency(ts: Option<&str>, now: &str) -> f64 {
+/// Half-life decay on a timestamp against a pre-parsed `now_ms`.
+#[inline]
+fn recency_ms(ts: Option<&str>, now_ms: Option<i64>) -> f64 {
     let Some(ts) = ts.filter(|t| !t.is_empty()) else {
         return 1.0;
     };
-    if clock::parse_millis(ts).is_none() {
+    let Some(a) = clock::parse_millis(ts) else {
+        return 1.0;
+    };
+    let days = match now_ms {
+        Some(b) => ((b - a) as f64 / 86_400_000.0).max(0.0),
+        None => 0.0,
+    };
+    if days == 0.0 {
         return 1.0;
     }
-    let days = clock::elapsed_days(ts, now);
     0.5f64.powf(days / RECENCY_HALF_LIFE_DAYS)
+}
+
+/// Half-life decay on a timestamp. A missing one counts as current.
+#[must_use]
+pub fn recency(ts: Option<&str>, now: &str) -> f64 {
+    recency_ms(ts, clock::parse_millis(now))
 }
 
 /// The best each query token can do against the text, summed.
@@ -258,13 +445,143 @@ pub fn text_score(query_tokens: &[String], text: &str) -> f64 {
 /// does against any token of the text, summed.
 #[must_use]
 pub fn tokens_score(query_tokens: &[String], hay: &[String]) -> f64 {
+    tokens_score_bounded(query_tokens, hay, 0.0)
+}
+
+/// Exact [`tokens_score`] that aborts early as soon as the maximum possible
+/// score from the remaining query tokens cannot reach `min_rel`.
+#[inline]
+fn tokens_score_bounded(query_tokens: &[String], hay: &[String], min_rel: f64) -> f64 {
     if hay.is_empty() {
         return 0.0;
     }
-    query_tokens
+    let q_count = query_tokens.len();
+    if min_rel > 0.0 && (q_count as f64) * 4.0 + 1e-12 < min_rel {
+        return 0.0;
+    }
+    let mut sum = 0.0_f64;
+    for (i, q) in query_tokens.iter().enumerate() {
+        let rem_max = ((q_count - 1 - i) as f64) * 4.0;
+        let need = min_rel - sum - rem_max;
+        if need > 4.0 + 1e-12 {
+            return 0.0;
+        }
+        let qs = q.as_str();
+        if qs.is_empty() {
+            if sum + rem_max + 1e-12 < min_rel {
+                return 0.0;
+            }
+            continue;
+        }
+        let qlen = qs.len();
+        if qlen < SHORT_EXACT {
+            if hay.iter().any(|h| h.as_str() == qs) {
+                sum += 4.0;
+            }
+            if sum + rem_max + 1e-12 < min_rel {
+                return 0.0;
+            }
+            continue;
+        }
+        let check_prefix = need <= 3.0 + 1e-12;
+        let check_contains = need <= 2.0 + 1e-12;
+        let check_edits = need <= 1.5 + 1e-12;
+        let mut best = 0.0_f64;
+        for h in hay {
+            let hs = h.as_str();
+            if hs == qs {
+                best = 4.0;
+                break;
+            }
+            if check_prefix && best < 3.0 && hs.starts_with(qs) {
+                best = 3.0;
+                continue;
+            }
+            if check_contains && best < 2.0 && hs.len() > qlen && hs.contains(qs) {
+                best = 2.0;
+                continue;
+            }
+            if check_edits && best < 1.5 && qlen.abs_diff(hs.len()) <= 1 && edits_within_one(qs, hs)
+            {
+                best = 1.5;
+            }
+        }
+        sum += best;
+        if sum + rem_max + 1e-12 < min_rel {
+            return 0.0;
+        }
+    }
+    sum
+}
+
+/// Share of a term's weight kept when the record carries another form of
+/// the word. The spelling that was asked for keeps the whole weight, so
+/// it ranks above the stem. A term the record does not carry adds nothing,
+/// and the terms it does carry still rank the record.
+const STEM_MATCH: f64 = 0.5;
+
+fn spelled_as_asked(piece: &Piece, have: &[Piece]) -> bool {
+    have.iter().any(|got| got.surface == piece.surface)
+}
+
+fn shares_stem(piece: &Piece, have: &[Piece]) -> bool {
+    have.iter().any(|got| got.folded == piece.folded)
+}
+
+/// Full weight for the asked spelling, a prefix, or an edit. Half weight
+/// when the record has the stem under a different spelling.
+fn scale_stem(score: f64, piece: &Piece, have: &[Piece]) -> f64 {
+    if score == 0.0 || spelled_as_asked(piece, have) {
+        return score;
+    }
+    if shares_stem(piece, have) {
+        return score * STEM_MATCH;
+    }
+    score
+}
+
+/// [`tokens_score`] with a stem-only hit at [`STEM_MATCH`].
+fn lexical_term_score(asked: &[Piece], hay: &[String], have: &[Piece]) -> f64 {
+    if hay.is_empty() {
+        return 0.0;
+    }
+    asked
         .iter()
-        .map(|q| hay.iter().map(|h| token_score(q, h)).fold(0.0f64, f64::max))
+        .map(|piece| {
+            let best = hay
+                .iter()
+                .map(|term| token_score(&piece.folded, term))
+                .fold(0.0f64, f64::max);
+            scale_stem(best, piece, have)
+        })
         .sum()
+}
+
+/// The weighted query is the folded words of the question, each at weight one.
+/// An expanded query carries other weights and is left as the scorer wrote it.
+fn plain_word_query(asked: &[Piece], query: &[(String, f64)]) -> bool {
+    asked.len() == query.len()
+        && asked
+            .iter()
+            .zip(query)
+            .all(|(piece, (term, weight))| piece.folded == *term && *weight == 1.0)
+}
+
+/// Weight to take off a plain query for pieces that matched only by stem.
+fn stem_penalty(
+    have: &[Piece],
+    asked: &[Piece],
+    query: &[(String, f64)],
+    mut share_of: impl FnMut(&str, f64) -> f64,
+) -> f64 {
+    let mut penalty = 0.0;
+    for (piece, (term, weight)) in asked.iter().zip(query) {
+        if spelled_as_asked(piece, have) || !shares_stem(piece, have) {
+            continue;
+        }
+        penalty += (1.0 - STEM_MATCH) * share_of(term, *weight);
+    }
+    penalty
 }
 
 fn trust_of(atom: &Record) -> f64 {
@@ -278,19 +595,28 @@ fn atom_in_set(atom: &Record, set: Option<&str>) -> bool {
     }
 }
 
-fn file_hits(field: &str, text: &str, qtoks: &[String], bias: f64) -> Vec<Value> {
+fn file_hits(field: &str, text: &str, asked: &[Piece], bias: f64) -> Vec<Value> {
     paragraphs(text)
         .into_iter()
         .filter_map(|para| {
-            let score = text_score(qtoks, &para);
+            let have = pieces(&para);
+            let hay: Vec<String> = have.iter().map(|piece| piece.folded.clone()).collect();
+            let score = lexical_term_score(asked, &hay, &have);
             (score != 0.0).then(|| {
-                json!({
+                // A card is a file the person edits, so its labels are read
+                // off the paragraph rather than stored beside it.
+                let labels = record::flag_labels(&para);
+                let mut hit = json!({
                     "field": field,
                     "id": Value::Null,
                     "kind": field,
                     "text": para,
                     "score": score + bias,
-                })
+                });
+                if !labels.is_empty() {
+                    hit[record::LABELS] = json!(labels);
+                }
+                hit
             })
         })
         .collect()
@@ -300,7 +626,7 @@ fn file_hits(field: &str, text: &str, qtoks: &[String], bias: f64) -> Vec<Value>
 /// survivors only. Order matches `sort_hits`.
 struct TopK<'a> {
     k: usize,
-    // A min-heap on (score, id) through `Reverse`, so the root is the weakest
+    // A min-heap on (score, tie) through `Reverse`, so the root is the weakest
     // survivor and is what a stronger candidate displaces.
     heap: std::collections::BinaryHeap<std::cmp::Reverse<Candidate<'a>>>,
 }
@@ -309,7 +635,7 @@ struct TopK<'a> {
 #[derive(Debug, Clone, Copy)]
 struct Candidate<'a> {
     score: f64,
-    id: &'a str,
+    tie: Tie<'a>,
     ordinal: usize,
 }
 
@@ -325,12 +651,20 @@ impl PartialOrd for Candidate<'_> {
     }
 }
 impl Ord for Candidate<'_> {
-    /// Greater is better: higher score, then the id that sorts first.
+    /// Greater is better: higher score, then the [`Tie`] that goes first.
     fn cmp(&self, other: &Self) -> std::cmp::Ordering {
-        self.score
-            .partial_cmp(&other.score)
-            .unwrap_or(std::cmp::Ordering::Equal)
-            .then_with(|| other.id.cmp(self.id))
+        let a = if self.score.is_finite() {
+            self.score
+        } else {
+            f64::NEG_INFINITY
+        };
+        let b = if other.score.is_finite() {
+            other.score
+        } else {
+            f64::NEG_INFINITY
+        };
+        a.total_cmp(&b)
+            .then_with(|| other.tie.order(self.tie))
             .then_with(|| other.ordinal.cmp(&self.ordinal))
     }
 }
@@ -359,6 +693,24 @@ impl<'a> TopK<'a> {
         }
     }
 
+    /// Weakest surviving score once the top-k buffer is full, else `-inf`.
+    #[inline]
+    fn threshold(&self) -> f64 {
+        if self.heap.len() < self.k {
+            f64::NEG_INFINITY
+        } else {
+            self.heap
+                .peek()
+                .map_or(f64::NEG_INFINITY, |std::cmp::Reverse(c)| {
+                    if c.score.is_finite() {
+                        c.score
+                    } else {
+                        f64::NEG_INFINITY
+                    }
+                })
+        }
+    }
+
     /// Best first.
     fn into_sorted(self) -> Vec<Candidate<'a>> {
         let mut out: Vec<Candidate<'a>> = self.heap.into_iter().map(|r| r.0).collect();
@@ -384,33 +736,66 @@ fn atom_hit(atom: &Record, score: f64) -> Value {
     if let Some(source) = atom.get("source").filter(|s| !s.is_null()) {
         hit["source"] = source.clone();
     }
+    if let Some(labels) = atom.get(record::LABELS).filter(|l| l.is_array()) {
+        hit[record::LABELS] = labels.clone();
+    }
     hit
 }
 
-/// The id an atom sorts by on a tie.
-fn id_of(atom: &Record) -> &str {
-    atom.get("id").and_then(Value::as_str).unwrap_or("")
+/// What two equal scores are told apart by, on the lexical, dense and
+/// fused paths alike: the newer first write (`ts`) leads, then the field
+/// and the id that sort first. Recall orders its ties the same way.
+///
+/// Newer first, because of two claims a question cannot tell apart the
+/// later was written knowing the earlier, and because the shipped score
+/// leans the same way: the lexical half-life lifts the newer of two equal
+/// claims, so the tie never runs against it. A hit with no `ts` that
+/// parses, a card's paragraph among them, follows every hit that has one.
+/// The id makes the order total, so an answer does not depend on the
+/// order its atoms were stored in.
+#[derive(Debug, Clone, Copy)]
+struct Tie<'a> {
+    ts: Option<&'a str>,
+    field: &'a str,
+    id: &'a str,
 }
 
-/// Score descending, then field, then id: a total order.
+impl<'a> Tie<'a> {
+    fn of_atom(atom: &'a Record) -> Self {
+        Self {
+            ts: atom.get("ts").and_then(Value::as_str),
+            field: "atom",
+            id: atom.get("id").and_then(Value::as_str).unwrap_or(""),
+        }
+    }
+
+    fn of_hit(hit: &'a Value) -> Self {
+        Self {
+            ts: hit["ts"].as_str(),
+            field: hit["field"].as_str().unwrap_or(""),
+            id: hit["id"].as_str().unwrap_or(""),
+        }
+    }
+
+    /// `Less` when `self` goes first.
+    fn order(self, other: Self) -> std::cmp::Ordering {
+        // Read as instants: a caller's own stamp is stored as written, and
+        // as text `00Z` sorts after `00.000Z`, the same instant.
+        let written = |ts: Option<&str>| ts.and_then(clock::parse_millis);
+        written(other.ts)
+            .cmp(&written(self.ts))
+            .then_with(|| self.field.cmp(other.field))
+            .then_with(|| self.id.cmp(other.id))
+    }
+}
+
+/// Score descending, then [`Tie`]: a total order.
 fn sort_hits(hits: &mut [Value]) {
     hits.sort_by(|a, b| {
-        let sa = a["score"].as_f64().unwrap_or(0.0);
-        let sb = b["score"].as_f64().unwrap_or(0.0);
-        sb.partial_cmp(&sa)
-            .unwrap_or(std::cmp::Ordering::Equal)
-            .then_with(|| {
-                a["field"]
-                    .as_str()
-                    .unwrap_or("")
-                    .cmp(b["field"].as_str().unwrap_or(""))
-            })
-            .then_with(|| {
-                a["id"]
-                    .as_str()
-                    .unwrap_or("")
-                    .cmp(b["id"].as_str().unwrap_or(""))
-            })
+        let sa = a["score"].as_f64().filter(|v| v.is_finite()).unwrap_or(0.0);
+        let sb = b["score"].as_f64().filter(|v| v.is_finite()).unwrap_or(0.0);
+        sb.total_cmp(&sa)
+            .then_with(|| Tie::of_hit(a).order(Tie::of_hit(b)))
     });
 }
 
@@ -494,41 +879,64 @@ pub fn search_linear_with_ranked<R: Borrow<Record>>(
         kind,
         now,
     } = *ask;
-    let qtoks = tokens(query);
-    if qtoks.is_empty() {
+    let asked = pieces(query);
+    if asked.is_empty() {
         return Vec::new();
     }
     // The seat card outranks the workspace card at equal relevance, because a
     // standing preference applies wherever the question came from.
-    let mut hits = file_hits("user", user, &qtoks, 0.5);
-    hits.extend(file_hits("memory", memory, &qtoks, 0.25));
+    let mut hits = file_hits("user", user, &asked, 0.5);
+    hits.extend(file_hits("memory", memory, &asked, 0.25));
 
+    let now_ms = clock::parse_millis(now);
+    let max_age = match rank {
+        Rank::Relevance => 0.0,
+        Rank::Fused => 1.0,
+    };
     let mut best = TopK::new(limit);
     let mut owned: Vec<String>;
     for (ordinal, atom) in atoms.iter().enumerate() {
         let atom: &Record = atom.borrow();
+        let thresh = best.threshold();
+        // Safe exact lower bound on relevance needed to beat `thresh`: an atom
+        // without an explicit `trust` field has trust <= 1.0, age <= max_age,
+        // and without `due_at` cannot get the +2.0 due bonus.
+        let min_rel = if thresh.is_finite() && atom.get("trust").is_none() {
+            let max_due = if atom.get("due_at").is_none() {
+                0.0
+            } else {
+                2.0
+            };
+            (thresh - 0.1 - max_due - max_age).max(0.0)
+        } else {
+            0.0
+        };
+        if min_rel > (asked.len() as f64) * 4.0 + 1e-12 {
+            continue;
+        }
         if !serves(atom, set, kind, now) {
             continue;
         }
+        let have = atom_pieces(atom);
         let hay: &[String] = match documents.get(ordinal) {
             Some(tokens) => tokens,
             None => {
-                owned = atom_tokens(atom);
+                owned = have.iter().map(|piece| piece.folded.clone()).collect();
                 &owned
             }
         };
-        let relevance = tokens_score(&qtoks, hay);
-        let due = record::is_due(atom, now);
+        let relevance = lexical_term_score(&asked, hay, &have);
         if relevance == 0.0 {
             continue;
         }
+        let due = record::is_due(atom, now);
         let ts = atom.get("ts").and_then(Value::as_str);
         best.offer(Candidate {
             score: relevance
                 + 0.1 * trust_of(atom)
-                + age_weight(ts, now, rank)
+                + age_weight_ms(ts, now_ms, rank)
                 + if due { 2.0 } else { 0.0 },
-            id: id_of(atom),
+            tie: Tie::of_atom(atom),
             ordinal,
         });
     }
@@ -540,23 +948,32 @@ pub fn search_linear_with_ranked<R: Borrow<Record>>(
     hits
 }
 
-/// The tokens one atom is searchable by: its text and its entities.
-///
-/// One definition, because the corpus that counts terms and the document that
-/// is scored against those counts have to agree about what a document is.
-#[must_use]
-pub fn atom_tokens(atom: &Record) -> Vec<String> {
+fn atom_pieces(atom: &Record) -> Vec<Piece> {
     let text = atom.get("text").and_then(Value::as_str).unwrap_or("");
-    let mut out = tokens(text);
+    let mut out = pieces(text);
     if let Some(Value::Array(items)) = atom.get("entities") {
         for item in items {
             let name = item
                 .as_str()
                 .map_or_else(|| item.to_string(), str::to_string);
-            out.extend(tokens(&name));
+            out.extend(pieces(&name));
         }
     }
     out
+}
+
+/// The tokens one atom is searchable by: its text and its entities.
+///
+/// Text and entities both go through [`tokens`], so an identifier in either
+/// place keeps its joined form and its pieces. One definition, because the
+/// corpus that counts terms and the document that is scored against those
+/// counts have to agree about what a document is.
+#[must_use]
+pub fn atom_tokens(atom: &Record) -> Vec<String> {
+    atom_pieces(atom)
+        .into_iter()
+        .map(|piece| piece.folded)
+        .collect()
 }
 
 /// The pack scored by BM25 over `index`, a second ballot beside the scan.
@@ -603,10 +1020,13 @@ fn lexical_hits<R: Borrow<Record>>(
     scorer: crate::bm25::Scorer,
     rank: Rank,
 ) -> Vec<Value> {
-    let qtoks = tokens(ask.query);
     // Each word asked for once, which is the unweighted query written as a
-    // weighted one so both paths score through the same code.
-    let weighted: Vec<(String, f64)> = qtoks.into_iter().map(|term| (term, 1.0)).collect();
+    // weighted one so both paths score through the same code. The folded
+    // form is the posting; the spelling is read again when the hit is weighed.
+    let weighted: Vec<(String, f64)> = pieces(ask.query)
+        .into_iter()
+        .map(|piece| (piece.folded, 1.0))
+        .collect();
     bm25_hits(ask, index, &weighted, scorer, rank)
 }
 
@@ -633,7 +1053,18 @@ pub fn search_bm25_expanded<R: Borrow<Record>>(
         return Vec::new();
     }
     let mut first = index.score(&qtoks);
-    first.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+    let tie = |ordinal: usize| {
+        ask.atoms
+            .get(ordinal)
+            .map(|atom| Tie::of_atom(atom.borrow()))
+    };
+    first.sort_by(|a, b| {
+        b.1.total_cmp(&a.1).then_with(|| {
+            tie(a.0)
+                .zip(tie(b.0))
+                .map_or(std::cmp::Ordering::Equal, |(x, y)| x.order(y))
+        })
+    });
     first.truncate(RM3_DOCS);
     let feedback: Vec<(&[String], f64)> = first
         .iter()
@@ -661,6 +1092,8 @@ fn bm25_hits<R: Borrow<Record>>(
     scorer: crate::bm25::Scorer,
     rank: Rank,
 ) -> Vec<Value> {
+    let asked = pieces(ask.query);
+    let plain = plain_word_query(&asked, query);
     let Ask {
         user,
         memory,
@@ -671,14 +1104,22 @@ fn bm25_hits<R: Borrow<Record>>(
         kind,
         now,
     } = *ask;
-    if query.is_empty() || index.is_empty() {
+    if limit == 0 || query.is_empty() || index.is_empty() {
         return Vec::new();
     }
 
     let mut hits: Vec<Value> = Vec::new();
     for (field, text, bias) in [("user", user, 0.5), ("memory", memory, 0.25)] {
         for para in paragraphs(text) {
-            let relevance = index.score_foreign_weighted_by(scorer, query, &tokens(&para));
+            let doc = tokens(&para);
+            let mut relevance = index.score_foreign_weighted_by(scorer, query, &doc);
+            if plain && relevance > 0.0 {
+                let have = pieces(&para);
+                let penalty = stem_penalty(&have, &asked, query, |term, weight| {
+                    index.score_foreign_weighted_by(scorer, &[(term.to_string(), weight)], &doc)
+                });
+                relevance = (relevance - penalty).max(0.0);
+            }
             if relevance == 0.0 {
                 continue;
             }
@@ -694,26 +1135,143 @@ fn bm25_hits<R: Borrow<Record>>(
 
     // Only the best `limit` atoms are built; nothing below them can reach the
     // final cut past the cards.
+    let now_ms = clock::parse_millis(now);
+    let max_age = match rank {
+        Rank::Relevance => 0.0,
+        Rank::Fused => 1.0,
+    };
     let mut best = TopK::new(limit);
-    for (ordinal, relevance) in index.score_weighted_by(scorer, query) {
+    index.score_weighted_by_each(scorer, query, |ordinal, mut relevance| {
         let Some(atom) = atoms.get(ordinal) else {
-            continue;
+            return;
         };
         let atom: &Record = atom.borrow();
+        // Safe exact fast-skip: when an atom carries no explicit `trust` key,
+        // `trust_of(atom)` is guaranteed <= 1.0 and `age_weight` <= `max_age`.
+        let thresh = best.threshold();
+        if thresh.is_finite() && relevance + 0.1 + max_age < thresh && atom.get("trust").is_none() {
+            return;
+        }
         if !serves(atom, set, kind, now) {
-            continue;
+            return;
+        }
+        if plain {
+            let have = atom_pieces(atom);
+            let penalty = stem_penalty(&have, &asked, query, |term, weight| {
+                index.term_share(scorer, ordinal, term, weight)
+            });
+            relevance = (relevance - penalty).max(0.0);
+        }
+        if relevance == 0.0 {
+            return;
         }
         let ts = atom.get("ts").and_then(Value::as_str);
         best.offer(Candidate {
-            score: relevance + 0.1 * trust_of(atom) + age_weight(ts, now, rank),
-            id: id_of(atom),
+            score: relevance + 0.1 * trust_of(atom) + age_weight_ms(ts, now_ms, rank),
+            tie: Tie::of_atom(atom),
             ordinal,
         });
-    }
+    });
     for candidate in best.into_sorted() {
         hits.push(atom_hit(atoms[candidate.ordinal].borrow(), candidate.score));
     }
 
+    sort_hits(&mut hits);
+    hits.truncate(limit);
+    hits
+}
+
+/// [`search_bm25_ranked`] accelerated with Block-Max WAND pruning when the
+/// caller already knows a sound upper bound `max_trust` across `ask.atoms`.
+#[must_use]
+pub fn search_bm25_ranked_bounded<R: Borrow<Record>>(
+    ask: &Ask<'_, R>,
+    index: &crate::bm25::Index,
+    rank: Rank,
+    max_trust: f64,
+) -> Vec<Value> {
+    let asked = pieces(ask.query);
+    if ask.limit == 0 || asked.is_empty() || index.is_empty() {
+        return Vec::new();
+    }
+    let query: Vec<(String, f64)> = asked
+        .iter()
+        .map(|piece| (piece.folded.clone(), 1.0))
+        .collect();
+    let plain = plain_word_query(&asked, &query);
+    let Ask {
+        user,
+        memory,
+        atoms,
+        query: _,
+        limit,
+        set,
+        kind,
+        now,
+    } = *ask;
+    let scorer = crate::bm25::Scorer::default();
+    let mut hits: Vec<Value> = Vec::new();
+    for (field, text, bias) in [("user", user, 0.5), ("memory", memory, 0.25)] {
+        for para in paragraphs(text) {
+            let doc = tokens(&para);
+            let mut relevance = index.score_foreign_weighted_by(scorer, &query, &doc);
+            if plain && relevance > 0.0 {
+                let have = pieces(&para);
+                let penalty = stem_penalty(&have, &asked, &query, |term, weight| {
+                    index.score_foreign_weighted_by(scorer, &[(term.to_string(), weight)], &doc)
+                });
+                relevance = (relevance - penalty).max(0.0);
+            }
+            if relevance == 0.0 {
+                continue;
+            }
+            hits.push(json!({
+                "field": field,
+                "id": Value::Null,
+                "kind": field,
+                "text": para,
+                "score": relevance + bias,
+            }));
+        }
+    }
+    let now_ms = clock::parse_millis(now);
+    let max_age = match rank {
+        Rank::Relevance => 0.0,
+        Rank::Fused => 1.0,
+    };
+    let max_extra = 0.1 * max_trust.max(1.0) + max_age;
+    let mut best = TopK::new(limit);
+    index.score_top_k_weighted_by(scorer, &query, max_extra, |ordinal, mut relevance| {
+        if let Some(atom) = atoms.get(ordinal) {
+            let atom: &Record = atom.borrow();
+            let thresh = best.threshold();
+            if !(thresh.is_finite()
+                && relevance + 0.1 + max_age < thresh
+                && atom.get("trust").is_none())
+                && serves(atom, set, kind, now)
+            {
+                if plain {
+                    let have = atom_pieces(atom);
+                    let penalty = stem_penalty(&have, &asked, &query, |term, weight| {
+                        index.term_share(scorer, ordinal, term, weight)
+                    });
+                    relevance = (relevance - penalty).max(0.0);
+                }
+                if relevance > 0.0 {
+                    let ts = atom.get("ts").and_then(Value::as_str);
+                    best.offer(Candidate {
+                        score: relevance + 0.1 * trust_of(atom) + age_weight_ms(ts, now_ms, rank),
+                        tie: Tie::of_atom(atom),
+                        ordinal,
+                    });
+                }
+            }
+        }
+        best.threshold()
+    });
+    for candidate in best.into_sorted() {
+        hits.push(atom_hit(atoms[candidate.ordinal].borrow(), candidate.score));
+    }
     sort_hits(&mut hits);
     hits.truncate(limit);
     hits
@@ -738,25 +1296,139 @@ pub fn sparse_dot(left: &[(u32, f32)], right: &[(u32, f32)]) -> f64 {
     total
 }
 
-/// Cosine between two vectors, zero when either is empty. Normalised here:
-/// a stored vector is not assumed unit length.
+/// Cosine between two vectors, zero when either is empty or non-finite.
+/// Normalised here: a stored vector is not assumed unit length.
 #[must_use]
 pub fn cosine(left: &[f32], right: &[f32]) -> f64 {
     if left.len() != right.len() || left.is_empty() {
         return 0.0;
     }
-    let mut dot = 0.0f64;
-    let mut left_norm = 0.0f64;
-    let mut right_norm = 0.0f64;
-    for (a, b) in left.iter().zip(right) {
-        dot += f64::from(*a) * f64::from(*b);
-        left_norm += f64::from(*a) * f64::from(*a);
-        right_norm += f64::from(*b) * f64::from(*b);
+    // Accumulate across four independent lanes so LLVM can auto-vectorize with
+    // SIMD FMA. Because f32::MAX^2 (~1.15e77) is far below f64::MAX (~1.8e308),
+    // any NaN or Inf input strictly produces a non-finite norm checked below.
+    let mut d0 = 0.0_f64;
+    let mut d1 = 0.0_f64;
+    let mut d2 = 0.0_f64;
+    let mut d3 = 0.0_f64;
+    let mut l0 = 0.0_f64;
+    let mut l1 = 0.0_f64;
+    let mut l2 = 0.0_f64;
+    let mut l3 = 0.0_f64;
+    let mut r0 = 0.0_f64;
+    let mut r1 = 0.0_f64;
+    let mut r2 = 0.0_f64;
+    let mut r3 = 0.0_f64;
+    let lc = left.chunks_exact(4);
+    let rc = right.chunks_exact(4);
+    let lrem = lc.remainder();
+    let rrem = rc.remainder();
+    for (a, b) in lc.zip(rc) {
+        let (a0, a1, a2, a3) = (
+            f64::from(a[0]),
+            f64::from(a[1]),
+            f64::from(a[2]),
+            f64::from(a[3]),
+        );
+        let (b0, b1, b2, b3) = (
+            f64::from(b[0]),
+            f64::from(b[1]),
+            f64::from(b[2]),
+            f64::from(b[3]),
+        );
+        d0 += a0 * b0;
+        d1 += a1 * b1;
+        d2 += a2 * b2;
+        d3 += a3 * b3;
+        l0 += a0 * a0;
+        l1 += a1 * a1;
+        l2 += a2 * a2;
+        l3 += a3 * a3;
+        r0 += b0 * b0;
+        r1 += b1 * b1;
+        r2 += b2 * b2;
+        r3 += b3 * b3;
     }
-    if left_norm <= 0.0 || right_norm <= 0.0 {
+    let mut dot = (d0 + d1) + (d2 + d3);
+    let mut left_norm = (l0 + l1) + (l2 + l3);
+    let mut right_norm = (r0 + r1) + (r2 + r3);
+    for (&a, &b) in lrem.iter().zip(rrem) {
+        let (a, b) = (f64::from(a), f64::from(b));
+        dot += a * b;
+        left_norm += a * a;
+        right_norm += b * b;
+    }
+    if !dot.is_finite()
+        || !left_norm.is_finite()
+        || !right_norm.is_finite()
+        || left_norm <= 0.0
+        || right_norm <= 0.0
+    {
         return 0.0;
     }
-    dot / (left_norm.sqrt() * right_norm.sqrt())
+    let out = dot / (left_norm.sqrt() * right_norm.sqrt());
+    if out.is_finite() {
+        out
+    } else {
+        0.0
+    }
+}
+
+/// Cosine when `left`'s L2 norm (`left_norm`) has already been verified finite and > 0.
+#[inline]
+fn cosine_with_left_norm(left: &[f32], left_norm: f64, right: &[f32]) -> f64 {
+    if left.len() != right.len() {
+        return 0.0;
+    }
+    let mut d0 = 0.0_f64;
+    let mut d1 = 0.0_f64;
+    let mut d2 = 0.0_f64;
+    let mut d3 = 0.0_f64;
+    let mut r0 = 0.0_f64;
+    let mut r1 = 0.0_f64;
+    let mut r2 = 0.0_f64;
+    let mut r3 = 0.0_f64;
+    let lc = left.chunks_exact(4);
+    let rc = right.chunks_exact(4);
+    let lrem = lc.remainder();
+    let rrem = rc.remainder();
+    for (a, b) in lc.zip(rc) {
+        let (a0, a1, a2, a3) = (
+            f64::from(a[0]),
+            f64::from(a[1]),
+            f64::from(a[2]),
+            f64::from(a[3]),
+        );
+        let (b0, b1, b2, b3) = (
+            f64::from(b[0]),
+            f64::from(b[1]),
+            f64::from(b[2]),
+            f64::from(b[3]),
+        );
+        d0 += a0 * b0;
+        d1 += a1 * b1;
+        d2 += a2 * b2;
+        d3 += a3 * b3;
+        r0 += b0 * b0;
+        r1 += b1 * b1;
+        r2 += b2 * b2;
+        r3 += b3 * b3;
+    }
+    let mut dot = (d0 + d1) + (d2 + d3);
+    let mut right_norm_sq = (r0 + r1) + (r2 + r3);
+    for (&a, &b) in lrem.iter().zip(rrem) {
+        let (a, b) = (f64::from(a), f64::from(b));
+        dot += a * b;
+        right_norm_sq += b * b;
+    }
+    if !dot.is_finite() || !right_norm_sq.is_finite() || right_norm_sq <= 0.0 {
+        return 0.0;
+    }
+    let out = dot / (left_norm * right_norm_sq.sqrt());
+    if out.is_finite() {
+        out
+    } else {
+        0.0
+    }
 }
 
 /// The vector an atom carries, if it carries one.
@@ -789,21 +1461,6 @@ pub fn max_sim(query: &[Vec<f32>], document: &[Vec<f32>]) -> f64 {
         .sum()
 }
 
-/// The vector for `ordinal`, from the cache when it was passed in, else
-/// parsed from the record. A cache hit does not rebuild the JSON array.
-fn vector_at<'a>(
-    vectors: &'a [Option<&'a [f32]>],
-    ordinal: usize,
-    atom: &'a Record,
-) -> Option<std::borrow::Cow<'a, [f32]>> {
-    if let Some(Some(vector)) = vectors.get(ordinal) {
-        if !vector.is_empty() {
-            return Some(std::borrow::Cow::Borrowed(*vector));
-        }
-    }
-    embedding_of(atom).map(std::borrow::Cow::Owned)
-}
-
 /// The dense ballot. Atoms without a stored vector are skipped, not scored
 /// zero: a missing encoder is not a vote.
 ///
@@ -814,18 +1471,23 @@ fn vector_at<'a>(
 /// fuse reads those scores.
 #[must_use]
 pub fn search_dense<R: Borrow<Record>>(ask: &Ask<'_, R>, query: &[f32]) -> Vec<Value> {
-    search_dense_at(ask, query, &[])
+    search_dense_at(ask, query, |ordinal| {
+        ask.atoms
+            .get(ordinal)
+            .and_then(|atom| embedding_of(atom.borrow()))
+    })
 }
 
-/// [`search_dense`] when the caller already holds the vectors as floats.
-/// `vectors[i]` belongs to `ask.atoms[i]`. An empty slice, or a missing
-/// slot, is read from the record's JSON array.
+/// [`search_dense`] when the caller can produce atom `ordinal`'s floats.
+/// A missing vector is skipped, the same as a record with no array.
+/// The closure may be called again for a hit that is kept, to record the
+/// cosine.
 #[must_use]
-pub fn search_dense_at<R: Borrow<Record>>(
-    ask: &Ask<'_, R>,
-    query: &[f32],
-    vectors: &[Option<&[f32]>],
-) -> Vec<Value> {
+pub fn search_dense_at<R, F>(ask: &Ask<'_, R>, query: &[f32], mut vector_at: F) -> Vec<Value>
+where
+    R: Borrow<Record>,
+    F: FnMut(usize) -> Option<Vec<f32>>,
+{
     let Ask {
         atoms,
         limit,
@@ -837,16 +1499,21 @@ pub fn search_dense_at<R: Borrow<Record>>(
     if query.is_empty() {
         return Vec::new();
     }
+    let query_norm_sq: f64 = query.iter().map(|&v| f64::from(v) * f64::from(v)).sum();
+    if !query_norm_sq.is_finite() || query_norm_sq <= 0.0 {
+        return Vec::new();
+    }
+    let query_norm = query_norm_sq.sqrt();
     let mut best = TopK::new(limit);
     for (ordinal, atom) in atoms.iter().enumerate() {
         let atom: &Record = atom.borrow();
         if !serves(atom, set, kind, now) {
             continue;
         }
-        let Some(vector) = vector_at(vectors, ordinal, atom) else {
+        let Some(vector) = vector_at(ordinal) else {
             continue;
         };
-        let relevance = cosine(query, &vector);
+        let relevance = cosine_with_left_norm(query, query_norm, &vector);
         if relevance <= 0.0 {
             continue;
         }
@@ -855,7 +1522,7 @@ pub fn search_dense_at<R: Borrow<Record>>(
         // usual distance between the first cosine and the fifth.
         best.offer(Candidate {
             score: relevance + 0.1 * trust_of(atom),
-            id: id_of(atom),
+            tie: Tie::of_atom(atom),
             ordinal,
         });
     }
@@ -867,9 +1534,8 @@ pub fn search_dense_at<R: Borrow<Record>>(
             let mut hit = atom_hit(atom, c.score);
             // The plain cosine, without the tenth of trust added to the
             // score: one scale a client can set a floor on.
-            if let Some(vector) = vector_at(vectors, c.ordinal, atom) {
-                hit["cosine"] = json!((cosine(query, &vector) * 10_000.0).round() / 10_000.0);
-            }
+            let plain = c.score - 0.1 * trust_of(atom);
+            hit["cosine"] = json!((plain * 10_000.0).round() / 10_000.0);
             hit
         })
         .collect();
@@ -927,18 +1593,7 @@ pub fn due_hits<R: Borrow<Record>>(atoms: &[R], set: Option<&str>, now: &str) ->
             })
         })
         .collect();
-    hits.sort_by(|a, b| {
-        let sa = a["score"].as_f64().unwrap_or(0.0);
-        let sb = b["score"].as_f64().unwrap_or(0.0);
-        sb.partial_cmp(&sa)
-            .unwrap_or(std::cmp::Ordering::Equal)
-            .then_with(|| {
-                a["id"]
-                    .as_str()
-                    .unwrap_or("")
-                    .cmp(b["id"].as_str().unwrap_or(""))
-            })
-    });
+    sort_hits(&mut hits);
     hits
 }
 
@@ -1163,19 +1818,30 @@ mod tests {
         assert!(!fresh.is_empty());
     }
 
-    /// The bounded heap gives the list the full sort gives, ties included.
+    /// The bounded heap gives the list the full sort gives, ties included:
+    /// written times in both stamp forms, and none at all.
     #[test]
     fn the_bounded_heap_agrees_with_the_full_sort() {
+        let stamps = [
+            None,
+            Some("2026-03-01T00:00:00.000Z"),
+            Some("2026-03-01T00:00:00Z"),
+            Some("2026-02-01T00:00:00.000Z"),
+        ];
         let atoms: Vec<Record> = (0..200)
             .map(|n| {
-                json!({
+                let mut atom = json!({
                     "id": format!("atom-{:03}", (n * 37) % 200),
                     "kind": "conclusion",
                     "text": "lease token holder",
                 })
                 .as_object()
                 .expect("object")
-                .clone()
+                .clone();
+                if let Some(ts) = stamps[n % stamps.len()] {
+                    atom.insert("ts".into(), json!(ts));
+                }
+                atom
             })
             .collect();
         // Scores with plenty of ties, and a few negatives that must lose.
@@ -1185,7 +1851,7 @@ mod tests {
             for (ordinal, atom) in atoms.iter().enumerate() {
                 best.offer(Candidate {
                     score: score_of(ordinal),
-                    id: id_of(atom),
+                    tie: Tie::of_atom(atom),
                     ordinal,
                 });
             }
@@ -1256,15 +1922,189 @@ mod tests {
         }
     }
 
-    /// A stemmer is for words. An accession, a version or an identifier is a
-    /// name, and stripping a suffix off one merges two distinct things.
+    fn form_pair() -> Vec<Record> {
+        let claim = |id, text| {
+            atom(json!({
+                "id": id,
+                "kind": "lesson",
+                "text": text,
+                "ts": NOW,
+                "trust": 1.0,
+            }))
+        };
+        // `a-stem` sorts ahead of `z-exact` when the scores tie, so a tie
+        // would report the stem as the winner.
+        vec![
+            claim("a-stem", "ridge narrated video"),
+            claim("z-exact", "ridge narration video"),
+            claim("m-none", "pottery wheel glaze"),
+        ]
+    }
+
+    fn lexical_orders(atoms: &[Record], query: &str) -> (Vec<Value>, Vec<Value>) {
+        let documents: Vec<Vec<String>> = atoms.iter().map(atom_tokens).collect();
+        let index = crate::bm25::Index::build(documents.iter().map(Vec::as_slice));
+        let asked = ask("", "", atoms, query, 10, None);
+        let linear = search_linear_with(&asked, &documents);
+        let terms = search_bm25(&asked, &index);
+        (linear, terms)
+    }
+
+    fn ids_of(hits: &[Value]) -> Vec<&str> {
+        hits.iter().filter_map(|hit| hit["id"].as_str()).collect()
+    }
+
+    fn score_of(hits: &[Value], id: &str) -> f64 {
+        hits.iter()
+            .find(|hit| hit["id"].as_str() == Some(id))
+            .and_then(|hit| hit["score"].as_f64())
+            .unwrap_or(0.0)
+    }
+
+    /// `narration` and `narrated` are one word. A query written as either
+    /// form returns the record stored as the other, and leaves out a record
+    /// that shares no word.
     #[test]
-    fn a_name_is_not_stemmed() {
-        for name in ["deed-patch-notes", "sha256:abc", "v0_9_3", "utf8"] {
-            for token in tokens(name) {
-                assert_eq!(fold(&token), token, "{name} was folded through {token}");
+    fn a_query_for_one_form_finds_the_record_stored_as_another() {
+        assert_eq!(
+            fold("narration"),
+            fold("narrated"),
+            "narration and narrated share a stem"
+        );
+        let atoms = form_pair();
+        for query in ["narration", "narrated"] {
+            let (linear, terms) = lexical_orders(&atoms, query);
+            for (path, hits) in [("scan", &linear), ("bm25", &terms)] {
+                let ids = ids_of(hits);
+                assert!(
+                    ids.contains(&"z-exact"),
+                    "{path} {query} missed the narration record: {ids:?}"
+                );
+                assert!(
+                    ids.contains(&"a-stem"),
+                    "{path} {query} missed the narrated record: {ids:?}"
+                );
+                assert!(
+                    !ids.contains(&"m-none"),
+                    "{path} {query} kept an unrelated record: {ids:?}"
+                );
             }
         }
+    }
+
+    /// The record that spells the word as asked ranks above the other form.
+    /// The stem's id would win a tie, so this is the weight, not the id.
+    #[test]
+    fn an_exact_spelling_ranks_above_a_stem_only_match() {
+        let atoms = form_pair();
+        for (query, exact, stemmed) in [
+            ("narration", "z-exact", "a-stem"),
+            ("narrated", "a-stem", "z-exact"),
+        ] {
+            let (linear, terms) = lexical_orders(&atoms, query);
+            for (path, hits) in [("scan", &linear), ("bm25", &terms)] {
+                let ids = ids_of(hits);
+                assert_eq!(ids.first().copied(), Some(exact), "{path} {query}: {ids:?}");
+                assert!(
+                    score_of(hits, exact) > score_of(hits, stemmed),
+                    "{path} {query}: exact {} vs stem {}",
+                    score_of(hits, exact),
+                    score_of(hits, stemmed)
+                );
+            }
+        }
+    }
+
+    /// A query that shares some of its words, including another form of one
+    /// of them, keeps that record. A record that shares nothing stays out.
+    #[test]
+    fn a_partial_word_overlap_stays_ranked() {
+        let claim = |id, text| {
+            atom(json!({
+                "id": id,
+                "kind": "lesson",
+                "text": text,
+                "ts": NOW,
+                "trust": 1.0,
+            }))
+        };
+        let atoms = vec![
+            claim("a-one", "quarry stones"),
+            claim("b-some", "ridge narrated marker"),
+            claim("c-all", "ridge narration quarry"),
+            claim("d-none", "pottery wheel glaze"),
+        ];
+        let (linear, terms) = lexical_orders(&atoms, "ridge narration quarry");
+        for (path, hits) in [("scan", &linear), ("bm25", &terms)] {
+            let ids = ids_of(hits);
+            assert_eq!(
+                ids,
+                vec!["c-all", "b-some", "a-one"],
+                "{path} dropped a partial overlap: {ids:?}"
+            );
+        }
+    }
+
+    /// A stemmer is for words. The joined identifier is a name, and stripping
+    /// a suffix off it merges two distinct things. A word split out of it
+    /// may fold.
+    #[test]
+    fn a_name_is_not_stemmed() {
+        let notes = tokens("deed-patch-notes");
+        assert!(
+            notes.iter().any(|token| token == "deed-patch-notes"),
+            "{notes:?}"
+        );
+        assert_eq!(fold("deed-patch-notes"), "deed-patch-notes");
+        let hash = tokens("sha256:abc");
+        assert!(hash.iter().any(|token| token == "sha256"), "{hash:?}");
+        assert_eq!(fold("sha256"), "sha256");
+        let version = tokens("v0_9_3");
+        assert!(version.iter().any(|token| token == "v0_9_3"), "{version:?}");
+        assert_eq!(fold("v0_9_3"), "v0_9_3");
+        let utf = tokens("utf8");
+        assert!(utf.iter().any(|token| token == "utf8"), "{utf:?}");
+        assert_eq!(fold("utf8"), "utf8");
+    }
+
+    /// `list_scans` and `list scans` share the words, and the identifier is
+    /// still there for a query that spells it that way. The same split joins
+    /// `SHA-1` with `sha1` and `HTTP/2` with `http2`.
+    #[test]
+    fn an_identifier_matches_its_words_and_its_joined_form() {
+        let scans = tokens("list_scans");
+        assert!(scans.iter().any(|token| token == "list_scans"), "{scans:?}");
+        for word in tokens("list scans") {
+            assert!(scans.contains(&word), "{word} missing from {scans:?}");
+        }
+        let camel = tokens("listScans");
+        assert!(camel.iter().any(|token| token == "listscans"), "{camel:?}");
+        for word in tokens("list scans") {
+            assert!(camel.contains(&word), "{word} missing from {camel:?}");
+        }
+        let response = tokens("HTTPResponse");
+        assert!(response.iter().any(|token| token == "http"), "{response:?}");
+        assert!(
+            response.iter().any(|token| token == "respons"),
+            "{response:?}"
+        );
+        assert!(response.iter().all(|token| token.len() > 1), "{response:?}");
+        let broken = tokens("SHA-1");
+        let joined = tokens("sha1");
+        assert!(
+            broken.contains(&"sha".to_string()) && joined.contains(&"sha".to_string()),
+            "{broken:?} vs {joined:?}"
+        );
+        assert!(broken.contains(&"1".to_string()) && joined.contains(&"1".to_string()));
+        let slash = tokens("HTTP/2");
+        let digits = tokens("http2");
+        assert!(
+            slash.contains(&"http".to_string()) && digits.contains(&"http".to_string()),
+            "{slash:?} vs {digits:?}"
+        );
+        let address = tokens("IPv6");
+        assert!(address.iter().any(|token| token == "ipv6"), "{address:?}");
+        assert!(address.iter().any(|token| token == "ipv"), "{address:?}");
     }
 
     /// Only the terms both sides carry count, and the pass depends on both
@@ -1409,10 +2249,21 @@ mod tests {
         // "pr" is not a prefix of "prefers", or every query matches everything.
         assert_eq!(token_score("pr", "prefers"), 0.0);
         assert_eq!(token_score("pr", "pr"), 4.0);
-        assert_eq!(token_score("pref", "prefers"), 3.0);
+        let near = token_score("prefer", "prefers");
+        let early = token_score("pref", "prefers");
+        assert!(near > early, "{near} vs {early}");
+        // A fresh prefix carries at most one point of recency. That point
+        // must leave it under an exact word.
+        assert!(near + 1.0 < token_score("prefers", "prefers"), "{near}");
         assert_eq!(token_score("efer", "prefers"), 2.0);
-        assert_eq!(token_score("prefer", "prefers"), 3.0);
+        assert!(near > token_score("efer", "prefers"), "{near}");
         assert_eq!(token_score("prefrs", "prefers"), 1.5, "one edit");
+        let identifier = "scanxxxx_configuration_module_extra";
+        let short = token_score("scan", identifier);
+        assert!(
+            short + 1.0 < token_score("scan", "scan"),
+            "a four-letter prefix tied the word: {short}"
+        );
     }
 
     #[test]
@@ -1605,9 +2456,11 @@ mod tests {
     }
 
     /// Twenty-four fresh lessons and one from January, all sharing the
-    /// query words. The half-life puts the fresh ones in the top k. Relevance
-    /// mode keeps the older lesson, which ties them on the words and sorts
-    /// first by id.
+    /// query words. The January lesson is held with twice the trust, a
+    /// tenth of a point ahead of them; the half-life lifts the fresh ones by
+    /// a whole point and puts them in the top k. Relevance mode leaves age
+    /// out of the score and keeps the older lesson first. Without that
+    /// tenth it ties them, and a tie goes to the newer write in either mode.
     #[test]
     fn relevance_keeps_an_older_lesson_the_half_life_cuts() {
         let now = "2026-10-22T00:00:00.000Z";
@@ -1615,6 +2468,7 @@ mod tests {
             "id": "a-january",
             "text": "zeta quorum kept january borda lesson intact here",
             "kind": "lesson",
+            "trust": 2.0,
             "ts": "2025-01-15T00:00:00.000Z",
         }))];
         for i in 0..24 {
@@ -1622,6 +2476,7 @@ mod tests {
                 "id": format!("f-{i:02}"),
                 "text": format!("zeta quorum note{i:02} willow cedar maple birch pine"),
                 "kind": "lesson",
+                "trust": 1.0,
                 "ts": now,
             })));
         }
@@ -1640,6 +2495,37 @@ mod tests {
         let rel_ids = hit_ids(&rel);
         assert_eq!(rel_ids.len(), 20, "{rel_ids:?}");
         assert_eq!(rel_ids[0], "a-january", "{rel_ids:?}");
+    }
+
+    /// The expansion learns its words from the first pass's best
+    /// [`RM3_DOCS`]. Fourteen atoms tie on the question, so which of them it
+    /// learns from must not depend on the order they were stored in.
+    #[test]
+    fn the_expansion_does_not_depend_on_the_order_atoms_were_stored_in() {
+        let atoms: Vec<Record> = (0..14)
+            .map(|n| {
+                atom(json!({
+                    "id": format!("atom-{n:02}"),
+                    "kind": "lesson",
+                    "text": format!("lease token mark{n:02}"),
+                    "ts": NOW,
+                }))
+            })
+            .collect();
+        let expanded = |atoms: &[Record]| -> Vec<String> {
+            let documents: Vec<Vec<String>> = atoms.iter().map(atom_tokens).collect();
+            let index = crate::bm25::Index::build(documents.iter().map(Vec::as_slice));
+            let asked = ask("", "", atoms, "lease token", atoms.len(), None);
+            hit_ids(&search_bm25_expanded(&asked, &index, &documents))
+                .into_iter()
+                .map(str::to_string)
+                .collect()
+        };
+        let stored = expanded(&atoms);
+        assert_eq!(stored.len(), 14, "{stored:?}");
+        let mut reversed = atoms.clone();
+        reversed.reverse();
+        assert_eq!(expanded(&reversed), stored);
     }
 
     fn hit_ids(hits: &[Value]) -> Vec<&str> {
@@ -1683,7 +2569,10 @@ fn ballot_keys(hits: &[Value]) -> Vec<String> {
 const RRF_K0: usize = 60;
 
 /// Run the named voter; a key's weight is its position, since the voters
-/// share no score scale. Ties keep first-seen order.
+/// share no score scale. Ties keep first-seen order. Each ballot arrives
+/// in [`Tie`] order, so hits tied on every ballot leave in it; an equal
+/// vote between hits that different ballots ranked goes to the ballot
+/// passed first.
 fn fuse_scores(
     fuse: crate::panel::Fuse,
     ballots: &[Vec<String>],
@@ -1701,6 +2590,8 @@ fn fuse_scores(
         // other one reads position alone.
         Fuse::CombSum => crate::comb::combsum_merge(scored),
         Fuse::CombMnz => crate::comb::combmnz_merge(scored),
+        Fuse::Dbsf => crate::comb::dbsf_merge(scored),
+        Fuse::Convex => crate::comb::convex_merge(scored),
         Fuse::Dowdall => crate::dowdall::dowdall_merge(ballots, k),
         Fuse::Kemeny => crate::kemeny::kemeny_merge(ballots, k),
         Fuse::Schulze => crate::schulze::schulze_merge(ballots, k),
@@ -1857,24 +2748,16 @@ pub fn merge_ballots_ranked(
 /// Dropping them here would make two hits that share nothing but "the" look
 /// alike to the diversifier.
 fn raw_tokens(text: &str) -> std::collections::HashSet<String> {
-    let lower = text.to_ascii_lowercase();
-    let bytes = lower.as_bytes();
     let mut out = std::collections::HashSet::new();
-    let mut i = 0usize;
-    while i < bytes.len() {
-        if bytes[i].is_ascii_alphanumeric() {
-            let start = i;
-            i += 1;
-            while i < bytes.len()
-                && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_' || bytes[i] == b'-')
-            {
-                i += 1;
-            }
-            out.insert(lower[start..i].to_string());
-        } else {
-            i += 1;
+    for_each_span(text, |span| {
+        let parts = identifier_parts(span);
+        if parts.len() > 1 {
+            out.insert(span.to_ascii_lowercase());
         }
-    }
+        for part in parts {
+            out.insert(part.to_ascii_lowercase());
+        }
+    });
     out
 }
 

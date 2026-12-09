@@ -37,16 +37,19 @@ path = "src/bin/packset-mcp/main.rs"
 
 [dependencies]
 anyhow.workspace = true
+capnp.workspace = true
 libc = "0.2"
 packset-client.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 packset-core.workspace = true
-# The writer's: the LMDB store and the proposal log's ordered map.
-heed = "0.20"
+# The writer's: the LMDB store and the proposal log's ordered map. Records
+# are `heed::types::Bytes`, so heed's default codecs, and bincode with them,
+# are left out.
+heed = { version = "0.20", default-features = false }
 indexmap = "2"
 # The MCP surface's.
-rmcp = { version = "3.2", features = ["server", "transport-io", "transport-async-rw", "macros"] }
+rmcp = { version = "3.9", features = ["server", "transport-io", "transport-async-rw", "macros"] }
 schemars = "1"
 tokio = { version = "1", features = ["macros", "rt-multi-thread", "io-std", "signal"] }
 

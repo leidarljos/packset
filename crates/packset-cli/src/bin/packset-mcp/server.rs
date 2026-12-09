@@ -31,6 +31,23 @@ pub struct AtomRow {
     /// The cross-encoder score. Null when this hit was not reranked.
     #[serde(default)]
     pub rerank_score: Option<f64>,
+    /// Labels on the claim, `flag:credential-shaped` and the caller's own.
+    /// Empty when the claim has none.
+    pub labels: Vec<String>,
+}
+
+/// Labels on a stored atom. Empty when the record carries none.
+fn atom_labels(atom: &serde_json::Value) -> Vec<String> {
+    atom.get("labels")
+        .and_then(serde_json::Value::as_array)
+        .map(|labels| {
+            labels
+                .iter()
+                .filter_map(serde_json::Value::as_str)
+                .map(str::to_string)
+                .collect()
+        })
+        .unwrap_or_default()
 }
 
 /// What a pack is answering with, or why it is not.
@@ -102,7 +119,7 @@ impl PacksetServer {
         Parameters(args): Parameters<SearchArgs>,
     ) -> Result<Json<Vec<AtomRow>>, McpError> {
         let workspace = self.workspace_for(args.workspace.as_deref());
-        let hits = client(self.port)
+        let found = client(self.port)
             .search_ranked(
                 &workspace,
                 &args.query,
@@ -113,13 +130,16 @@ impl PacksetServer {
             )
             .map_err(down)?;
         Ok(Json(
-            hits.into_iter()
+            found
+                .hits
+                .into_iter()
                 .map(|hit| AtomRow {
                     id: hit.id,
                     text: hit.text,
                     kind: hit.kind,
                     score: hit.score,
                     rerank_score: hit.rerank_score,
+                    labels: hit.labels,
                 })
                 .collect(),
         ))
@@ -161,6 +181,7 @@ impl PacksetServer {
                         .to_string(),
                     score: 0.0,
                     rerank_score: None,
+                    labels: atom_labels(atom),
                 })
                 .collect(),
         ))
@@ -220,6 +241,7 @@ impl PacksetServer {
                         .to_string(),
                     score: 0.0,
                     rerank_score: None,
+                    labels: atom_labels(atom),
                 })
                 .collect(),
         ))
@@ -257,8 +279,8 @@ impl PacksetServer {
 #[tool_handler]
 #[prompt_handler(router = Self::prompt_router())]
 impl ServerHandler for PacksetServer {
-    fn get_info(&self) -> ServerInfo {
-        ServerInfo::new(
+    fn get_info(&self) -> ServerConfig {
+        ServerConfig::new(
             ServerCapabilities::builder()
                 .enable_tools()
                 .enable_prompts()

@@ -50,8 +50,13 @@ used when that probe does not succeed.
 `PACKSET_EMBED_MODEL_PATH`, or `user/<model>/` under the cache, is a hub
 checkout (`onnx/model.onnx` and the four tokenizer files). When those
 files are present the model is not fetched. `HF_HUB_OFFLINE=1` refuses
-the fetch. An absent encoder leaves search, island and recall on the
-lexical ballots; `ljos doctor` reads `embedder.available: false`.
+the fetch. `packsetd` starts the encoder when it begins listening.
+While that load runs, `/v1/status` reports `embedder.remaining_ms`: the
+last cold start in `load-ms` under the embed cache, minus the time
+already spent, or one second when the file is absent. The field is
+absent once the encoder is answering or unavailable. An absent encoder
+leaves search, island and recall on the lexical ballots; `ljos doctor`
+reads `embedder.available: false`.
 
 ## Architecture
 
@@ -83,18 +88,17 @@ strings, so a change to it is a change in what the daemon accepts.
 
 A write the seat asked for is stored.
 These used to stop the write, and now ride along as labels.
-`PACKSET_HOLD_AGENT_WRITES=1` is the one opt-in that still holds a write back:
+`PACKSET_HOLD_AGENT_WRITES` is ignored. An agent or hook write is stored at once.
 
 - Credential-shaped text, hidden characters, and text that instructs the reader are `warnings` on the atom.
   A card is written, and the answer carries the same lines.
 - A prose miss is `prose.warning` on every origin, including `agent-derived` and a hook write.
-- A rise in `origin` or `source.basis` is stored.
-  `provenance_floor` keeps the lowest each part has held, and `warnings` names the rise.
-  Accept raises with no such label.
-- `PACKSET_HOLD_AGENT_WRITES=1` is an opt-in hold, off unless set.
-  An `agent-derived` write and a hook write are filed as proposals and stay out of search until accept.
-  The answer is `held as proposal ID`.
-  With the variable unset, those writes are stored at once and keep their origin.
+  Prose past a card's ceiling is refused, and the file is not written.
+- A rise in `origin` or `source.basis` stays at the floor.
+  `provenance_floor` keeps the lowest each part has held, and the answer names the rise.
+  Only an accept raises an origin, and that rise carries no such label.
+- An `agent-derived` write and a hook write are stored at once and keep their origin.
+  Setting `PACKSET_HOLD_AGENT_WRITES` does not file them as proposals.
 - A cheap-model job off its point in the cycle is proposed, with `warning` on the proposal.
   Accept of a verdict other than `SUPPORTED` stores the atom and `warnings` names the verdict.
 
@@ -102,4 +106,3 @@ A malformed record, a tool dump, or a retired id still stops.
 A second writer still stops, and so does the owner token.
 A bind that is not `127.0.0.1` still stops.
 Those are the shape of a record, the one-writer file, or the address the client dials.
-The hold above stops only when the variable is set.

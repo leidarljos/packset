@@ -36,6 +36,73 @@ pub fn utcnow() -> String {
 /// since both are already on disk.
 #[must_use]
 pub fn parse_millis(text: &str) -> Option<i64> {
+    let bytes = text.as_bytes();
+    // Fast path for the canonical 24-byte `YYYY-MM-DDTHH:MM:SS.mmmZ` and
+    // 20-byte `YYYY-MM-DDTHH:MM:SSZ` forms without slicing or iterator chains.
+    if (bytes.len() == 24
+        && bytes[4] == b'-'
+        && bytes[7] == b'-'
+        && bytes[10] == b'T'
+        && bytes[13] == b':'
+        && bytes[16] == b':'
+        && bytes[19] == b'.'
+        && bytes[23] == b'Z')
+        || (bytes.len() == 20
+            && bytes[4] == b'-'
+            && bytes[7] == b'-'
+            && bytes[10] == b'T'
+            && bytes[13] == b':'
+            && bytes[16] == b':'
+            && bytes[19] == b'Z')
+    {
+        if let Some(ms) = parse_canonical_bytes(bytes) {
+            return Some(ms);
+        }
+    }
+    parse_millis_general(text)
+}
+
+#[inline]
+fn digit(b: u8) -> Option<u32> {
+    let d = b.wrapping_sub(b'0');
+    (d < 10).then_some(u32::from(d))
+}
+
+#[inline]
+fn parse_2(b: &[u8], at: usize) -> Option<u32> {
+    Some(digit(b[at])? * 10 + digit(b[at + 1])?)
+}
+
+fn parse_canonical_bytes(b: &[u8]) -> Option<i64> {
+    let year =
+        i64::from(digit(b[0])? * 1000 + digit(b[1])? * 100 + digit(b[2])? * 10 + digit(b[3])?);
+    let month = parse_2(b, 5)?;
+    let day = parse_2(b, 8)?;
+    let hour = i64::from(parse_2(b, 11)?);
+    let minute = i64::from(parse_2(b, 14)?);
+    let second = i64::from(parse_2(b, 17)?);
+    let millis = if b.len() == 24 {
+        i64::from(digit(b[20])? * 100 + digit(b[21])? * 10 + digit(b[22])?)
+    } else {
+        0
+    };
+    if !(1..=12).contains(&month)
+        || !(1..=31).contains(&day)
+        || !(0..=23).contains(&hour)
+        || !(0..=59).contains(&minute)
+        || !(0..=59).contains(&second)
+    {
+        return None;
+    }
+    let days = days_from_civil(year, month, day);
+    if civil_from_days(days) != (year, month, day) {
+        return None;
+    }
+    days.checked_mul(86_400_000)?
+        .checked_add(hour * 3_600_000 + minute * 60_000 + second * 1000 + millis)
+}
+
+fn parse_millis_general(text: &str) -> Option<i64> {
     let raw = text.trim();
     let raw = raw.strip_suffix('Z').unwrap_or(raw);
     let raw = raw.strip_suffix("+00:00").unwrap_or(raw);
@@ -44,11 +111,24 @@ pub fn parse_millis(text: &str) -> Option<i64> {
     let year: i64 = date_parts.next()?.parse().ok()?;
     let month: u32 = date_parts.next()?.parse().ok()?;
     let day: u32 = date_parts.next()?.parse().ok()?;
+    if date_parts.next().is_some() || !(1..=12).contains(&month) || !(1..=31).contains(&day) {
+        return None;
+    }
     let (clock, frac) = time.split_once('.').unwrap_or((time, "0"));
+    if frac.is_empty() || !frac.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
     let mut clock_parts = clock.split(':');
     let hour: i64 = clock_parts.next()?.parse().ok()?;
     let minute: i64 = clock_parts.next()?.parse().ok()?;
     let second: i64 = clock_parts.next().unwrap_or("0").parse().ok()?;
+    if clock_parts.next().is_some()
+        || !(0..=23).contains(&hour)
+        || !(0..=59).contains(&minute)
+        || !(0..=59).contains(&second)
+    {
+        return None;
+    }
     // A fraction is any width on disk; take milliseconds and ignore the rest.
     let mut millis = 0i64;
     for (i, ch) in frac.chars().take(3).enumerate() {
@@ -56,7 +136,11 @@ pub fn parse_millis(text: &str) -> Option<i64> {
         millis += digit * 10i64.pow(2 - i as u32);
     }
     let days = days_from_civil(year, month, day);
-    Some(days * 86_400_000 + hour * 3_600_000 + minute * 60_000 + second * 1000 + millis)
+    if civil_from_days(days) != (year, month, day) {
+        return None;
+    }
+    days.checked_mul(86_400_000)?
+        .checked_add(hour * 3_600_000 + minute * 60_000 + second * 1000 + millis)
 }
 
 /// Rewrite any stamp [`parse_millis`] accepts into the store form.
@@ -73,7 +157,9 @@ pub fn canonicalize(text: &str) -> Option<String> {
 /// A stored timestamp shifted by whole seconds, in the same format.
 #[must_use]
 pub fn shift(text: &str, seconds: i64) -> Option<String> {
-    parse_millis(text).map(|ms| format_millis(ms + seconds * 1000))
+    let ms = parse_millis(text)?;
+    let delta = seconds.checked_mul(1000)?;
+    ms.checked_add(delta).map(format_millis)
 }
 
 /// Days between two stored timestamps, floored at zero.
@@ -208,5 +294,15 @@ mod tests {
     fn a_leap_day_survives_the_round_trip() {
         let text = "2028-02-29T12:34:56.789Z";
         assert_eq!(parse_millis(text).map(format_millis).as_deref(), Some(text));
+    }
+
+    #[test]
+    fn out_of_range_dates_and_times_are_refused() {
+        assert_eq!(parse_millis("2026-13-01T00:00:00Z"), None);
+        assert_eq!(parse_millis("2026-02-30T00:00:00Z"), None);
+        assert_eq!(parse_millis("2026-01-01T25:00:00Z"), None);
+        assert_eq!(parse_millis("2026-01-01T00:60:00Z"), None);
+        assert_eq!(parse_millis("2026-01-01T00:00:00.12xZ"), None);
+        assert_eq!(shift("2026-01-01T00:00:00.000Z", i64::MAX), None);
     }
 }

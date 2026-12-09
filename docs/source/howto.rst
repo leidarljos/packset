@@ -9,8 +9,13 @@ Each section is one task. Every command finds the writer on
 Name the workspace once
 =======================
 
-A workspace is the git remote of the directory you stand in, or ``default``.
-Set ``PACKSET_WORKSPACE`` to pin one for a shell:
+With nothing set, the workspace is the checkout's origin remote, normalized
+to ``git:host/owner/repo``. Standing in this repository, ``packset status``
+reports ``git:github.com/leidarljos/packset``.
+``https://github.com/leidarljos/packset.git`` and
+``git@github.com:leidarljos/packset.git`` are that same name. A directory
+with no origin is ``dir:`` and the absolute path.
+Set ``PACKSET_WORKSPACE`` to name one for a shell:
 
 .. code:: console
 
@@ -29,9 +34,9 @@ reads and deduplication to it.
 .. code:: console
 
    $ packset pin review
-   {"instructions":"","set":"review","workspace":"demo"}
+   {"workspace":"seat","set":"review","instructions":""}
    $ packset pin
-   {"instructions":"","set":"review","workspace":"demo"}
+   {"workspace":"seat","set":"review","instructions":""}
 
 The binary prints a JSON object with ``workspace``, ``set``, and ``instructions``.
 
@@ -56,9 +61,12 @@ Retire a claim
 The pack tombstones; it does not erase. The record stays readable and stops
 being recalled.
 
+The writer answers its owner. The token is the file ``token`` in the pack
+home. With nothing else set, that home is ``~/.local/share/packset``.
+
 .. code:: console
 
-   $ curl -s $PACKSET_URL/v1/atoms/delete -d '{"workspace":"seat","id":"3f9c...","why":"deed-review-2026-09"}'
+   $ curl -s -H "Authorization: Bearer $(cat ~/.local/share/packset/token)" $PACKSET_URL/v1/atoms/delete -d '{"workspace":"seat","id":"3f9c...","why":"deed-review-2026-09"}'
 
 ``why`` names the deed that showed the claim wrong. The seat's ``ljos forget``
 does this with the same field.
@@ -69,11 +77,22 @@ Follow the citations
 A claim that names a deed accession (``deed-...`` or ``sha256:...``) is joined
 to the deed store by that id and nothing else.
 
+``deedar`` is not part of the packset install. It is the deed store,
+documented at https://leidarljos.github.io/deedar/ and installed with
+``cargo install --locked deedar-cli``. Without it, the packset commands
+print the same lists:
+
+.. code:: console
+
+   $ packset accessions seat
+   $ packset citers deed-file-note seat
+
+With ``deedar`` on ``PATH``, the accession list answers the two checks:
+
 .. code:: console
 
    $ packset accessions seat | deedar evidence -    # the bytes are intact
    $ packset accessions seat | deedar current -     # still the tip
-   $ packset citers deed-file-note seat             # the claims standing on one deed
 
 Choose the panel
 ================
@@ -112,14 +131,20 @@ On a seat's own pack of thirty claims:
    0.732  seed  5a779f5aee06da68e95edc90c1bf3cf6  Trust rows over static trust config for the seat's c
 
 The first column is activation relative to the strongest; ``seed`` marks a
-claim search found itself, the rest were reached along links. Add ``--fire``
-when the seat goes on to use the island: the strongest eight fire together
-and their links gain weight, so the next such cue walks a heavier path.
+claim search found itself, the rest were reached along links. When the cue
+activates nothing, the command prints one line that says there is nothing
+to show and why. Add ``--fire`` when the seat goes on to use the island:
+the strongest eight fire together and their links gain weight, so the next
+such cue walks a heavier path.
 
 .. code:: console
 
    $ packset island --fire settle a vote with learned trust
    $ packset fire 1bd8ee9e... e7574b84...     # or name the claims yourself
+
+``packset fire`` takes those ids. A unique prefix resolves, and a trailing
+``...`` is the shortening on the lines above. An id that matches nothing
+is an error.
 
 Turn on the dense scorer
 ========================
@@ -179,7 +204,8 @@ files only, under ``user/e5-large-v2/``.
 The pack stays on the lexical ballots without the model files or the
 binary. ``/v1/status`` then reads ``embedder.available`` false. A sitting
 still opens: doctor reads that status, and recall, island and search run
-on the lexical ballots.
+on the lexical ballots. The up line is on stderr. The pipe reads the
+JSON object.
 
 .. code:: console
 
@@ -201,10 +227,12 @@ the question's words then sits behind fresher lookalikes, and the cut at
 k never returns it. ``rank=relevance`` keeps the lexical, BM25 and cosine
 scores and leaves that decay off. The default is unchanged.
 
+``packset search --rank relevance`` prints ``packset: rank: relevance``.
+
 .. code:: console
 
    $ packset search --rank relevance --workspace seat fusion
-   $ curl -s "$PACKSET_URL/v1/search?workspace=seat&q=fusion&rank=relevance" | jq '.rank'
+   $ curl -s -H "Authorization: Bearer $(cat ~/.local/share/packset/token)" "$PACKSET_URL/v1/search?workspace=seat&q=fusion&rank=relevance" | jq '.rank'
 
 ``GET /v1/status`` lists ``search.ranks``. An older writer has no ``search``
 object, and a client should keep the default order then.
@@ -216,41 +244,97 @@ The cross-encoder rerank is measured and off by default. Ask for it per
 query with ``packset search --rerank``, ``GET /v1/search?rerank=1``, or set
 ``PACKSET_RERANK=1`` on the writer. The stage is a forward pass over the
 top 20. An absent or broken ``packset-embed`` leaves the first-stage
-order and reports ``rerank: absent``. A lone hit reports ``rerank:
-settled``: one candidate cannot be reordered, so the stage answers
-without a model call. A hit the stage scored carries ``rerank_score``,
+order and ``packset search --rerank`` prints ``packset: rerank: absent``.
+A lone hit prints ``packset: rerank: settled``: one candidate cannot be
+reordered, so the stage answers without a model call. A hit the stage scored carries ``rerank_score``,
 its cross-encoder number. The field is null when the stage did not
 score that hit, and the other fields are unchanged.
 
 .. code:: console
 
    $ packset search --rerank --workspace seat fusion
-   $ curl -s "$PACKSET_URL/v1/search?workspace=seat&q=fusion&rerank=1" | jq '.rerank'
+   $ curl -s -H "Authorization: Bearer $(cat ~/.local/share/packset/token)" "$PACKSET_URL/v1/search?workspace=seat&q=fusion&rerank=1" | jq '.rerank'
 
 Export for a handover, import from one
 ======================================
 
 .. code:: console
 
+   $ packset export --into bag/data/atoms seat
+
+The count is on stderr. Stdout is the cited accessions, one a line, and
+nothing else. That file is the handover packset writes on its own. The
+pipe needs ``deedar``, installed with ``cargo install --locked deedar-cli``
+(https://leidarljos.github.io/deedar/), which the packset install does not
+ship:
+
+.. code:: console
+
    $ packset export --into bag/data/atoms seat | deedar export --into bag/data/deeds -
 
-Import is one POST per line of the ``.jsonl``; the seat's ``ljos receive``
-with ``--import`` does that after checking the bag. Trust rows travel the same way.
+Stdout of the packset half is what the pipe reads. Import is one POST per line
+of the ``.jsonl``; the seat's ``ljos receive`` with ``--import`` does that
+after checking the bag. Trust rows travel the same way.
 
 Serve many agents
 =================
 
 One writer serves every client on the seat. The worker pool is the balance:
 ``PACKSET_WORKERS`` sets it (default 4, at most 8), and one logical write runs
-at a time so two identical claims arriving together are stored once. A burst
-waits in a queue of ``PACKSET_QUEUE`` connections (default 128) rather than
-becoming threads. Past that a request is answered 503 with ``Retry-After: 1``.
-Searches and writes that a worker has read but cannot yet run are bounded
-the same way. ``packset-client`` asks a busy writer again after 50, 150 and
-450 ms. Health, status, the workspace list and the listing without vectors
+at a time so two identical claims arriving together are stored once. One
+worker stays free for health, status and the workspace list when the pool
+has more than one. Reads, writes and maintenance (compaction, consolidate,
+sweep) each wait in their own queue. A read is served before a write, and
+maintenance runs only when both of those queues are empty. Workspaces take
+turns inside a queue, so one seat cannot fill it and leave the others
+waiting. The number running at once shrinks when a backlog is waiting and the
+requests that just finished took more than twice as long as the ones that
+ran with nothing waiting, and it grows back one at a time. On a quiet seat
+the limits stay at the ceiling and a request does not wait.
+
+A full queue answers 503 with ``Retry-After`` and does not run the request.
+On Linux, memory pressure is the ten-second stall share from
+``/proc/pressure``, smoothed with an exponentially weighted moving average,
+and the mode latches with hysteresis. One sample does not flip it, and a
+short spike has to show in the sixty-second share as well. That is the
+shape of CockroachDB admission control, which sheds background work before
+foreground writes, and of Redis ``maxmemory-policy``, which refuses one class
+of write and keeps another. While the mode is on, maintenance is paused:
+compaction, consolidate, sweep, reindex and embed backfill. A bulk write,
+one whose body is over 32 KiB, is answered 503. A small append is admitted.
+It is synced to an append log of 8 MiB (``PACKSET_APPEND_LOG_MB``) before the
+answer, so a crash keeps it, and the atom is stored. The log is the only
+reason a small append is answered 503, and then ``Retry-After`` says when to
+ask again. Shedding the small write would not free memory on a host whose
+stall is coming from other processes. Reads are turned away only when the
+machine is stalled for everyone. Other systems have no pressure files, and
+then only a full queue sheds. ``/health`` still answers. ``GET /stats`` and
+``GET /metrics`` need no token. They report each queue's depth, the shed
+counts, the limits, the smoothed pressure and the append log. ``line`` is
+``ok``, or ``busy, retrying`` when work is waiting or bulk writes are being
+turned away.
+
+The client sends ``X-Packset-Deadline``, the end of its budget. A request
+still waiting after that is not run. ``packset-client`` asks again after 503
+or 429. It waits at least ``Retry-After`` when the writer sends one, and
+otherwise 50 ms tripling up to five seconds, with jitter, for as long as
+the budget allows. A refused connection to the local writer is one sentence
+at once, ``writer is not running on 127.0.0.1:8761; packset ensure starts it``,
+unless this command just started that writer. ``packset search`` does not
+start a writer. ``packset stop`` says ``nothing of ours to stop`` and does
+not start one. When ``PACKSET_HOME`` names the pack and ``packsetd`` is on
+``PATH`` or ``PACKSET_BIN``, a command other than those two starts that
+writer once and waits out the budget for it to answer. The error after the
+budget is one sentence.
+
+``packsetd --supervise`` starts the writer and starts it again when the
+process is killed or exits with an error. A stop signal ends the loop. The
+parent does not open the pack, so it stays small, and it needs no root.
+
+Health, status, the workspace list and the listing without vectors
 that a status line reads keep one worker, so a search does not hold the last
-one. ``/health`` still answers. Reads share one parsed snapshot per write. The
-encoder runs before the write lock and is warmed at start.
+one. Reads share one parsed snapshot per write. The encoder runs before the
+write lock and is warmed at start.
 
 .. code:: console
 
