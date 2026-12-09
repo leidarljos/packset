@@ -677,13 +677,17 @@ fn query_slot() -> &'static Slot {
 }
 
 /// One pass over the pool: the first free slot's guard, if any. A
-/// poisoned slot is recovered, the way `wait_for` recovers the rerank
-/// slot, rather than failing the encode behind it.
+/// poisoned slot is recovered with `into_inner` and `clear_poison`, the
+/// same way `wait_for` and `reset_for_test` recover one.
 fn poll_slots(slots: &[Slot]) -> Option<std::sync::MutexGuard<'_, Option<Encoder>>> {
     for s in slots {
         match s.try_lock() {
             Ok(guard) => return Some(guard),
-            Err(std::sync::TryLockError::Poisoned(p)) => return Some(p.into_inner()),
+            Err(std::sync::TryLockError::Poisoned(p)) => {
+                let guard = p.into_inner();
+                s.clear_poison();
+                return Some(guard);
+            }
             Err(std::sync::TryLockError::WouldBlock) => {}
         }
     }
@@ -698,10 +702,21 @@ fn poll_slots(slots: &[Slot]) -> Option<std::sync::MutexGuard<'_, Option<Encoder
 /// that gave up under load would silently thin the panel. A query waits
 /// in [`try_encode_query`] for [`QUERY_ENCODER_WAIT`] plus one 10 ms poll.
 /// Past that budget the query ranks by words and the search answer names
-/// `rank` `lexical`, inside the caller's socket.
+/// `rank` `lexical`, inside the caller's socket. A poisoned slot is
+/// recovered with `into_inner` and `clear_poison`, the same way
+/// `reset_for_test` recovers one, and the caller keeps that guard.
 fn lock_dense() -> Option<std::sync::MutexGuard<'static, Option<Encoder>>> {
     if query_workers() <= 1 {
-        return dense_slot().lock().ok();
+        let slot = dense_slot();
+        let guard = match slot.lock() {
+            Ok(guard) => guard,
+            Err(poisoned) => {
+                let guard = poisoned.into_inner();
+                slot.clear_poison();
+                guard
+            }
+        };
+        return Some(guard);
     }
     loop {
         if let Some(guard) = poll_slots(pool_slots()) {
@@ -1060,14 +1075,19 @@ pub fn try_encode_query(text: &str) -> Option<Vec<f32>> {
         return None;
     }
     binary()?;
-    let held = match dense_slot().try_lock() {
+    let slot = dense_slot();
+    let held = match slot.try_lock() {
         Ok(guard) => guard,
-        Err(std::sync::TryLockError::Poisoned(poisoned)) => poisoned.into_inner(),
+        Err(std::sync::TryLockError::Poisoned(poisoned)) => {
+            let guard = poisoned.into_inner();
+            slot.clear_poison();
+            guard
+        }
         Err(std::sync::TryLockError::WouldBlock) => {
             if LAST_DENSE.load(Ordering::Relaxed) != 1 {
                 return None;
             }
-            match wait_for(dense_slot(), QUERY_ENCODER_WAIT) {
+            match wait_for(slot, QUERY_ENCODER_WAIT) {
                 Some(guard) => guard,
                 None => {
                     let _ = QUERY_ENCODER_WAITS_SHED.fetch_add(1, Ordering::Relaxed);
@@ -1357,9 +1377,14 @@ pub fn reap_if_older_than(limit: Duration) -> bool {
     if last == 0 || unix_ms().saturating_sub(last) < limit_ms {
         return false;
     }
-    let mut dense = match dense_slot().lock() {
+    let slot = dense_slot();
+    let mut dense = match slot.lock() {
         Ok(guard) => guard,
-        Err(poisoned) => poisoned.into_inner(),
+        Err(poisoned) => {
+            let guard = poisoned.into_inner();
+            slot.clear_poison();
+            guard
+        }
     };
     let last = LAST_EMBED.load(Ordering::Relaxed);
     if last == 0 || unix_ms().saturating_sub(last) < limit_ms {
@@ -1370,7 +1395,12 @@ pub fn reap_if_older_than(limit: Duration) -> bool {
     for slot in [rerank_slot(), late_slot(), sparse_slot()] {
         match slot.lock() {
             Ok(mut held) => *held = None,
-            Err(poisoned) => *poisoned.into_inner() = None,
+            Err(poisoned) => {
+                let mut held = poisoned.into_inner();
+                *held = None;
+                drop(held);
+                slot.clear_poison();
+            }
         }
     }
     LAST_DENSE.store(0, Ordering::Relaxed);
@@ -1566,7 +1596,11 @@ fn wait_for(
     loop {
         match slot.try_lock() {
             Ok(guard) => return Some(guard),
-            Err(std::sync::TryLockError::Poisoned(p)) => return Some(p.into_inner()),
+            Err(std::sync::TryLockError::Poisoned(p)) => {
+                let guard = p.into_inner();
+                slot.clear_poison();
+                return Some(guard);
+            }
             Err(std::sync::TryLockError::WouldBlock) => {
                 if std::time::Instant::now() >= until {
                     return None;
