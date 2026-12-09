@@ -3391,13 +3391,15 @@ impl Service {
         // A seat with no encoder reads the pack unless it named the binary.
         //
         // The projection is a child process. It runs beside the encoder
-        // attempt. A down encoder is left for a later start. The wait is
-        // `QUERY_ENCODER_WAIT` when a document batch has the live encoder,
-        // and when `encode_if_up` is encoding one query on that same slot.
-        // Past that budget this request ranks by words and `rank` is
-        // `lexical`. Scoring still uses the asked-for cut. An encoder that
-        // is already up encodes in this request. A cold encoder is started
-        // aside, and this request ranks by words.
+        // attempt. A query after a failed encode (`LAST_DENSE` is 2) ranks
+        // by words and starts nothing. A query that finds the slot empty
+        // ranks by words and starts one child aside. When another request
+        // is using the live encoder, this request waits
+        // `QUERY_ENCODER_WAIT` for it, plus one 10 ms poll when the slot
+        // stays busy. Past that budget this
+        // request ranks by words and `rank` is `lexical`. Scoring still
+        // uses the asked-for cut. An encoder that is already up encodes in
+        // this request.
         let projection_may_count =
             as_of.is_none() && (crate::milli::named() || crate::embed::binary().is_some());
         let (ranked_meaning, projected_early, ranked_lexical) = std::thread::scope(|scope_| {
