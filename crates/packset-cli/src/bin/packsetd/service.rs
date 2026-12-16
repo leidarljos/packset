@@ -3414,16 +3414,18 @@ impl Service {
             let meaning = if crate::embed::enabled() {
                 crate::embed::try_encode_query(query)
                     .map(|vector| {
-                        packset_core::search::search_dense_at(&ask, &vector, |ordinal| {
+                        packset_core::search::search_dense_ref(&ask, &vector, |ordinal| {
                             let atom = atoms.get(ordinal)?;
                             if let Some(parsed) = packset_core::search::embedding_of(atom) {
-                                return Some(parsed);
+                                return Some(std::borrow::Cow::Owned(parsed));
                             }
                             let id = atom.get("id").and_then(Value::as_str)?;
                             if let Some(cached) = vectors.get(id) {
-                                return Some(cached.as_ref().to_vec());
+                                return Some(std::borrow::Cow::Borrowed(cached.as_ref()));
                             }
-                            self.store.stored_vector(workspace, id)
+                            self.store
+                                .stored_vector(workspace, id)
+                                .map(std::borrow::Cow::Owned)
                         })
                     })
                     .filter(|hits| !hits.is_empty())

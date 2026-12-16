@@ -336,6 +336,10 @@ impl Encoder {
 
     fn ask_capnp(&mut self, req: &EmbedReq) -> Option<EmbedRespPayload> {
         write_embed_request(&mut self.stdin, req).ok()?;
+        if !wait_stdout_ready(&self.stdout, embed_io_timeout()) {
+            let _ = self.child.kill();
+            return None;
+        }
         let resp = read_embed_response(&mut self.stdout).ok()??;
         Some(resp.payload)
     }
@@ -506,10 +510,14 @@ impl Encoder {
         self.ask_json(&line.to_string())
     }
 
-    /// One line written, one line read back.
+    /// One line written, one line read back within [`embed_io_timeout`].
     fn ask_json(&mut self, line: &str) -> Option<String> {
         writeln!(self.stdin, "{line}").ok()?;
         self.stdin.flush().ok()?;
+        if !wait_stdout_ready(&self.stdout, embed_io_timeout()) {
+            let _ = self.child.kill();
+            return None;
+        }
         let mut reply = String::new();
         if self.stdout.read_line(&mut reply).ok()? == 0 {
             return None;
@@ -889,10 +897,114 @@ fn run_group(jobs: Vec<Pending>, query: bool) {
     }
 }
 
+/// Maximum wall time to wait for a single embedder IPC reply before killing
+/// a stuck child process so HTTP workers never hang indefinitely.
+fn embed_io_timeout() -> Duration {
+    std::env::var("PACKSET_EMBED_IO_TIMEOUT_MS")
+        .ok()
+        .and_then(|raw| raw.trim().parse::<u64>().ok())
+        .filter(|ms| *ms > 0)
+        .map_or(Duration::from_secs(20), Duration::from_millis)
+}
+
+#[cfg(unix)]
+fn wait_stdout_ready(reader: &BufReader<std::process::ChildStdout>, timeout: Duration) -> bool {
+    use std::os::unix::io::AsRawFd;
+    if !reader.buffer().is_empty() {
+        return true;
+    }
+    let fd = reader.get_ref().as_raw_fd();
+    let deadline = std::time::Instant::now() + timeout;
+    loop {
+        let left = deadline.saturating_duration_since(std::time::Instant::now());
+        if left.is_zero() {
+            return false;
+        }
+        let ms = i32::try_from(left.as_millis().min(i32::MAX as u128)).unwrap_or(i32::MAX);
+        let mut pfd = libc::pollfd {
+            fd,
+            events: libc::POLLIN,
+            revents: 0,
+        };
+        let rc = unsafe { libc::poll(&mut pfd, 1, ms) };
+        if rc > 0 {
+            return true;
+        }
+        if rc == 0 {
+            return false;
+        }
+        if std::io::Error::last_os_error().kind() != std::io::ErrorKind::Interrupted {
+            return false;
+        }
+    }
+}
+
+#[cfg(not(unix))]
+fn wait_stdout_ready(_reader: &BufReader<std::process::ChildStdout>, _timeout: Duration) -> bool {
+    true
+}
+
+/// Bounded in-process query embedding cache keyed by `(binary_path, query)`
+/// so repeated or burst queries avoid serializing on `dense_slot`.
+const QUERY_CACHE_CAP: usize = 256;
+
+type QueryEmbedCache = Mutex<std::collections::HashMap<(PathBuf, String), Vec<f32>>>;
+
+fn query_cache() -> &'static QueryEmbedCache {
+    static CACHE: OnceLock<QueryEmbedCache> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(std::collections::HashMap::new()))
+}
+
+fn query_cache_get(bin: &Path, text: &str) -> Option<Vec<f32>> {
+    let cache = query_cache().lock().ok()?;
+    cache.get(&(bin.to_path_buf(), text.to_string())).cloned()
+}
+
+fn query_cache_put(bin: &Path, text: &str, vec: &[f32]) {
+    if let Ok(mut cache) = query_cache().lock() {
+        let key = (bin.to_path_buf(), text.to_string());
+        if cache.len() >= QUERY_CACHE_CAP && !cache.contains_key(&key) {
+            cache.clear();
+        }
+        cache.insert(key, vec.to_vec());
+    }
+}
+
 /// How the last dense encode went: 0 none yet, 1 answered, 2 did not. A
 /// binary on disk is not an encoder that answers; one killed for memory
-/// leaves every search lexical until the next start succeeds.
+/// leaves every search lexical until the cooldown elapses and a half-open
+/// restart succeeds.
 static LAST_DENSE: AtomicU8 = AtomicU8::new(0);
+static LAST_DENSE_FAILED_AT: AtomicU64 = AtomicU64::new(0);
+const EMBED_RETRY_COOLDOWN_SECS: u64 = 30;
+
+fn now_unix_secs() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs())
+}
+
+fn mark_dense_failed() {
+    LAST_DENSE_FAILED_AT.store(now_unix_secs(), Ordering::Relaxed);
+    LAST_DENSE.store(2, Ordering::Relaxed);
+}
+
+fn dense_circuit_open() -> bool {
+    if LAST_DENSE.load(Ordering::Relaxed) != 2 {
+        return false;
+    }
+    let failed_at = LAST_DENSE_FAILED_AT.load(Ordering::Relaxed);
+    if failed_at == 0 {
+        return true;
+    }
+    if now_unix_secs().saturating_sub(failed_at) >= EMBED_RETRY_COOLDOWN_SECS {
+        // Half-open transition: allow one background warm/probe attempt.
+        LAST_DENSE_FAILED_AT.store(0, Ordering::Relaxed);
+        LAST_DENSE.store(0, Ordering::Relaxed);
+        return false;
+    }
+    true
+}
 
 /// Whether the last dense encode answered; none before the first.
 #[must_use]
@@ -949,6 +1061,7 @@ fn encode_now(texts: &[String], query: bool) -> Option<Vec<Vec<f32>>> {
                 if cold {
                     remember_load(started.elapsed());
                 }
+                LAST_DENSE_FAILED_AT.store(0, Ordering::Relaxed);
                 LAST_DENSE.store(1, Ordering::Relaxed);
                 return Some(vectors);
             }
@@ -962,6 +1075,7 @@ fn encode_now(texts: &[String], query: bool) -> Option<Vec<Vec<f32>>> {
         *held = None;
     }
     // Say it once per outage. The next encode that answers ends the outage.
+    LAST_DENSE_FAILED_AT.store(now_unix_secs(), Ordering::Relaxed);
     if LAST_DENSE.swap(2, Ordering::Relaxed) != 2 {
         let line = encoder_failure_line(&binary, &noted);
         eprintln!("{line}");
@@ -1004,12 +1118,23 @@ pub fn encode(text: &str, query: bool) -> Option<Vec<f32>> {
         });
         cv.notify_one();
     }
-    rx.recv().ok()?
+    rx.recv_timeout(embed_io_timeout()).ok()?
 }
 
 /// Encode one query.
 #[must_use]
 pub fn encode_query(text: &str) -> Option<Vec<f32>> {
+    if text.trim().is_empty() || !enabled() {
+        return None;
+    }
+    if let Some(bin) = binary() {
+        if let Some(hit) = query_cache_get(&bin, text) {
+            return Some(hit);
+        }
+        let vec = encode(text, true)?;
+        query_cache_put(&bin, text, &vec);
+        return Some(vec);
+    }
     encode(text, true)
 }
 
@@ -1071,10 +1196,13 @@ pub fn try_encode_query(text: &str) -> Option<Vec<f32>> {
     if text.trim().is_empty() || !enabled() {
         return None;
     }
-    if LAST_DENSE.load(Ordering::Relaxed) == 2 {
+    if dense_circuit_open() {
         return None;
     }
-    binary()?;
+    let bin = binary()?;
+    if let Some(hit) = query_cache_get(&bin, text) {
+        return Some(hit);
+    }
     let slot = dense_slot();
     let held = match slot.try_lock() {
         Ok(guard) => guard,
@@ -1097,7 +1225,9 @@ pub fn try_encode_query(text: &str) -> Option<Vec<f32>> {
             }
         }
     };
-    encode_if_up(held, text)
+    let vec = encode_if_up(held, text)?;
+    query_cache_put(&bin, text, &vec);
+    Some(vec)
 }
 
 /// Encode with `held` when the child is alive. Otherwise leave this
@@ -1112,6 +1242,7 @@ fn encode_if_up(
         *held = None;
         drop(held);
         if failed {
+            LAST_DENSE_FAILED_AT.store(now_unix_secs(), Ordering::Relaxed);
             if LAST_DENSE.swap(2, Ordering::Relaxed) != 2 {
                 eprintln!(
                     "packsetd: the encoder is down; search is ranked by words until it answers"
@@ -1130,13 +1261,14 @@ fn encode_if_up(
         .encode_batch(std::slice::from_ref(&owned), true)
     {
         Some(mut vectors) => {
+            LAST_DENSE_FAILED_AT.store(0, Ordering::Relaxed);
             LAST_DENSE.store(1, Ordering::Relaxed);
             touch_embed();
             vectors.pop()
         }
         None => {
             *held = None;
-            LAST_DENSE.store(2, Ordering::Relaxed);
+            mark_dense_failed();
             None
         }
     }
@@ -1679,6 +1811,10 @@ pub fn reset_for_test() {
         slot.clear_poison();
     }
     LAST_DENSE.store(0, Ordering::Relaxed);
+    LAST_DENSE_FAILED_AT.store(0, Ordering::Relaxed);
+    if let Ok(mut cache) = query_cache().lock() {
+        cache.clear();
+    }
 }
 
 /// A load already underway, for a status test. `budget_ms` of zero means
