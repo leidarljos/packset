@@ -1,0 +1,23 @@
+cff-version: 1.2.0
+title: packset
+message: "If you use this software, please cite it using the metadata from this file."
+type: software
+authors:
+  - family-names: Goswami
+    given-names: Rohit
+    email: rgoswami@ieee.org
+    orcid: "https://orcid.org/0000-0002-2393-8056"
+    alias: HaoZeke
+license: MIT
+repository-code: "https://github.com/leidarljos/packset"
+version: 0.19.1
+keywords:
+  - memory
+  - retrieval
+  - lmdb
+  - search
+abstract: >-
+  A pack of written claims with a review clock: one claim per atom, written
+  on purpose, ranked by a measured panel of scorers, reviewed before it is
+  forgotten, faded when it is not, and retracted with the deed that showed
+  it wrong. One daemon owns one LMDB file and every tool is a client.

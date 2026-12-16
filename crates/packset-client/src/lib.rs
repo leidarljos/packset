@@ -954,8 +954,8 @@ impl PacksetClient {
         Ok(body)
     }
 
-    /// Queue depth, shed counts and the current limits. `line` is `ok`, or
-    /// `busy, retrying` when work is waiting.
+    /// Queue depth, shed counts (`query_encoder_waits_shed`) and the current
+    /// limits. `line` is `ok`, or `busy, retrying` when work is waiting.
     ///
     /// # Errors
     ///

@@ -916,6 +916,7 @@ impl<T> Control<T> {
             append_log_cap: self.log.cap.load(std::sync::atomic::Ordering::Relaxed),
             shedding_writes,
             busy,
+            query_encoder_waits_shed: crate::embed::query_encoder_waits_shed(),
         }
     }
 
@@ -1136,6 +1137,9 @@ pub struct Snapshot {
     pub busy: bool,
     pub append_log_bytes: usize,
     pub append_log_cap: usize,
+    /// Queries that gave the dense encoder slot up after
+    /// [`crate::embed::QUERY_ENCODER_WAIT`].
+    pub query_encoder_waits_shed: u64,
 }
 
 impl Snapshot {
@@ -1207,6 +1211,7 @@ impl Snapshot {
                 "bytes": self.append_log_bytes,
                 "cap": self.append_log_cap,
             },
+            "query_encoder_waits_shed": self.query_encoder_waits_shed,
         })
     }
 }

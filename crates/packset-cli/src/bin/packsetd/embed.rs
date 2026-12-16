@@ -5,6 +5,7 @@
 //! the text, never the store. The writer starts the child when it binds
 //! its listener ([`warm_at_listen`]), so the first search is not the load.
 
+use std::cell::Cell;
 use std::collections::HashMap;
 use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
@@ -676,27 +677,46 @@ fn query_slot() -> &'static Slot {
 }
 
 /// One pass over the pool: the first free slot's guard, if any. A
-/// poisoned slot is recovered, the way `wait_for` recovers the rerank
-/// slot, rather than failing the encode behind it.
+/// poisoned slot is recovered with `into_inner` and `clear_poison`, the
+/// same way `wait_for` and `reset_for_test` recover one.
 fn poll_slots(slots: &[Slot]) -> Option<std::sync::MutexGuard<'_, Option<Encoder>>> {
     for s in slots {
         match s.try_lock() {
             Ok(guard) => return Some(guard),
-            Err(std::sync::TryLockError::Poisoned(p)) => return Some(p.into_inner()),
+            Err(std::sync::TryLockError::Poisoned(p)) => {
+                let guard = p.into_inner();
+                s.clear_poison();
+                return Some(guard);
+            }
             Err(std::sync::TryLockError::WouldBlock) => {}
         }
     }
     None
 }
 
-/// A held query encoder. A single-slot host blocks on its one child, as
-/// before; a pooled host spins the pool a millisecond at a time and
-/// takes whichever slot frees first. No deadline either way: a dense
-/// ballot that gave up under load would silently thin the panel, so a
-/// search waits for its encoder the way it always has.
+/// The dense encoder for a document batch.
+///
+/// A single-slot host blocks on its one child, as before; a pooled host
+/// spins the pool a millisecond at a time and takes whichever slot frees
+/// first. A document encode waits until the slot frees: a dense ballot
+/// that gave up under load would silently thin the panel. A query waits
+/// in [`try_encode_query`] for [`QUERY_ENCODER_WAIT`] plus one 10 ms poll.
+/// Past that budget the query ranks by words and the search answer names
+/// `rank` `lexical`, inside the caller's socket. A poisoned slot is
+/// recovered with `into_inner` and `clear_poison`, the same way
+/// `reset_for_test` recovers one, and the caller keeps that guard.
 fn lock_dense() -> Option<std::sync::MutexGuard<'static, Option<Encoder>>> {
     if query_workers() <= 1 {
-        return dense_slot().lock().ok();
+        let slot = dense_slot();
+        let guard = match slot.lock() {
+            Ok(guard) => guard,
+            Err(poisoned) => {
+                let guard = poisoned.into_inner();
+                slot.clear_poison();
+                guard
+            }
+        };
+        return Some(guard);
     }
     loop {
         if let Some(guard) = poll_slots(pool_slots()) {
@@ -903,6 +923,10 @@ fn encoder_failure_line(binary: &Path, stderr: &str) -> String {
 }
 
 fn encode_now(texts: &[String], query: bool) -> Option<Vec<Vec<f32>>> {
+    // Same test gate as `try_encode_query`. A thread admitted with
+    // `slot_gate::pass` encodes while the owning test's guard stays entered.
+    #[cfg(test)]
+    let _test_slot = enter_test_slot();
     let binary = binary()?;
     touch_embed();
     let mut held = lock_dense()?;
@@ -959,6 +983,14 @@ pub fn encode(text: &str, query: bool) -> Option<Vec<f32>> {
     if text.trim().is_empty() {
         return None;
     }
+    // An admitted thread, or the thread that already entered the gate, runs
+    // `encode_now` here. `lock_dense` then runs on that thread, with the
+    // stub the owning test installed.
+    #[cfg(test)]
+    if slot_gate::passing() || slot_gate::entered() {
+        return encode_now(std::slice::from_ref(&text.to_string()), query)
+            .and_then(|mut vectors| vectors.pop());
+    }
     binary()?;
     ensure_pump();
     let (tx, rx) = sync_channel(1);
@@ -981,14 +1013,61 @@ pub fn encode_query(text: &str) -> Option<Vec<f32>> {
     encode(text, true)
 }
 
-/// A query vector when an encoder is up.
+/// How long a query waits for the dense slot.
 ///
-/// A down encoder is not restarted on this call: the search ranks by
-/// words and a child is started aside. A live encoder that another
-/// request holds is waited on, so the dense ballot is not dropped just
-/// because the slot is busy.
+/// One second, under a caller's three-second search budget. [`wait_for`]
+/// polls every 10 ms, so a busy slot returns after this budget plus one
+/// poll. Past this budget the query ranks by words. A document encode
+/// waits in [`lock_dense`] until the slot frees.
+pub const QUERY_ENCODER_WAIT: Duration = Duration::from_secs(1);
+
+/// Queries that gave the dense slot up after [`QUERY_ENCODER_WAIT`].
+/// `/stats` reports this as `query_encoder_waits_shed`.
+static QUERY_ENCODER_WAITS_SHED: AtomicU64 = AtomicU64::new(0);
+
+thread_local! {
+    static QUERY_RANKED_LEXICAL: Cell<bool> = const { Cell::new(false) };
+}
+
+fn set_query_ranked_lexical(lexical: bool) {
+    QUERY_RANKED_LEXICAL.with(|cell| cell.set(lexical));
+}
+
+pub(crate) fn clear_query_ranked_lexical() {
+    set_query_ranked_lexical(false);
+}
+
+/// Queries that gave the dense slot up after [`QUERY_ENCODER_WAIT`].
+#[must_use]
+pub fn query_encoder_waits_shed() -> u64 {
+    QUERY_ENCODER_WAITS_SHED.load(Ordering::Relaxed)
+}
+
+/// Whether the query encode on this thread gave the dense slot up.
+/// Reading clears the flag.
+#[must_use]
+pub fn take_query_ranked_lexical() -> bool {
+    QUERY_RANKED_LEXICAL.with(|cell| cell.replace(false))
+}
+
+/// A query vector when an encoder is up and the slot frees within
+/// [`QUERY_ENCODER_WAIT`].
+///
+/// A query after a failed encode (`LAST_DENSE` is 2) ranks by words and
+/// starts nothing. A query that finds the slot empty, with no child yet,
+/// ranks by words and starts one aside. A live encoder that another
+/// request has is waited on for [`QUERY_ENCODER_WAIT`], plus one 10 ms
+/// poll when the slot stays busy. Past that budget the wait ends,
+/// [`query_encoder_waits_shed`] counts the give-up, and the search names
+/// `rank` `lexical`. Scoring still uses the asked-for cut. Document
+/// encodes wait in [`lock_dense`] until the slot frees.
 #[must_use]
 pub fn try_encode_query(text: &str) -> Option<Vec<f32>> {
+    // The test gate. A neighbour waits here while the owning test has the
+    // stub installed. `encode_now` enters the same gate.
+    #[cfg(test)]
+    let _test_slot = enter_test_slot();
+    set_query_ranked_lexical(false);
     if text.trim().is_empty() || !enabled() {
         return None;
     }
@@ -996,16 +1075,25 @@ pub fn try_encode_query(text: &str) -> Option<Vec<f32>> {
         return None;
     }
     binary()?;
-    let held = match dense_slot().try_lock() {
+    let slot = dense_slot();
+    let held = match slot.try_lock() {
         Ok(guard) => guard,
-        Err(std::sync::TryLockError::Poisoned(poisoned)) => poisoned.into_inner(),
+        Err(std::sync::TryLockError::Poisoned(poisoned)) => {
+            let guard = poisoned.into_inner();
+            slot.clear_poison();
+            guard
+        }
         Err(std::sync::TryLockError::WouldBlock) => {
             if LAST_DENSE.load(Ordering::Relaxed) != 1 {
                 return None;
             }
-            match dense_slot().lock() {
-                Ok(guard) => guard,
-                Err(poisoned) => poisoned.into_inner(),
+            match wait_for(slot, QUERY_ENCODER_WAIT) {
+                Some(guard) => guard,
+                None => {
+                    let _ = QUERY_ENCODER_WAITS_SHED.fetch_add(1, Ordering::Relaxed);
+                    set_query_ranked_lexical(true);
+                    return None;
+                }
             }
         }
     };
@@ -1289,9 +1377,14 @@ pub fn reap_if_older_than(limit: Duration) -> bool {
     if last == 0 || unix_ms().saturating_sub(last) < limit_ms {
         return false;
     }
-    let mut dense = match dense_slot().lock() {
+    let slot = dense_slot();
+    let mut dense = match slot.lock() {
         Ok(guard) => guard,
-        Err(poisoned) => poisoned.into_inner(),
+        Err(poisoned) => {
+            let guard = poisoned.into_inner();
+            slot.clear_poison();
+            guard
+        }
     };
     let last = LAST_EMBED.load(Ordering::Relaxed);
     if last == 0 || unix_ms().saturating_sub(last) < limit_ms {
@@ -1302,7 +1395,12 @@ pub fn reap_if_older_than(limit: Duration) -> bool {
     for slot in [rerank_slot(), late_slot(), sparse_slot()] {
         match slot.lock() {
             Ok(mut held) => *held = None,
-            Err(poisoned) => *poisoned.into_inner() = None,
+            Err(poisoned) => {
+                let mut held = poisoned.into_inner();
+                *held = None;
+                drop(held);
+                slot.clear_poison();
+            }
         }
     }
     LAST_DENSE.store(0, Ordering::Relaxed);
@@ -1498,7 +1596,11 @@ fn wait_for(
     loop {
         match slot.try_lock() {
             Ok(guard) => return Some(guard),
-            Err(std::sync::TryLockError::Poisoned(p)) => return Some(p.into_inner()),
+            Err(std::sync::TryLockError::Poisoned(p)) => {
+                let guard = p.into_inner();
+                slot.clear_poison();
+                return Some(guard);
+            }
             Err(std::sync::TryLockError::WouldBlock) => {
                 if std::time::Instant::now() >= until {
                     return None;
@@ -1571,9 +1673,10 @@ pub fn reset_for_test() {
     LOAD_BUDGET_MS.store(0, Ordering::Relaxed);
     STARTING.store(false, Ordering::Relaxed);
     for slot in [dense_slot(), rerank_slot(), late_slot(), sparse_slot()] {
-        if let Ok(mut held) = slot.lock() {
-            *held = None;
-        }
+        let mut held = slot.lock().unwrap_or_else(|err| err.into_inner());
+        *held = None;
+        drop(held);
+        slot.clear_poison();
     }
     LAST_DENSE.store(0, Ordering::Relaxed);
 }
@@ -1597,10 +1700,151 @@ pub fn set_dense_for_test(answered: Option<bool>) {
     LAST_DENSE.store(value, Ordering::Relaxed);
 }
 
-/// Held while a test points `PACKSET_EMBED` at a stub, so two tests cannot
-/// hand each other a child.
+/// Serialises tests that point `PACKSET_EMBED` at a stub.
+/// Acquire this before `slot_gate`.
 #[cfg(test)]
 pub(crate) static EMBED: Mutex<()> = Mutex::new(());
+
+/// One test's dense slot and stub encoder stay with that test.
+///
+/// `encode_now` and `try_encode_query` enter here. The same thread may
+/// enter again. Lock order is `EMBED` first, then this gate, everywhere.
+/// A test that installs a stub takes `EMBED`, then this gate, and drops
+/// the gate after `PACKSET_EMBED`, `INSIDE_EMBED`, the slot child,
+/// `LAST_DENSE`, and `LAST_ENCODER_FAILURE` are restored.
+///
+/// [`pass`] admits each thread that calls it. `PASS` is thread-local, so
+/// each caller is admitted on its own and encodes while the owning test's
+/// guard stays entered.
+#[cfg(test)]
+mod slot_gate {
+    use std::cell::Cell;
+    use std::marker::PhantomData;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::{Condvar, Mutex};
+    use std::thread::ThreadId;
+
+    struct State {
+        owner: Option<ThreadId>,
+    }
+
+    static STATE: Mutex<State> = Mutex::new(State { owner: None });
+    static CV: Condvar = Condvar::new();
+    /// Threads sitting in `enter`'s wait for the owner to leave.
+    static WAITERS: AtomicUsize = AtomicUsize::new(0);
+
+    /// How many threads are blocked in `enter` on the current owner.
+    pub fn waiters() -> usize {
+        WAITERS.load(Ordering::SeqCst)
+    }
+
+    thread_local! {
+        static DEPTH: Cell<u32> = const { Cell::new(0) };
+        static PASS: Cell<bool> = const { Cell::new(false) };
+    }
+
+    /// `PhantomData<*const ()>` keeps this guard on the thread that entered.
+    /// `Drop` reads that thread's `DEPTH`.
+    pub struct Guard {
+        live: bool,
+        _thread: PhantomData<*const ()>,
+    }
+
+    /// Admits this thread through the gate while another thread owns it.
+    ///
+    /// Drop ends the admit. The value stays on this thread.
+    pub struct Pass {
+        _thread: PhantomData<*const ()>,
+    }
+
+    pub fn passing() -> bool {
+        PASS.with(Cell::get)
+    }
+
+    /// This thread already entered the gate.
+    pub fn entered() -> bool {
+        DEPTH.with(Cell::get) > 0
+    }
+
+    pub fn pass() -> Pass {
+        PASS.with(|cell| cell.set(true));
+        Pass {
+            _thread: PhantomData,
+        }
+    }
+
+    impl Drop for Pass {
+        fn drop(&mut self) {
+            PASS.with(|cell| cell.set(false));
+        }
+    }
+
+    pub fn enter() -> Guard {
+        if passing() {
+            return Guard {
+                live: false,
+                _thread: PhantomData,
+            };
+        }
+        let mine = DEPTH.with(Cell::get);
+        if mine > 0 {
+            DEPTH.with(|depth| depth.set(mine + 1));
+            return Guard {
+                live: true,
+                _thread: PhantomData,
+            };
+        }
+        let id = std::thread::current().id();
+        let mut state = STATE.lock().unwrap_or_else(|err| err.into_inner());
+        if state.owner.is_some() {
+            struct Waiting;
+            impl Drop for Waiting {
+                fn drop(&mut self) {
+                    WAITERS.fetch_sub(1, Ordering::SeqCst);
+                }
+            }
+            WAITERS.fetch_add(1, Ordering::SeqCst);
+            let _waiting = Waiting;
+            while state.owner.is_some() {
+                state = CV.wait(state).unwrap_or_else(|err| err.into_inner());
+            }
+        }
+        state.owner = Some(id);
+        DEPTH.with(|depth| depth.set(1));
+        Guard {
+            live: true,
+            _thread: PhantomData,
+        }
+    }
+
+    impl Drop for Guard {
+        fn drop(&mut self) {
+            if !self.live {
+                return;
+            }
+            let id = std::thread::current().id();
+            let mine = DEPTH.with(Cell::get);
+            if mine > 1 {
+                DEPTH.with(|depth| depth.set(mine - 1));
+                debug_assert_eq!(
+                    STATE.lock().unwrap_or_else(|err| err.into_inner()).owner,
+                    Some(id)
+                );
+                return;
+            }
+            DEPTH.with(|depth| depth.set(0));
+            let mut state = STATE.lock().unwrap_or_else(|err| err.into_inner());
+            debug_assert_eq!(state.owner, Some(id));
+            state.owner = None;
+            CV.notify_all();
+        }
+    }
+}
+
+#[cfg(test)]
+pub(crate) fn enter_test_slot() -> slot_gate::Guard {
+    slot_gate::enter()
+}
 
 #[cfg(test)]
 mod tests {
@@ -1623,6 +1867,325 @@ mod tests {
             started.elapsed() < Duration::from_millis(50),
             "a down encoder was waited on: {:?}",
             started.elapsed()
+        );
+    }
+
+    const ANSWERING_STUB: &str = "#!/usr/bin/env python3
+import json, sys
+for line in sys.stdin:
+    line = line.strip()
+    if not line:
+        continue
+    try:
+        asked = json.loads(line)
+    except json.JSONDecodeError:
+        asked = {}
+    texts = asked.get(\"texts\")
+    if isinstance(texts, list):
+        print(json.dumps({\"vs\": [[0.25, 0.5] for _ in texts]}), flush=True)
+    else:
+        print(json.dumps({\"v\": [0.25, 0.5]}), flush=True)
+";
+
+    /// `PACKSET_EMBED` pointed at a stub. `EMBED` is taken first, then the
+    /// test gate, and the gate drops after the stub's variables are restored.
+    struct Embedded {
+        old_embed: Option<std::ffi::OsString>,
+        old_inside: Option<std::ffi::OsString>,
+        dense: u8,
+        failure: String,
+        dir: tempfile::TempDir,
+        gate: Option<super::slot_gate::Guard>,
+        _guard: std::sync::MutexGuard<'static, ()>,
+    }
+
+    impl Embedded {
+        fn answering() -> Self {
+            let guard = EMBED.lock().unwrap_or_else(|err| err.into_inner());
+            let gate = super::enter_test_slot();
+            let dir = tempfile::tempdir().unwrap();
+            let stub = dir.path().join("packset-embed");
+            crate::test_support::write_executable(&stub, ANSWERING_STUB);
+            let old_embed = std::env::var_os("PACKSET_EMBED");
+            let old_inside = std::env::var_os("INSIDE_EMBED");
+            let failure = LAST_ENCODER_FAILURE
+                .lock()
+                .unwrap_or_else(|err| err.into_inner())
+                .clone();
+            // SAFETY: `EMBED` is locked, and the test gate is entered before
+            // these variables change. `encode_now` and `try_encode_query`
+            // enter that gate. This thread acquired `EMBED` before the gate.
+            unsafe {
+                std::env::set_var("PACKSET_EMBED", &stub);
+                std::env::set_var("INSIDE_EMBED", "on");
+            }
+            reset_for_test();
+            let started = Encoder::start(&stub, true).expect("the stub starts");
+            {
+                let mut slot = dense_slot().lock().unwrap_or_else(|err| err.into_inner());
+                *slot = Some(started);
+            }
+            let dense = LAST_DENSE.swap(1, Ordering::Relaxed);
+            Self {
+                old_embed,
+                old_inside,
+                dense,
+                failure,
+                dir,
+                gate: Some(gate),
+                _guard: guard,
+            }
+        }
+    }
+
+    impl Drop for Embedded {
+        fn drop(&mut self) {
+            reset_for_test();
+            // The stub directory stays until the child is gone.
+            let _ = self.dir.path();
+            LAST_DENSE.store(self.dense, Ordering::Relaxed);
+            *LAST_ENCODER_FAILURE
+                .lock()
+                .unwrap_or_else(|err| err.into_inner()) = std::mem::take(&mut self.failure);
+            // SAFETY: the test gate is still entered. These variables are
+            // restored before that gate drops, and `EMBED` stays locked
+            // until after the gate.
+            unsafe {
+                match self.old_embed.take() {
+                    Some(value) => std::env::set_var("PACKSET_EMBED", value),
+                    None => std::env::remove_var("PACKSET_EMBED"),
+                }
+                match self.old_inside.take() {
+                    Some(value) => std::env::set_var("INSIDE_EMBED", value),
+                    None => std::env::remove_var("INSIDE_EMBED"),
+                }
+            }
+            self.gate.take();
+        }
+    }
+
+    /// Another thread keeps `dense_slot` until `release`, or for five seconds.
+    ///
+    /// The gate is entered on this thread before the slot is taken, after
+    /// `EMBED`. `Embedded` keeps the outer guard until `PACKSET_EMBED`,
+    /// `INSIDE_EMBED`, the slot child, `LAST_DENSE`, and
+    /// `LAST_ENCODER_FAILURE` are restored.
+    struct SlotHold {
+        release: Option<std::sync::mpsc::Sender<()>>,
+        handle: Option<std::thread::JoinHandle<()>>,
+        gate: Option<super::slot_gate::Guard>,
+    }
+
+    impl SlotHold {
+        fn until_released() -> Self {
+            let gate = super::enter_test_slot();
+            let (ready_tx, ready_rx) = std::sync::mpsc::channel();
+            let (release_tx, release_rx) = std::sync::mpsc::channel();
+            let handle = std::thread::spawn(move || {
+                let guard = dense_slot().lock().unwrap_or_else(|err| err.into_inner());
+                let _ = ready_tx.send(());
+                let _ = release_rx.recv_timeout(Duration::from_secs(5));
+                drop(guard);
+            });
+            ready_rx
+                .recv_timeout(Duration::from_secs(2))
+                .expect("the dense slot was not taken");
+            Self {
+                release: Some(release_tx),
+                handle: Some(handle),
+                gate: Some(gate),
+            }
+        }
+
+        fn for_millis(millis: u64) -> Self {
+            let gate = super::enter_test_slot();
+            let (ready_tx, ready_rx) = std::sync::mpsc::channel();
+            let handle = std::thread::spawn(move || {
+                let guard = dense_slot().lock().unwrap_or_else(|err| err.into_inner());
+                let _ = ready_tx.send(());
+                std::thread::sleep(Duration::from_millis(millis));
+                drop(guard);
+            });
+            ready_rx
+                .recv_timeout(Duration::from_secs(2))
+                .expect("the dense slot was not taken");
+            Self {
+                release: None,
+                handle: Some(handle),
+                gate: Some(gate),
+            }
+        }
+    }
+
+    impl Drop for SlotHold {
+        fn drop(&mut self) {
+            if let Some(release) = self.release.take() {
+                let _ = release.send(());
+            }
+            if let Some(handle) = self.handle.take() {
+                let _ = handle.join();
+            }
+            // The slot is free. The outer gate stays on `Embedded` until
+            // the stub's variables are restored.
+            self.gate.take();
+        }
+    }
+
+    fn slot_is_held() {
+        assert!(dense_slot().try_lock().is_err(), "the dense slot was free");
+        assert_eq!(last_dense(), Some(true));
+        assert!(binary().is_some(), "the stub is not the encoder binary");
+    }
+
+    /// QUERY_WAIT_BOUNDED: a live encoder (`LAST_DENSE` = 1) held for five
+    /// seconds. The query returns nothing inside its budget.
+    #[test]
+    fn query_wait_bounded() {
+        let _embedded = Embedded::answering();
+        let _held = SlotHold::until_released();
+        slot_is_held();
+        let started = std::time::Instant::now();
+        let got = try_encode_query("q");
+        let took = started.elapsed();
+        assert!(
+            got.is_none(),
+            "a held slot answered after {took:?}: {got:?}"
+        );
+        assert!(
+            took < QUERY_ENCODER_WAIT + Duration::from_millis(250),
+            "query wait took {took:?}"
+        );
+        assert!(
+            took >= QUERY_ENCODER_WAIT,
+            "the query returned before its budget: {took:?}"
+        );
+    }
+
+    /// QUERY_WAIT_ANSWERS: the slot frees before the budget, and the query
+    /// keeps the vector.
+    #[test]
+    fn query_wait_answers() {
+        let _embedded = Embedded::answering();
+        let _held = SlotHold::for_millis(200);
+        slot_is_held();
+        let started = std::time::Instant::now();
+        let got = try_encode_query("q");
+        let took = started.elapsed();
+        assert_eq!(got, Some(vec![0.25, 0.5]), "took {took:?}");
+        assert!(
+            took < QUERY_ENCODER_WAIT,
+            "the query waited out its budget: {took:?}"
+        );
+        assert!(
+            took >= Duration::from_millis(150),
+            "the slot was free for the whole call: {took:?}"
+        );
+    }
+
+    /// QUERY_WAIT_COUNTED: a bounded give-up shows up on the `/stats` object.
+    ///
+    /// The slot gate is held, so this give-up is the only one in the
+    /// window. The counter is cleared first and `/stats` then reports 1.
+    #[test]
+    fn query_wait_counted() {
+        let _embedded = Embedded::answering();
+        let _held = SlotHold::until_released();
+        slot_is_held();
+        QUERY_ENCODER_WAITS_SHED.store(0, Ordering::Relaxed);
+        let started = std::time::Instant::now();
+        let got = try_encode_query("q");
+        let took = started.elapsed();
+        let after = query_encoder_waits_shed();
+        assert!(
+            got.is_none()
+                && took >= QUERY_ENCODER_WAIT
+                && took < QUERY_ENCODER_WAIT + Duration::from_millis(250),
+            "query wait took {took:?}, answer={got:?}"
+        );
+        assert_eq!(after, 1, "the give-up was not counted once, took {took:?}");
+        let stats = crate::admit::Control::<()>::new(4, 128).snapshot().json();
+        assert_eq!(
+            stats["query_encoder_waits_shed"],
+            json!(1),
+            "query wait took {took:?}; stats {stats}"
+        );
+    }
+
+    /// DOCUMENT_STILL_WAITS: `encode_document` behind a taken slot waits
+    /// through [`QUERY_ENCODER_WAIT`] plus 250 ms, then answers once the
+    /// slot is released.
+    #[test]
+    fn document_still_waits() {
+        let _embedded = Embedded::answering();
+        let held = SlotHold::until_released();
+        slot_is_held();
+        let started = std::time::Instant::now();
+        let worker = std::thread::spawn(|| {
+            // This thread is admitted. `encode` runs `encode_now` here, so
+            // `lock_dense` runs while the stub is installed.
+            let _pass = super::slot_gate::pass();
+            encode_document("a document")
+        });
+        let limit = QUERY_ENCODER_WAIT + Duration::from_millis(250);
+        let mut finished_while_held = false;
+        while started.elapsed() < limit {
+            if worker.is_finished() {
+                finished_while_held = true;
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        if worker.is_finished() {
+            finished_while_held = true;
+        }
+        drop(held);
+        let got = worker.join().expect("encode_document");
+        let took = started.elapsed();
+        assert!(
+            !finished_while_held,
+            "encode_document returned while the slot was taken after {took:?}: {got:?}"
+        );
+        assert_eq!(got, Some(vec![0.25, 0.5]), "took {took:?}");
+        assert!(
+            took >= limit,
+            "encode_document returned inside the query budget: {took:?}"
+        );
+    }
+
+    /// A query that gives the slot up names `rank` `lexical`.
+    #[test]
+    fn query_wait_names_the_rank_stage_lexical() {
+        let _embedded = Embedded::answering();
+        let dir = tempfile::tempdir().unwrap();
+        let svc = crate::service::Service::open(crate::home::Home::new(dir.path())).unwrap();
+        let atom = json!({
+            "workspace": "w",
+            "text": "Reviews open with a check.",
+            "kind": "voice",
+            "about_peer": "rgoswami",
+            "by_peer": "hermes"
+        });
+        svc.add(atom.as_object().unwrap().clone()).unwrap();
+        // `add` encodes on this thread, which already entered the gate, so
+        // `LAST_DENSE` afterwards belongs to that encode. The slot is taken
+        // next, the flag is set to 1, and the query wait reads that.
+        let _held = SlotHold::until_released();
+        LAST_DENSE.store(1, Ordering::Relaxed);
+        slot_is_held();
+        let panel = packset_core::Panel::default();
+        let started = std::time::Instant::now();
+        let found = svc
+            .search("w", "reviews", 8, None, &panel, None, false, None)
+            .unwrap();
+        let took = started.elapsed();
+        assert_eq!(
+            found["rank"],
+            json!("lexical"),
+            "query wait took {took:?}: {found}"
+        );
+        assert!(
+            took >= QUERY_ENCODER_WAIT && took < QUERY_ENCODER_WAIT + Duration::from_millis(250),
+            "query wait took {took:?}"
         );
     }
 
@@ -1687,6 +2250,23 @@ for line in sys.stdin:
         assert!(wait_for(&slot, std::time::Duration::from_millis(50)).is_some());
     }
 
+    /// `wait_for` recovers a poisoned slot and calls `clear_poison`, so the
+    /// next `lock` is `Ok`.
+    #[test]
+    fn a_recovered_wait_clears_the_poison_flag() {
+        let slot: Slot = Mutex::new(None);
+        let caught = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _guard = slot.lock().expect("the fresh slot locks");
+            panic!("poison the slot");
+        }));
+        assert!(caught.is_err(), "the slot holder returned");
+        assert!(slot.lock().is_err(), "the slot was not poisoned");
+        let guard =
+            wait_for(&slot, Duration::from_millis(50)).expect("the poisoned slot is recovered");
+        drop(guard);
+        assert!(slot.lock().is_ok(), "the slot lock stayed poisoned");
+    }
+
     /// A found binary is kept for good; a miss, only until the wait runs out.
     #[test]
     fn a_found_binary_is_kept_and_a_miss_is_looked_for_again() {
@@ -1737,6 +2317,21 @@ for line in sys.stdin:
             );
         }
         assert!(poll_slots(&[]).is_none());
+    }
+
+    /// `poll_slots` recovers a poisoned slot and calls `clear_poison`, so
+    /// the next `lock` is `Ok`.
+    #[test]
+    fn a_recovered_poll_clears_the_poison_flag() {
+        let slots: [Slot; 1] = [Mutex::new(None)];
+        let caught = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _guard = slots[0].lock().expect("the fresh slot locks");
+            panic!("poison the slot");
+        }));
+        assert!(caught.is_err(), "the slot holder returned");
+        let guard = poll_slots(&slots).expect("the poisoned slot is recovered");
+        drop(guard);
+        assert!(slots[0].lock().is_ok(), "the slot lock stayed poisoned");
     }
 
     /// A batch spreads over at most one chunk per slot: contiguous,
@@ -1814,9 +2409,11 @@ for line in sys.stdin:
     #[test]
     fn an_explicit_encoder_beats_any_cached_discovery() {
         let _held = EMBED.lock().unwrap_or_else(|e| e.into_inner());
+        let gate = enter_test_slot();
         let program = which("false").expect("false is on PATH");
         let old = std::env::var_os("PACKSET_EMBED");
-        // SAFETY: EMBED is held, so no other test reads this variable.
+        // SAFETY: `EMBED` is held and this thread has entered the test gate,
+        // so no other test reads this variable.
         unsafe { std::env::set_var("PACKSET_EMBED", &program) };
         let found = binary();
         unsafe {
@@ -1825,6 +2422,7 @@ for line in sys.stdin:
                 None => std::env::remove_var("PACKSET_EMBED"),
             }
         }
+        drop(gate);
         drop(_held);
         assert_eq!(found, Some(program));
     }
@@ -1837,6 +2435,7 @@ for line in sys.stdin:
     #[test]
     fn discovery_finds_an_encoder_on_the_path() {
         let _held = EMBED.lock().unwrap_or_else(|e| e.into_inner());
+        let gate = enter_test_slot();
         let dir = tempfile::tempdir().unwrap();
         let plant = dir.path().join("packset-embed");
         crate::test_support::write_executable(&plant, "#!/bin/sh\nexit 1\n");
@@ -1845,8 +2444,9 @@ for line in sys.stdin:
         if let Some(old) = &old_path {
             paths.extend(std::env::split_paths(old));
         }
-        // SAFETY: EMBED is held, and every test that spawns a stub holds
-        // it too; the plant itself needs no lookup to run.
+        // SAFETY: `EMBED` is held, this thread has entered the test gate, and
+        // every test that spawns a stub holds `EMBED` too. The plant itself
+        // needs no lookup to run.
         unsafe { std::env::set_var("PATH", std::env::join_paths(paths).unwrap()) };
         let found = discover();
         unsafe {
@@ -1855,16 +2455,161 @@ for line in sys.stdin:
                 None => std::env::remove_var("PATH"),
             }
         }
+        drop(gate);
         drop(_held);
         assert_eq!(found, Some(plant));
     }
 
+    /// A scoped thread panics while `rerank_slot` stores a live child.
+    /// `reset_for_test` stores `None`, drops the slot guard, then calls
+    /// `clear_poison`, so the next `lock` is `Ok` and the slot is empty.
+    /// The pid is `Encoder`'s `child` id, read before the value moves into
+    /// the slot. After `reset_for_test`, `kill` with signal 0 returns `-1`
+    /// and sets `errno` to `ESRCH`.
+    #[test]
+    fn reset_clears_a_poisoned_slot() {
+        let _held = EMBED.lock().unwrap_or_else(|err| err.into_inner());
+        let gate = enter_test_slot();
+        let dir = tempfile::tempdir().unwrap();
+        let stub = dir.path().join("packset-embed");
+        crate::test_support::write_executable(
+            &stub,
+            "#!/usr/bin/env python3\nimport sys\nsys.stdin.read()\n",
+        );
+        let started = Encoder::start(&stub, true).expect("the stub starts");
+        let pid = started.child.id();
+        {
+            let mut slot = rerank_slot().lock().unwrap_or_else(|err| err.into_inner());
+            *slot = Some(started);
+        }
+        let caught = std::panic::catch_unwind(|| {
+            std::thread::scope(|scope| {
+                scope.spawn(|| {
+                    let _guard = rerank_slot().lock().unwrap_or_else(|err| err.into_inner());
+                    panic!("poison the slot");
+                });
+            });
+        });
+        assert!(caught.is_err(), "the slot holder returned");
+        reset_for_test();
+        let locked = rerank_slot().lock();
+        assert!(locked.is_ok(), "the slot lock stayed poisoned");
+        assert!(locked.expect("rerank slot").is_none());
+        // SAFETY: `kill` with signal 0 reports whether `pid` names a process.
+        let rc = unsafe { libc::kill(pid.cast_signed(), 0) };
+        let errno = std::io::Error::last_os_error().raw_os_error();
+        assert!(
+            rc == -1 && errno == Some(libc::ESRCH),
+            "child {pid} stayed after `reset_for_test` (rc {rc}, errno {errno:?})"
+        );
+        drop(gate);
+    }
+
+    /// `lock_dense` recovers a poisoned dense slot and calls `clear_poison`,
+    /// so the next `lock` is `Ok` and the empty slot is what the guard holds.
+    #[test]
+    fn lock_dense_recovers_a_poisoned_slot() {
+        let _held = EMBED.lock().unwrap_or_else(|err| err.into_inner());
+        let gate = enter_test_slot();
+        struct Clear;
+        impl Drop for Clear {
+            fn drop(&mut self) {
+                reset_for_test();
+            }
+        }
+        let _clear = Clear;
+        reset_for_test();
+        let caught = std::panic::catch_unwind(|| {
+            std::thread::scope(|scope| {
+                scope.spawn(|| {
+                    let _guard = dense_slot().lock().unwrap_or_else(|err| err.into_inner());
+                    panic!("poison the dense slot");
+                });
+            });
+        });
+        assert!(caught.is_err(), "the slot holder returned");
+        assert!(
+            dense_slot().lock().is_err(),
+            "the dense slot was not poisoned"
+        );
+        let guard = lock_dense().expect("a poisoned dense slot is recovered");
+        assert!(guard.is_none());
+        drop(guard);
+        assert!(dense_slot().lock().is_ok(), "the slot lock stayed poisoned");
+        drop(gate);
+    }
+
+    /// `reap_if_older_than` recovers a poisoned dense slot and a poisoned
+    /// rerank slot, calls `clear_poison` on each, and the next `lock` is `Ok`.
+    #[test]
+    fn reap_clears_a_poisoned_slot() {
+        let _held = EMBED.lock().unwrap_or_else(|err| err.into_inner());
+        let gate = enter_test_slot();
+        struct Clear;
+        impl Drop for Clear {
+            fn drop(&mut self) {
+                reset_for_test();
+            }
+        }
+        let _clear = Clear;
+        reset_for_test();
+        for slot in [dense_slot(), rerank_slot()] {
+            let caught = std::panic::catch_unwind(|| {
+                std::thread::scope(|scope| {
+                    scope.spawn(|| {
+                        let _guard = slot.lock().unwrap_or_else(|err| err.into_inner());
+                        panic!("poison the slot");
+                    });
+                });
+            });
+            assert!(caught.is_err(), "the slot holder returned");
+        }
+        LAST_EMBED.store(1, Ordering::Relaxed);
+        assert!(reap_if_older_than(Duration::from_secs(60)));
+        assert!(
+            dense_slot().lock().is_ok(),
+            "the dense slot lock stayed poisoned"
+        );
+        assert!(
+            rerank_slot().lock().is_ok(),
+            "the rerank slot lock stayed poisoned"
+        );
+        drop(gate);
+    }
+
+    /// `try_encode_query` recovers a poisoned slot that holds a live child,
+    /// encodes with that child, and calls `clear_poison`, so the next `lock`
+    /// is `Ok`.
+    #[test]
+    fn try_encode_query_recovers_a_poisoned_child() {
+        let _embedded = Embedded::answering();
+        let caught = std::panic::catch_unwind(|| {
+            std::thread::scope(|scope| {
+                scope.spawn(|| {
+                    let _guard = dense_slot().lock().unwrap_or_else(|err| err.into_inner());
+                    panic!("poison the dense slot");
+                });
+            });
+        });
+        assert!(caught.is_err(), "the slot holder returned");
+        let vector = try_encode_query("a question the encoder can answer")
+            .expect("the poisoned slot still encodes");
+        assert_eq!(vector, vec![0.25, 0.5]);
+        assert!(dense_slot().lock().is_ok(), "the slot lock stayed poisoned");
+    }
+
     /// Concurrent cold starts share one child. Four searches ask at once,
     /// the stub sleeps before it answers, and one pid is written. A second
-    /// child would be a second model. Serialised on `EMBED`.
+    /// child would be a second model. The test thread enters the gate before
+    /// `PACKSET_EMBED` is set, and each worker calls `slot_gate::pass` before
+    /// the barrier, so the four `encode_now` calls meet in `lock_dense`.
+    /// A probe calls `enter_test_slot` and, while its guard is live, reads
+    /// the pid log and `PACKSET_EMBED`. The pid assert is that log: one id.
+    /// The env read is the value saved before the stub assignment.
     #[test]
     fn concurrent_cold_starts_share_one_encoder() {
         let _held = EMBED.lock().unwrap_or_else(|e| e.into_inner());
+        let gate = enter_test_slot();
         let old_embed = std::env::var_os("PACKSET_EMBED");
         let dir = tempfile::tempdir().unwrap();
         let pids = dir.path().join("pids");
@@ -1890,8 +2635,44 @@ for line in sys.stdin:
                 log = pids.display()
             ),
         );
-        // SAFETY: EMBED is held, so no other test reads this variable.
+        // SAFETY: `EMBED` is held, so no other test reads this variable.
+        // The probe blocks in `enter_test_slot` and reads the pid log and
+        // `PACKSET_EMBED` after `drop(gate)`, which runs once this variable
+        // is restored.
         unsafe { std::env::set_var("PACKSET_EMBED", &stub) };
+        let (phase_tx, phase_rx) = std::sync::mpsc::channel();
+        let (probe_tx, probe_rx) = std::sync::mpsc::channel();
+        let log = pids.clone();
+        let probe = std::thread::spawn(move || {
+            let _ = phase_tx.send(());
+            let guard = enter_test_slot();
+            let seen = std::env::var_os("PACKSET_EMBED");
+            let logged = std::fs::read_to_string(&log).unwrap_or_default();
+            drop(guard);
+            probe_tx
+                .send((seen, logged))
+                .expect("the probe channel stays open");
+        });
+        phase_rx
+            .recv()
+            .expect("the probe thread has sent and its next call is `enter_test_slot`");
+        // The probe thread has sent, and its next call is `enter_test_slot`.
+        // The `waiters` loop below polls until `waiters()` is non-zero,
+        // `probe_rx.try_recv` returns, or 500 ms pass.
+        // A non-zero count is the probe waiting inside `enter`.
+        // The pid log is read after `drop(gate)`.
+        let started = std::time::Instant::now();
+        let mut early = None;
+        while super::slot_gate::waiters() == 0 && early.is_none() {
+            if let Ok(obs) = probe_rx.try_recv() {
+                early = Some(obs);
+                break;
+            }
+            if started.elapsed() > Duration::from_millis(500) {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
         *dense_slot().lock().unwrap_or_else(|e| e.into_inner()) = None;
         LAST_DENSE.store(0, Ordering::Relaxed);
         let barrier = std::sync::Arc::new(std::sync::Barrier::new(4));
@@ -1899,6 +2680,7 @@ for line in sys.stdin:
         for i in 0..4 {
             let barrier = std::sync::Arc::clone(&barrier);
             handles.push(std::thread::spawn(move || {
+                let _pass = super::slot_gate::pass();
                 barrier.wait();
                 encode_now(&[format!("spread {i}")], true)
             }));
@@ -1910,23 +2692,36 @@ for line in sys.stdin:
             }
         }
         *dense_slot().lock().unwrap_or_else(|e| e.into_inner()) = None;
+        // SAFETY: `EMBED` is held. The probe reads the pid log and
+        // `PACKSET_EMBED` after `drop(gate)`, and this restore runs before
+        // that drop.
         unsafe {
-            match old_embed {
+            match &old_embed {
                 Some(v) => std::env::set_var("PACKSET_EMBED", v),
                 None => std::env::remove_var("PACKSET_EMBED"),
             }
         }
-        drop(_held);
-        assert_eq!(answered, 4, "a search was not answered");
-        let lines = std::fs::read_to_string(&pids).unwrap();
-        let mut ids: Vec<_> = lines.lines().collect();
+        drop(gate);
+        probe.join().expect("the probe thread returned");
+        let (seen, logged) = match early {
+            Some(obs) => obs,
+            None => probe_rx.recv().expect("the probe sent its read"),
+        };
+        let mut ids: Vec<_> = logged.lines().filter(|line| !line.is_empty()).collect();
         ids.sort_unstable();
         ids.dedup();
         assert_eq!(
             ids.len(),
             1,
-            "cold starts spawned more than one encoder: {lines}"
+            "cold starts left {} encoder pids, one expected: {logged}",
+            ids.len()
         );
+        assert_eq!(
+            seen, old_embed,
+            "the probe read the stub path from `PACKSET_EMBED`"
+        );
+        drop(_held);
+        assert_eq!(answered, 4, "a search was not answered");
     }
 
     /// An encoder that is on disk but does not answer is reported as not
@@ -1934,9 +2729,11 @@ for line in sys.stdin:
     #[test]
     fn an_encoder_that_dies_is_recorded_as_not_answering() {
         let _held = EMBED.lock().unwrap_or_else(|e| e.into_inner());
+        let gate = enter_test_slot();
         let program = which("false").expect("false is on PATH");
         let before = std::env::var_os("PACKSET_EMBED");
-        // SAFETY: EMBED serialises every test that points PACKSET_EMBED.
+        // SAFETY: `EMBED` is held and this thread has entered the test gate,
+        // so no other test reads this variable.
         unsafe { std::env::set_var("PACKSET_EMBED", &program) };
         // A test that does not hold EMBED can leave a stub child here while
         // another test names the stub; that child would answer for this one.
@@ -1951,6 +2748,7 @@ for line in sys.stdin:
                 None => std::env::remove_var("PACKSET_EMBED"),
             }
         }
+        drop(gate);
         drop(_held);
         assert_eq!(named, Some(program));
         assert!(encoded.is_none());
@@ -1963,6 +2761,7 @@ for line in sys.stdin:
     #[test]
     fn an_encoder_that_exits_at_once_logs_its_stderr() {
         let _held = EMBED.lock().unwrap_or_else(|e| e.into_inner());
+        let gate = enter_test_slot();
         let before = std::env::var_os("PACKSET_EMBED");
         let dir = tempfile::tempdir().unwrap();
         let stub = dir.path().join("packset-embed");
@@ -1984,7 +2783,8 @@ exit 1\n",
         let mut perm = std::fs::metadata(&stub).unwrap().permissions();
         perm.set_mode(0o755);
         std::fs::set_permissions(&stub, perm).unwrap();
-        // SAFETY: EMBED is held, so no other test reads this variable.
+        // SAFETY: `EMBED` is held and this thread has entered the test gate,
+        // so no other test reads this variable.
         unsafe { std::env::set_var("PACKSET_EMBED", &stub) };
         *dense_slot().lock().unwrap_or_else(|e| e.into_inner()) = None;
         LAST_DENSE.store(0, Ordering::Relaxed);
@@ -2003,6 +2803,7 @@ exit 1\n",
                 None => std::env::remove_var("PACKSET_EMBED"),
             }
         }
+        drop(gate);
         assert!(
             line.contains("did not answer"),
             "the outage line was dropped: {line}"
@@ -2112,6 +2913,7 @@ exit 1\n",
     #[test]
     fn a_switched_off_encoder_is_not_started() {
         let _held = EMBED.lock().unwrap_or_else(|e| e.into_inner());
+        let gate = enter_test_slot();
         let old_embed = std::env::var_os("PACKSET_EMBED");
         let old_inside = std::env::var_os("INSIDE_EMBED");
         let dir = tempfile::tempdir().unwrap();
@@ -2124,7 +2926,8 @@ exit 1\n",
                 sentinel.display()
             ),
         );
-        // SAFETY: EMBED is held, so no other test reads these variables.
+        // SAFETY: `EMBED` is held and this thread has entered the test gate,
+        // so no other test reads these variables.
         unsafe {
             std::env::set_var("PACKSET_EMBED", &stub);
             std::env::set_var("INSIDE_EMBED", "off");
@@ -2144,6 +2947,7 @@ exit 1\n",
             }
         }
         reset_for_test();
+        drop(gate);
         drop(_held);
         assert!(!on, "status would read the encoder as on");
         assert!(encoded.is_none());
@@ -2159,6 +2963,7 @@ exit 1\n",
     #[test]
     fn a_switched_off_encoder_is_not_warmed_at_listen() {
         let _held = EMBED.lock().unwrap_or_else(|e| e.into_inner());
+        let gate = enter_test_slot();
         let old_embed = std::env::var_os("PACKSET_EMBED");
         let old_inside = std::env::var_os("INSIDE_EMBED");
         let dir = tempfile::tempdir().unwrap();
@@ -2171,6 +2976,8 @@ exit 1\n",
                 sentinel.display()
             ),
         );
+        // SAFETY: `EMBED` is held and this thread has entered the test gate,
+        // so no other test reads these variables.
         unsafe {
             std::env::set_var("PACKSET_EMBED", &stub);
             std::env::set_var("INSIDE_EMBED", "off");
@@ -2191,6 +2998,7 @@ exit 1\n",
             }
         }
         reset_for_test();
+        drop(gate);
         drop(_held);
         assert!(
             left.is_none(),
