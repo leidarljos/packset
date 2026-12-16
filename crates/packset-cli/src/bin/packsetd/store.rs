@@ -509,10 +509,11 @@ impl Store {
                 self.db_dir.display()
             )
         });
-        eprintln!(
+        let msg = format!(
             "packsetd: {left} records from before `updated` stay as they were: {err}.{room} \
-             The next start tries again, and writes go on meanwhile."
+             The next start tries again, and writes go on meanwhile.\n"
         );
+        let _ = std::io::Write::write_all(&mut std::io::stderr().lock(), msg.as_bytes());
         Err(err)
     }
 

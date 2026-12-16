@@ -4,6 +4,13 @@ Versions follow semver at 0.x: a minor bump is a feature, a patch is a fix.
 
 <!-- towncrier release notes start -->
 
+## 0.19.3 (2026-12-16)
+
+### Fixes
+
+- Emit `packsetd` upgrade-pass full-disk diagnostics in a single stderr write and require complete newline-terminated lines in `upgrade_open` log polling so concurrent readers cannot observe truncated lines.
+
+
 ## 0.19.2 (2026-12-16)
 
 ### Fixes
