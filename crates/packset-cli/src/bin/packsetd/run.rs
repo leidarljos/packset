@@ -73,15 +73,19 @@ pub fn run() -> anyhow::Result<()> {
     }
     bound_allocator();
 
-    // Arm the parent-death signal before any thread exists, so workers
-    // inherit the blocked mask and the default action cannot fire first.
-    // The pipe covers macOS, where there is no such signal, and Linux if
-    // the signal is lost. The signal covers a parent that died while some
-    // other process still holds the write end.
+    // Arm graceful shutdown signals before any thread exists, so workers
+    // inherit the blocked mask and the default action cannot skip the flush.
+    // With `--owned`, Linux also arms PR_SET_PDEATHSIG(SIGTERM) and watches
+    // stdin EOF. Without `--owned`, SIGTERM/SIGINT still trigger a clean
+    // LMDB + projection flush before exiting 0.
     #[cfg(target_os = "linux")]
-    let parent_signal = owned && arm_parent_death_signal();
+    let (parent_signal, term_signal) = if owned {
+        (arm_parent_death_signal(), false)
+    } else {
+        (false, block_shutdown_signals())
+    };
     #[cfg(not(target_os = "linux"))]
-    let parent_signal = false;
+    let (parent_signal, term_signal) = (false, false);
 
     // Resolved after the flags, so `--home` skips the default and its
     // notice about an old home this writer will not open.
@@ -117,6 +121,8 @@ pub fn run() -> anyhow::Result<()> {
     }
     if owned {
         watch_parent(Arc::clone(&service), parent_signal);
+    } else if term_signal {
+        watch_shutdown_signals(Arc::clone(&service));
     }
     // An upgraded pack is stamped behind the listener, so `packset ensure`
     // does not wait on it and its failure does not stop the writer.
@@ -274,7 +280,7 @@ fn watch_parent(service: Arc<Service>, signal_armed: bool) {
         .name("packsetd-parent".to_string())
         .spawn(move || {
             read_parent_pipe();
-            leave(for_pipe, &once_pipe);
+            leave(for_pipe, &once_pipe, "the parent exited");
         })
     {
         eprintln!("packsetd: cannot watch the parent pipe: {err}");
@@ -302,7 +308,7 @@ fn read_parent_pipe() {
 
 /// Flush the store and end the process. Two watchers can arrive together;
 /// one flushes, the other waits here until that exit takes it.
-fn leave(service: Arc<Service>, once: &AtomicBool) -> ! {
+fn leave(service: Arc<Service>, once: &AtomicBool, reason: &str) -> ! {
     if once
         .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
         .is_err()
@@ -315,7 +321,7 @@ fn leave(service: Arc<Service>, once: &AtomicBool) -> ! {
         eprintln!("packsetd: flush: {err}");
     }
     service.flush_projection();
-    eprintln!("packsetd: the parent exited; flushed and exiting");
+    eprintln!("packsetd: {reason}; flushed and exiting");
     let _ = std::io::stdout().flush();
     let _ = std::io::stderr().flush();
     std::process::exit(0);
@@ -330,7 +336,7 @@ fn watch_parent_signal(service: Arc<Service>, once: Arc<AtomicBool>, signal_arme
         .name("packsetd-parent-signal".to_string())
         .spawn(move || {
             wait_for_parent_signal();
-            leave(service, &once);
+            leave(service, &once, "the parent exited");
         })
         .is_err()
     {
@@ -441,6 +447,68 @@ fn wait_for_parent_signal() {
         }
     }
 }
+
+#[cfg(target_os = "linux")]
+fn block_shutdown_signals() -> bool {
+    unsafe {
+        let mut set = std::mem::zeroed();
+        if libc::sigemptyset(&mut set) != 0
+            || libc::sigaddset(&mut set, libc::SIGTERM) != 0
+            || libc::sigaddset(&mut set, libc::SIGINT) != 0
+        {
+            return false;
+        }
+        libc::pthread_sigmask(libc::SIG_BLOCK, &set, std::ptr::null_mut()) == 0
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn watch_shutdown_signals(service: Arc<Service>) {
+    let once = Arc::new(AtomicBool::new(false));
+    if std::thread::Builder::new()
+        .name("packsetd-signal".to_string())
+        .spawn(move || {
+            unsafe {
+                let mut set = std::mem::zeroed();
+                if libc::sigemptyset(&mut set) != 0
+                    || libc::sigaddset(&mut set, libc::SIGTERM) != 0
+                    || libc::sigaddset(&mut set, libc::SIGINT) != 0
+                {
+                    return;
+                }
+                loop {
+                    let mut sig = 0;
+                    if libc::sigwait(&set, &mut sig) == 0
+                        && (sig == libc::SIGTERM || sig == libc::SIGINT)
+                    {
+                        break;
+                    }
+                }
+            }
+            leave(service, &once, "shutdown signal received");
+        })
+        .is_err()
+    {
+        unblock_shutdown_signals();
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn unblock_shutdown_signals() {
+    unsafe {
+        let mut set = std::mem::zeroed();
+        if libc::sigemptyset(&mut set) != 0
+            || libc::sigaddset(&mut set, libc::SIGTERM) != 0
+            || libc::sigaddset(&mut set, libc::SIGINT) != 0
+        {
+            return;
+        }
+        libc::pthread_sigmask(libc::SIG_UNBLOCK, &set, std::ptr::null_mut());
+    }
+}
+
+#[cfg(not(target_os = "linux"))]
+fn watch_shutdown_signals(_service: Arc<Service>) {}
 
 #[cfg(test)]
 mod tests {

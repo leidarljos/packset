@@ -7,7 +7,6 @@
 //! that looks complete is worse than a slower one that is.
 
 use std::borrow::Borrow;
-use std::collections::BTreeMap;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -173,8 +172,61 @@ fn which(name: &str) -> Option<PathBuf> {
         .find(|candidate| is_executable(candidate))
 }
 
-/// Run the binary, or nothing when it is absent or unhappy.
+/// Half-open circuit breaker for `packset-milli` subprocesses so repeated
+/// crashes or hangs stop stalling searches and fall back cleanly to in-process
+/// BM25 + linear scoring, then probe again after the cooldown window.
+static MILLI_FAILS: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+static MILLI_OPEN_UNTIL: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+const MILLI_BREAKER_THRESHOLD: u32 = 3;
+const MILLI_BREAKER_COOLDOWN_SECS: u64 = 30;
+
+fn unix_secs_now() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs())
+}
+
+fn milli_timeout(argv: &[String]) -> std::time::Duration {
+    if let Ok(raw) = std::env::var("PACKSET_MILLI_TIMEOUT_MS") {
+        if let Ok(ms) = raw.trim().parse::<u64>() {
+            if ms > 0 {
+                return std::time::Duration::from_millis(ms);
+            }
+        }
+    }
+    let is_search = argv.first().is_some_and(|s| s == "search");
+    if is_search {
+        std::time::Duration::from_secs(10)
+    } else {
+        std::time::Duration::from_secs(30)
+    }
+}
+
+fn milli_breaker_open() -> bool {
+    let until = MILLI_OPEN_UNTIL.load(std::sync::atomic::Ordering::Relaxed);
+    until > 0 && unix_secs_now() < until
+}
+
+fn milli_record_ok() {
+    MILLI_FAILS.store(0, std::sync::atomic::Ordering::Relaxed);
+    MILLI_OPEN_UNTIL.store(0, std::sync::atomic::Ordering::Relaxed);
+}
+
+fn milli_record_fail() {
+    let fails = MILLI_FAILS.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+    if fails >= MILLI_BREAKER_THRESHOLD {
+        MILLI_OPEN_UNTIL.store(
+            unix_secs_now().saturating_add(MILLI_BREAKER_COOLDOWN_SECS),
+            std::sync::atomic::Ordering::Relaxed,
+        );
+    }
+}
+
+/// Run the binary with a bounded deadline, or nothing when it is absent or unhappy.
 fn run(argv: &[String], stdin: Option<&str>) -> Option<Value> {
+    if milli_breaker_open() {
+        return None;
+    }
     let binary = binary()?;
     let mut child = Command::new(binary)
         .args(argv)
@@ -183,18 +235,77 @@ fn run(argv: &[String], stdin: Option<&str>) -> Option<Value> {
         .stderr(Stdio::piped())
         .spawn()
         .ok()?;
+    let stdout_pipe = child.stdout.take()?;
+    let stderr_pipe = child.stderr.take()?;
+    let out_reader = std::thread::spawn(move || {
+        let mut buf = Vec::new();
+        let mut r = stdout_pipe;
+        let _ = std::io::Read::read_to_end(&mut r, &mut buf);
+        buf
+    });
+    let err_reader = std::thread::spawn(move || {
+        let mut buf = Vec::new();
+        let mut r = stderr_pipe;
+        let _ = std::io::Read::read_to_end(&mut r, &mut buf);
+        buf
+    });
     if let Some(text) = stdin {
-        child.stdin.take()?.write_all(text.as_bytes()).ok()?;
+        if let Some(mut sin) = child.stdin.take() {
+            if sin.write_all(text.as_bytes()).is_err() {
+                let _ = child.kill();
+                let _ = child.wait();
+                let _ = out_reader.join();
+                let _ = err_reader.join();
+                milli_record_fail();
+                return None;
+            }
+        }
     } else {
         drop(child.stdin.take());
     }
-    let out = child.wait_with_output().ok()?;
-    if !out.status.success() {
+    let deadline = std::time::Instant::now() + milli_timeout(argv);
+    let mut sleep_us = 250u64;
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => break Some(status),
+            Ok(None) => {
+                if std::time::Instant::now() >= deadline {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    break None;
+                }
+                std::thread::sleep(std::time::Duration::from_micros(sleep_us));
+                sleep_us = (sleep_us * 2).min(10_000);
+            }
+            Err(_) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                break None;
+            }
+        }
+    };
+    let stdout = out_reader.join().unwrap_or_default();
+    let _ = err_reader.join();
+    let Some(status) = status else {
+        milli_record_fail();
+        return None;
+    };
+    if !status.success() {
+        milli_record_fail();
         return None;
     }
-    let raw = String::from_utf8_lossy(&out.stdout);
-    let value: Value = serde_json::from_str(raw.trim()).ok()?;
-    value.is_object().then_some(value)
+    let raw = String::from_utf8_lossy(&stdout);
+    let Some(value) = serde_json::from_str::<Value>(raw.trim()).ok() else {
+        milli_record_fail();
+        return None;
+    };
+    if value.is_object() {
+        milli_record_ok();
+        Some(value)
+    } else {
+        milli_record_fail();
+        None
+    }
 }
 
 /// The primary key for one document.
@@ -529,11 +640,17 @@ pub fn filter_atom_hits<R: Borrow<Record>>(
     set: Option<&str>,
     kind: Option<&str>,
 ) -> Vec<Value> {
-    let by_id: BTreeMap<&str, &Record> = live
-        .iter()
-        .map(|a| -> &Record { a.borrow() })
-        .filter_map(|a| a.get("id").and_then(Value::as_str).map(|id| (id, a)))
-        .collect();
+    if hits.is_empty() {
+        return Vec::new();
+    }
+    let mut by_id: std::collections::HashMap<&str, &Record> =
+        std::collections::HashMap::with_capacity(live.len());
+    for a in live {
+        let atom: &Record = a.borrow();
+        if let Some(id) = atom.get("id").and_then(Value::as_str) {
+            by_id.insert(id, atom);
+        }
+    }
     hits.iter()
         .filter(|hit| !matches!(hit["field"].as_str(), Some("user" | "memory")))
         .filter_map(|hit| {
@@ -682,6 +799,46 @@ fn rebuilt() -> &'static std::sync::Mutex<std::collections::HashMap<PathBuf, u64
     REBUILT.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()))
 }
 
+fn hash_json_value<H: std::hash::Hasher>(val: &Value, hasher: &mut H) {
+    use std::hash::Hash;
+    match val {
+        Value::Null => 0u8.hash(hasher),
+        Value::Bool(b) => {
+            1u8.hash(hasher);
+            b.hash(hasher);
+        }
+        Value::Number(n) => {
+            2u8.hash(hasher);
+            if let Some(i) = n.as_i64() {
+                i.hash(hasher);
+            } else if let Some(u) = n.as_u64() {
+                u.hash(hasher);
+            } else if let Some(f) = n.as_f64() {
+                f.to_bits().hash(hasher);
+            }
+        }
+        Value::String(s) => {
+            3u8.hash(hasher);
+            s.hash(hasher);
+        }
+        Value::Array(arr) => {
+            4u8.hash(hasher);
+            arr.len().hash(hasher);
+            for item in arr {
+                hash_json_value(item, hasher);
+            }
+        }
+        Value::Object(map) => {
+            5u8.hash(hasher);
+            map.len().hash(hasher);
+            for (k, v) in map {
+                k.hash(hasher);
+                hash_json_value(v, hasher);
+            }
+        }
+    }
+}
+
 fn atoms_fingerprint<R: Borrow<Record>>(atoms: &[R]) -> u64 {
     use std::hash::{Hash, Hasher};
     let mut hasher = std::collections::hash_map::DefaultHasher::new();
@@ -689,7 +846,13 @@ fn atoms_fingerprint<R: Borrow<Record>>(atoms: &[R]) -> u64 {
     for atom in atoms {
         let atom: &Record = atom.borrow();
         for key in ["id", "text", "entities", "set", "kind", "ts"] {
-            atom.get(key).map(Value::to_string).hash(&mut hasher);
+            match atom.get(key) {
+                Some(v) => {
+                    1u8.hash(&mut hasher);
+                    hash_json_value(v, &mut hasher);
+                }
+                None => 0u8.hash(&mut hasher),
+            }
         }
     }
     hasher.finish()

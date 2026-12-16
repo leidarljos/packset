@@ -61,9 +61,48 @@ impl From<AtomError> for WriteError {
     }
 }
 
+type CardCacheEntry = (u64, u32, u64, String);
+type CardCache = std::sync::Mutex<std::collections::HashMap<std::path::PathBuf, CardCacheEntry>>;
+
+fn card_cache() -> &'static CardCache {
+    static CACHE: std::sync::OnceLock<CardCache> = std::sync::OnceLock::new();
+    CACHE.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()))
+}
+
+fn file_stamp(meta: &fs::Metadata) -> Option<(u64, u32, u64)> {
+    let mtime = meta.modified().ok()?;
+    let dur = mtime
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default();
+    Some((dur.as_secs(), dur.subsec_nanos(), meta.len()))
+}
+
 /// A card's text, or empty when it is not there yet.
 #[must_use]
 pub fn read_text(path: &Path) -> String {
+    let Ok(meta) = fs::metadata(path) else {
+        if let Ok(mut cache) = card_cache().lock() {
+            cache.remove(path);
+        }
+        return String::new();
+    };
+    if let Some((secs, nanos, len)) = file_stamp(&meta) {
+        if let Ok(cache) = card_cache().lock() {
+            if let Some((cs, cn, cl, text)) = cache.get(path) {
+                if *cs == secs && *cn == nanos && *cl == len {
+                    return text.clone();
+                }
+            }
+        }
+        let text = fs::read_to_string(path).unwrap_or_default();
+        if let Ok(mut cache) = card_cache().lock() {
+            if cache.len() >= 1024 && !cache.contains_key(path) {
+                cache.clear();
+            }
+            cache.insert(path.to_path_buf(), (secs, nanos, len, text.clone()));
+        }
+        return text;
+    }
     fs::read_to_string(path).unwrap_or_default()
 }
 
@@ -156,6 +195,12 @@ pub fn write_capped(path: &Path, text: &str, cap: usize) -> Result<Vec<String>, 
     if let Err(err) = fs::rename(&tmp, path) {
         let _ = fs::remove_file(&tmp);
         return Err(err.into());
+    }
+    if let Ok(dir) = fs::File::open(parent) {
+        let _ = dir.sync_all();
+    }
+    if let Ok(mut cache) = card_cache().lock() {
+        cache.remove(path);
     }
     Ok(warnings)
 }
