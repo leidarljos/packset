@@ -69,13 +69,15 @@ impl Seat {
         std::fs::read_to_string(&self.log).unwrap_or_default()
     }
 
-    /// Wait for the writer to print a line holding `needle`.
+    /// Wait for the writer to print a complete line holding `needle`.
     fn wait_for(&self, needle: &str) -> String {
         let deadline = Instant::now() + Duration::from_secs(300);
         loop {
             let log = self.log();
-            if let Some(line) = log.lines().find(|line| line.contains(needle)) {
-                return line.to_string();
+            if let Some((complete, _)) = log.rsplit_once('\n') {
+                if let Some(line) = complete.lines().find(|line| line.contains(needle)) {
+                    return line.to_string();
+                }
             }
             assert!(Instant::now() < deadline, "no {needle:?} in:\n{log}");
             std::thread::sleep(Duration::from_millis(50));
