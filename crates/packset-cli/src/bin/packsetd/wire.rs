@@ -28,6 +28,11 @@ pub const ACCEPT_BACKOFF: Duration = Duration::from_millis(50);
 /// How long a connection the queue has no room for may take to send its
 /// request line before it is answered anyway.
 pub const SHED_WAIT: Duration = Duration::from_millis(10);
+/// How long a worker waits for a follow-up request on a keep-alive socket
+/// before closing it and returning to the accept queue.
+const KEEP_ALIVE_IDLE: Duration = Duration::from_millis(50);
+/// Maximum requests served sequentially on one keep-alive connection.
+const MAX_KEEP_ALIVE_REQS: usize = 32;
 
 /// A request method. The surface routes these three; anything else is a
 /// 404.
@@ -65,6 +70,8 @@ pub struct Request {
     /// When the client needs an answer, as unix milliseconds. Past this
     /// the request is not run. Absent when the client did not say.
     pub deadline_ms: Option<u64>,
+    /// True only when the client explicitly sent `Connection: keep-alive`.
+    pub keep_alive: bool,
     pub body: Vec<u8>,
 }
 
@@ -397,59 +404,102 @@ where
         let Ok(waiting) = next else {
             return;
         };
-        let request = match read_request(&waiting.stream) {
-            Err(ReadError::Gone) => continue,
-            Err(ReadError::Refuse(code, why)) => {
-                reply(
-                    &waiting.stream,
-                    &mut Response::json(code, serde_json::json!({ "error": why }).to_string()),
-                );
-                continue;
+        let mut stream = waiting.stream;
+        let mut accepted = waiting.accepted;
+        let mut served = 0usize;
+        let mut first = true;
+        loop {
+            if !first {
+                let _ = stream.set_read_timeout(Some(KEEP_ALIVE_IDLE));
+                let mut probe = [0u8; 1];
+                match stream.peek(&mut probe) {
+                    Ok(0) | Err(_) => break,
+                    Ok(_) => {}
+                }
             }
-            Ok(request) => request,
-        };
-        if is_cheap(&request.method, &request.target) {
-            let _ = reply_ran(&waiting.stream, waiting.accepted, &request, handle);
-            continue;
-        }
-        let held = Held {
-            stream: waiting.stream,
-            accepted: waiting.accepted,
-            request,
-        };
-        match gate.arrive(held) {
-            Decision::Run {
-                class,
-                body,
-                pressure_append,
-            } => run_admitted(class, body, pressure_append, gate, handle),
-            Decision::Queued => {}
-            Decision::Shed {
-                body,
-                retry_after,
-                reason,
-            } => refuse(&body.stream, retry_after, reason),
-            Decision::Expired(body) => reply_expired(&body.stream),
+            first = false;
+            let request = match read_request_with_timeout(&stream, IO_TIMEOUT) {
+                Err(ReadError::Gone) => break,
+                Err(ReadError::Refuse(code, why)) => {
+                    reply(
+                        &stream,
+                        &mut Response::json(code, serde_json::json!({ "error": why }).to_string()),
+                        false,
+                    );
+                    break;
+                }
+                Ok(request) => request,
+            };
+            served += 1;
+            let allow_keep_alive = request.keep_alive
+                && matches!(request.method, Method::Get)
+                && served < MAX_KEEP_ALIVE_REQS;
+            if is_cheap(&request.method, &request.target) {
+                let (_, kept) = reply_ran(&stream, accepted, &request, handle, allow_keep_alive);
+                if kept {
+                    accepted = Instant::now();
+                    continue;
+                }
+                break;
+            }
+            let held = Held {
+                stream,
+                accepted,
+                request,
+            };
+            match gate.arrive(held) {
+                Decision::Run {
+                    class,
+                    body,
+                    pressure_append,
+                } => {
+                    if let Some(reusable) =
+                        run_admitted(class, body, pressure_append, gate, handle, allow_keep_alive)
+                    {
+                        stream = reusable;
+                        accepted = Instant::now();
+                        continue;
+                    }
+                    break;
+                }
+                Decision::Queued => break,
+                Decision::Shed {
+                    body,
+                    retry_after,
+                    reason,
+                } => {
+                    refuse(&body.stream, retry_after, reason);
+                    break;
+                }
+                Decision::Expired(body) => {
+                    reply_expired(&body.stream);
+                    break;
+                }
+            }
         }
     }
 }
 
 /// Run `held`, then the next admitted request, until the queues have
-/// nothing this worker can start.
+/// nothing this worker can start. Returns the last stream when the client
+/// requested keep-alive and the gate has no further queued work.
 fn run_admitted<H>(
     mut class: Class,
     mut held: Held,
     mut pressure_append: bool,
     gate: &Gate,
     handle: &H,
-) where
+    mut allow_keep_alive: bool,
+) -> Option<TcpStream>
+where
     H: Fn(&Request) -> Response,
 {
     loop {
         let _pressure = pressure_append.then(admit::PressureGuard::enter);
-        let sample = dispatch(&held, handle);
+        let (sample, kept) = dispatch(&held, handle, allow_keep_alive);
         drop(_pressure);
         gate.finish(class, sample);
+        let stream_back = kept.then_some(held.stream);
         loop {
             match gate.take() {
                 Next::Run {
@@ -457,13 +507,17 @@ fn run_admitted<H>(
                     body,
                     pressure_append: append,
                 } => {
+                    if let Some(s) = stream_back {
+                        let _ = s.shutdown(std::net::Shutdown::Write);
+                    }
                     class = next;
                     held = body;
                     pressure_append = append;
+                    allow_keep_alive = false;
                     break;
                 }
                 Next::Expired(body) => reply_expired(&body.stream),
-                Next::Idle => return,
+                Next::Idle => return stream_back,
             }
         }
     }
@@ -471,25 +525,38 @@ fn run_admitted<H>(
 
 /// Run `held` unless its client has gone or its deadline has passed.
 /// The duration is how long it ran, when it did.
-fn dispatch<H>(held: &Held, handle: &H) -> Option<Duration>
+fn dispatch<H>(held: &Held, handle: &H, allow_keep_alive: bool) -> (Option<Duration>, bool)
 where
     H: Fn(&Request) -> Response,
 {
     if admit::deadline_passed(held.request.deadline_ms, admit::unix_ms()) {
         reply_expired(&held.stream);
-        return None;
+        return (None, false);
     }
     let started = Instant::now();
-    if reply_ran(&held.stream, held.accepted, &held.request, handle) {
-        Some(started.elapsed())
+    let (ran, kept) = reply_ran(
+        &held.stream,
+        held.accepted,
+        &held.request,
+        handle,
+        allow_keep_alive,
+    );
+    if ran {
+        (Some(started.elapsed()), kept)
     } else {
-        None
+        (None, false)
     }
 }
 
-/// Run `request` unless its client has gone, write the answer and close.
-/// False when the client had already gone and the handler did not run.
-fn reply_ran<H>(stream: &TcpStream, accepted: Instant, request: &Request, handle: &H) -> bool
+/// Run `request` unless its client has gone, write the answer and close (or
+/// leave open when `allow_keep_alive` applies to a non-streaming 2xx/3xx GET).
+fn reply_ran<H>(
+    stream: &TcpStream,
+    accepted: Instant,
+    request: &Request,
+    handle: &H,
+    allow_keep_alive: bool,
+) -> (bool, bool)
 where
     H: Fn(&Request) -> Response,
 {
@@ -499,24 +566,28 @@ where
     // has its error, so the request is not run: a write it gave up on is
     // not applied.
     if abandoned(stream) {
-        return false;
+        return (false, false);
     }
     let mut response = run(request, accepted, handle);
+    let keep = allow_keep_alive && response.stream.is_none() && response.code < 400;
     // A listing is the bytes of every atom. Give that buffer back once it
     // has been written, or the worker's arena keeps the high-water mark.
     let heavy = response.body.len() >= 64 * 1024 || response.stream.is_some();
-    reply(stream, &mut response);
+    let ok = reply(stream, &mut response, keep);
     drop(response);
     if heavy {
         crate::store::release_heap();
     }
-    true
+    (true, keep && ok)
 }
 
-fn reply(stream: &TcpStream, response: &mut Response) {
+fn reply(stream: &TcpStream, response: &mut Response, keep_alive: bool) -> bool {
     let _ = stream.set_write_timeout(Some(IO_TIMEOUT));
-    let _ = write_response(stream, response, &[]);
-    let _ = stream.shutdown(std::net::Shutdown::Write);
+    let wrote = write_response(stream, response, &[], keep_alive).is_ok();
+    if !keep_alive || !wrote {
+        let _ = stream.shutdown(std::net::Shutdown::Write);
+    }
+    wrote
 }
 
 /// Run the handler, turning a panic into a 500 and a log line that names
@@ -590,14 +661,14 @@ fn shed(stream: &TcpStream) {
     } else {
         busy("the connection queue is full; try again")
     };
-    let _ = write_response(stream, &mut response, &[("Retry-After", "1")]);
+    let _ = write_response(stream, &mut response, &[("Retry-After", "1")], false);
     let _ = stream.shutdown(std::net::Shutdown::Write);
 }
 
 /// Answer `stream` with 503 and `Retry-After`. None of the request ran.
 fn refuse(stream: &TcpStream, retry_after: u64, reason: &str) {
     let secs = retry_after.max(1).to_string();
-    let _ = write_response(stream, &mut busy(reason), &[("Retry-After", &secs)]);
+    let _ = write_response(stream, &mut busy(reason), &[("Retry-After", &secs)], false);
     let _ = stream.shutdown(std::net::Shutdown::Write);
 }
 
@@ -609,6 +680,7 @@ fn reply_expired(stream: &TcpStream) {
             408,
             r#"{"error":"the deadline passed before this request ran"}"#.to_string(),
         ),
+        false,
     );
 }
 
@@ -640,15 +712,17 @@ fn write_response(
     mut stream: &TcpStream,
     response: &mut Response,
     extra: &[(&str, &str)],
+    keep_alive: bool,
 ) -> io::Result<()> {
     if response.stream.is_some() {
         return write_chunked(stream, response, extra);
     }
+    let conn = if keep_alive { "keep-alive" } else { "close" };
     let mut head = String::with_capacity(128);
     use std::fmt::Write as _;
     let _ = write!(
         head,
-        "HTTP/1.1 {} {}\r\nContent-Type: {}\r\nContent-Length: {}\r\nConnection: close\r\n",
+        "HTTP/1.1 {} {}\r\nContent-Type: {}\r\nContent-Length: {}\r\nConnection: {conn}\r\n",
         response.code,
         reason(response.code),
         response.content_type,
@@ -821,9 +895,9 @@ fn query_deadline(target: &str) -> Option<u64> {
 }
 
 /// The request line, the headers this server reads, and the body, all
-/// within [`IO_TIMEOUT`].
-fn read_request(stream: &TcpStream) -> Result<Request, ReadError> {
-    let mut reader = BufReader::new(Deadline::after(stream, IO_TIMEOUT));
+/// within `wait`.
+fn read_request_with_timeout(stream: &TcpStream, wait: Duration) -> Result<Request, ReadError> {
+    let mut reader = BufReader::new(Deadline::after(stream, wait));
     let mut head_len = 0usize;
     let mut line = String::new();
     // A blank line before the request line is allowed, and skipped.
@@ -859,6 +933,7 @@ fn read_request(stream: &TcpStream) -> Result<Request, ReadError> {
     let mut content_type = None;
     let mut accept = None;
     let mut deadline_ms = None;
+    let mut keep_alive = false;
     loop {
         line.clear();
         let n = read_line(&mut reader, &mut line, &mut head_len)?;
@@ -905,6 +980,18 @@ fn read_request(stream: &TcpStream) -> Result<Request, ReadError> {
             accept = Some(value.to_string());
         } else if name.eq_ignore_ascii_case("x-packset-deadline") && deadline_ms.is_none() {
             deadline_ms = value.parse().ok();
+        } else if name.eq_ignore_ascii_case("connection") {
+            let mut wants_keep = false;
+            let mut wants_close = false;
+            for token in value.split(',') {
+                let t = token.trim();
+                if t.eq_ignore_ascii_case("keep-alive") {
+                    wants_keep = true;
+                } else if t.eq_ignore_ascii_case("close") {
+                    wants_close = true;
+                }
+            }
+            keep_alive = wants_keep && !wants_close;
         }
     }
     if deadline_ms.is_none() {
@@ -937,6 +1024,7 @@ fn read_request(stream: &TcpStream) -> Result<Request, ReadError> {
         content_type,
         accept,
         deadline_ms,
+        keep_alive,
         body,
     })
 }

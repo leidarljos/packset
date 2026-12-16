@@ -4,6 +4,16 @@ Versions follow semver at 0.x: a minor bump is a feature, a patch is a fix.
 
 <!-- towncrier release notes start -->
 
+## 0.19.2 (2026-12-16)
+
+### Fixes
+
+- Eliminate per-atom dense vector copies and defer `atom_pieces` extraction in `packset-core` search scoring.
+- Scale `packsetd` read/write worker pools with HTTP/1.1 keep-alive, stop aggressive LMDB page eviction on active reads, cache `USER.md`/`MEMORY.md` by mtime and size, and avoid redundant full-pack re-tokenization on incremental updates.
+- Add an LRU query-embedding cache, bounded encoder and `milli` subprocess timeouts with half-open circuit breakers, and graceful SIGTERM/SIGINT flush in `packsetd`.
+- Reuse a pooled `ureq::Agent` with transient retry logic in `packset-client` and reuse a shared client in `packset-mcp`.
+
+
 ## 0.19.1 (2026-12-16)
 
 ### Fixes

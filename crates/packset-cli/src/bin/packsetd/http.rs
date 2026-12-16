@@ -27,18 +27,15 @@ pub const DEFAULT_PORT: u16 = 8761;
 /// Workers when `PACKSET_WORKERS` does not name a number.
 ///
 /// Four is fixed. One worker stays off searches and writes
-/// ([`crate::wire::dear_limit`]), so four leaves three for that work and
-/// one for health and status. Each thread reserves a 64 MiB glibc arena;
-/// four is 256 MiB of address space, measured in `measurements/workers.txt`.
-/// Thirty-two threads, the laptop this cap was sized on, reserve 2 GiB of
-/// arenas before a seat has asked.
-pub const DEFAULT_WORKERS: usize = 4;
-/// The ceiling on `PACKSET_WORKERS`. glibc's per-thread heap max on 64-bit
-/// is 64 MiB (`HEAP_MAX_SIZE`, twice the 32 MiB mmap threshold). Eight
-/// threads reserve 512 MiB of arenas. Thirty-two reserve 2 GiB while idle,
-/// which is the machine the ceiling was set against.
-/// `measurements/workers.txt` records the same 64 MiB a thread on glibc 2.39.
-pub const MAX_WORKERS: usize = 8;
+/// ([`crate::wire::dear_limit`]), so eight leaves seven for that work and
+/// one for health and status. `bound_allocator()` caps glibc arenas at two
+/// (`M_ARENA_MAX = 2`), so additional worker threads no longer reserve
+/// 64 MiB arenas apiece while handling concurrent queries.
+pub const DEFAULT_WORKERS: usize = 8;
+/// The ceiling on `PACKSET_WORKERS`. With glibc arenas capped at two in
+/// `bound_allocator()`, up to 32 workers can serve concurrent queries
+/// without linear arena growth.
+pub const MAX_WORKERS: usize = 32;
 /// Connections that may wait for a worker before the next is told busy.
 /// 128 is the backlog `std::net::TcpListener::bind` passes to `listen`,
 /// so the queue and the kernel backlog are the same depth.
@@ -1395,9 +1392,9 @@ mod tests {
 
     #[test]
     fn default_workers_is_four_not_core_count() {
-        assert_eq!(DEFAULT_WORKERS, 4);
-        assert_eq!(MAX_WORKERS, 8);
-        assert_eq!(wire::dear_limit(DEFAULT_WORKERS), 3);
+        assert_eq!(DEFAULT_WORKERS, 8);
+        assert_eq!(MAX_WORKERS, 32);
+        assert_eq!(wire::dear_limit(DEFAULT_WORKERS), 7);
         assert_eq!(wire::dear_limit(1), 1);
     }
 

@@ -196,6 +196,25 @@ fn dispatch_api(
     dispatch_with_accept(req, body, budget, refused, true)
 }
 
+/// Process-wide HTTP agent with loopback connection pooling for idempotent
+/// GET queries so repeated reads reuse sockets without TCP handshakes.
+fn http_agent() -> &'static ureq::Agent {
+    static AGENT: std::sync::OnceLock<ureq::Agent> = std::sync::OnceLock::new();
+    AGENT.get_or_init(|| {
+        ureq::AgentBuilder::new()
+            .max_idle_connections(32)
+            .max_idle_connections_per_host(16)
+            .build()
+    })
+}
+
+/// Non-pooling HTTP agent for mutating requests (POST/PUT/DELETE) so writes
+/// never pop a half-closed keep-alive socket left by an earlier GET.
+fn http_write_agent() -> &'static ureq::Agent {
+    static AGENT: std::sync::OnceLock<ureq::Agent> = std::sync::OnceLock::new();
+    AGENT.get_or_init(|| ureq::AgentBuilder::new().max_idle_connections(0).build())
+}
+
 fn dispatch_with_accept(
     req: ureq::Request,
     body: Option<&serde_json::Value>,
@@ -203,10 +222,16 @@ fn dispatch_with_accept(
     refused: Refused,
     negotiate_capnp: bool,
 ) -> Result<ureq::Response, Attempt> {
-    let base_req = if negotiate_capnp {
-        req.set("Accept", ACCEPT_HEADER)
+    let conn = if req.method().eq_ignore_ascii_case("GET") {
+        "keep-alive"
     } else {
-        req
+        "close"
+    };
+    let base_req = req.set("Connection", conn);
+    let base_req = if negotiate_capnp {
+        base_req.set("Accept", ACCEPT_HEADER)
+    } else {
+        base_req
     };
     let capnp_bytes = if negotiate_capnp && send_capnp_bodies() {
         body.and_then(|json| encode_http_request_json(json).ok())
@@ -916,7 +941,7 @@ impl PacksetClient {
         let abs = cwd.canonicalize().unwrap_or_else(|_| cwd.to_path_buf());
         let url = format!("{}/v1/identity", self.base);
         let val = send_api(
-            authorize(ureq::get(&url)).query("cwd", abs.to_string_lossy().as_ref()),
+            authorize(http_agent().get(&url)).query("cwd", abs.to_string_lossy().as_ref()),
             None,
             timeout(),
         )
@@ -934,7 +959,7 @@ impl PacksetClient {
 
     pub fn health(&self) -> Result<String, Error> {
         let url = format!("{}/health", self.base);
-        let body = send(authorize(ureq::get(&url)), None, timeout())
+        let body = send(authorize(http_agent().get(&url)), None, timeout())
             .map_err(|e| into_error(&url, e))?
             .into_string()?;
         Ok(body)
@@ -948,9 +973,14 @@ impl PacksetClient {
     /// The request's, including a writer that is not listening.
     pub fn health_once(&self) -> Result<String, Error> {
         let url = format!("{}/health", self.base);
-        let body = dispatch(authorize(ureq::get(&url)), None, timeout(), Refused::Once)
-            .map_err(|e| into_error(&url, e))?
-            .into_string()?;
+        let body = dispatch(
+            authorize(http_agent().get(&url)),
+            None,
+            timeout(),
+            Refused::Once,
+        )
+        .map_err(|e| into_error(&url, e))?
+        .into_string()?;
         Ok(body)
     }
 
@@ -962,7 +992,7 @@ impl PacksetClient {
     /// The request's, or a body that is not JSON.
     pub fn stats(&self) -> Result<serde_json::Value, Error> {
         let url = format!("{}/stats", self.base);
-        let body: serde_json::Value = send(authorize(ureq::get(&url)), None, timeout())
+        let body: serde_json::Value = send(authorize(http_agent().get(&url)), None, timeout())
             .map_err(|e| into_error(&url, e))?
             .into_json()?;
         Ok(body)
@@ -972,7 +1002,7 @@ impl PacksetClient {
         let encoded = path_seg(id);
         let url = format!("{}/v1/atoms/{encoded}", self.base);
         let resp = match send_api(
-            authorize(ureq::get(&url)).query("workspace", workspace),
+            authorize(http_agent().get(&url)).query("workspace", workspace),
             None,
             timeout(),
         ) {
@@ -1000,7 +1030,7 @@ impl PacksetClient {
         as_of: Option<&str>,
     ) -> Result<Vec<serde_json::Value>, Error> {
         let url = format!("{}/v1/atoms", self.base);
-        let mut req = authorize(ureq::get(&url)).query("workspace", workspace);
+        let mut req = authorize(http_agent().get(&url)).query("workspace", workspace);
         if let Some(at) = as_of {
             req = req.query("as_of", at);
         }
@@ -1026,7 +1056,7 @@ impl PacksetClient {
         as_of: Option<&str>,
     ) -> Result<Vec<serde_json::Value>, Error> {
         let url = format!("{}/v1/atoms", self.base);
-        let mut req = authorize(ureq::get(&url))
+        let mut req = authorize(http_agent().get(&url))
             .query("workspace", workspace)
             .query("embedding", "omit");
         if let Some(at) = as_of {
@@ -1107,7 +1137,7 @@ impl PacksetClient {
         } else {
             timeout()
         };
-        let mut req = authorize(ureq::get(&url))
+        let mut req = authorize(http_agent().get(&url))
             .query("workspace", workspace)
             .query("q", q)
             .query("limit", &limit.to_string());
@@ -1151,7 +1181,7 @@ impl PacksetClient {
     /// The request's, or a body that is not JSON or Cap'n Proto.
     pub fn status(&self, workspace: Option<&str>) -> Result<serde_json::Value, Error> {
         let url = format!("{}/v1/status", self.base);
-        let mut req = authorize(ureq::get(&url));
+        let mut req = authorize(http_agent().get(&url));
         if let Some(workspace) = workspace {
             req = req.query("workspace", workspace);
         }
@@ -1167,7 +1197,7 @@ impl PacksetClient {
     pub fn pin(&self, workspace: &str) -> Result<serde_json::Value, Error> {
         let url = format!("{}/v1/pin", self.base);
         let resp = send_api(
-            authorize(ureq::get(&url)).query("workspace", workspace),
+            authorize(http_agent().get(&url)).query("workspace", workspace),
             None,
             timeout(),
         )
@@ -1183,7 +1213,7 @@ impl PacksetClient {
     pub fn set_pin(&self, workspace: &str, name: &str) -> Result<serde_json::Value, Error> {
         let url = format!("{}/v1/pin", self.base);
         let resp = send_api(
-            authorize(ureq::put(&url)),
+            authorize(http_write_agent().put(&url)),
             Some(&serde_json::json!({ "workspace": workspace, "set": name, "name": name })),
             timeout(),
         )
@@ -1202,7 +1232,7 @@ impl PacksetClient {
     pub fn accessions(&self, workspace: &str) -> Result<Vec<String>, Error> {
         let url = format!("{}/v1/accessions", self.base);
         let resp = send_api(
-            authorize(ureq::get(&url)).query("workspace", workspace),
+            authorize(http_agent().get(&url)).query("workspace", workspace),
             None,
             timeout(),
         )
@@ -1239,7 +1269,7 @@ impl PacksetClient {
     ) -> Result<Vec<serde_json::Value>, Error> {
         let url = format!("{}/v1/atoms", self.base);
         let resp = send_api(
-            authorize(ureq::get(&url))
+            authorize(http_agent().get(&url))
                 .query("workspace", workspace)
                 .query("kind", kind),
             None,
@@ -1266,7 +1296,7 @@ impl PacksetClient {
     ) -> Result<Vec<serde_json::Value>, Error> {
         let url = format!("{}/v1/citers", self.base);
         let resp = send_api(
-            authorize(ureq::get(&url))
+            authorize(http_agent().get(&url))
                 .query("workspace", workspace)
                 .query("accession", accession),
             None,
@@ -1309,7 +1339,11 @@ impl PacksetClient {
         if let Some(accession) = why {
             body["why"] = serde_json::Value::String(accession.to_string());
         }
-        let resp = match send_api(authorize(ureq::post(&url)), Some(&body), timeout()) {
+        let resp = match send_api(
+            authorize(http_write_agent().post(&url)),
+            Some(&body),
+            timeout(),
+        ) {
             Ok(resp) => resp,
             Err(Attempt::Ureq(e)) if matches!(*e, ureq::Error::Status(404, _)) => {
                 return Err(Error::Bad(format!("no atom {id}")));
@@ -1328,7 +1362,7 @@ impl PacksetClient {
     ) -> Result<serde_json::Value, Error> {
         let url = format!("{}/v1/grade", self.base);
         let resp = send_api(
-            authorize(ureq::post(&url)),
+            authorize(http_write_agent().post(&url)),
             Some(&serde_json::json!({
                 "workspace": workspace,
                 "id": id,
@@ -1345,7 +1379,7 @@ impl PacksetClient {
     pub fn hubs(&self, workspace: &str, limit: usize) -> Result<serde_json::Value, Error> {
         let url = format!("{}/v1/hubs", self.base);
         let resp = send_api(
-            authorize(ureq::get(&url))
+            authorize(http_agent().get(&url))
                 .query("workspace", workspace)
                 .query("limit", &limit.to_string()),
             None,
@@ -1358,7 +1392,7 @@ impl PacksetClient {
     pub fn islands(&self, workspace: &str) -> Result<serde_json::Value, Error> {
         let url = format!("{}/v1/islands", self.base);
         let resp = send_api(
-            authorize(ureq::get(&url)).query("workspace", workspace),
+            authorize(http_agent().get(&url)).query("workspace", workspace),
             None,
             timeout(),
         )
@@ -1385,7 +1419,7 @@ impl PacksetClient {
     ) -> Result<serde_json::Value, Error> {
         let url = format!("{}/v1/fire", self.base);
         let resp = send_api(
-            authorize(ureq::post(&url)),
+            authorize(http_write_agent().post(&url)),
             Some(
                 &serde_json::json!({"workspace": workspace, "ids": ids, "as": lens.unwrap_or("")}),
             ),
@@ -1401,7 +1435,7 @@ impl PacksetClient {
     pub fn consolidate(&self, workspace: &str, apply: bool) -> Result<serde_json::Value, Error> {
         let url = format!("{}/v1/consolidate", self.base);
         let resp = send_api(
-            authorize(ureq::post(&url)),
+            authorize(http_write_agent().post(&url)),
             Some(&serde_json::json!({"workspace": workspace, "apply": apply})),
             timeout(),
         )
@@ -1418,7 +1452,7 @@ impl PacksetClient {
     pub fn sweep(&self, workspace: &str) -> Result<serde_json::Value, Error> {
         let url = format!("{}/v1/sweep", self.base);
         let resp = send_api(
-            authorize(ureq::post(&url)),
+            authorize(http_write_agent().post(&url)),
             Some(&serde_json::json!({"workspace": workspace})),
             timeout(),
         )
@@ -1436,7 +1470,7 @@ impl PacksetClient {
     pub fn forget_workspace(&self, workspace: &str) -> Result<serde_json::Value, Error> {
         let url = format!("{}/v1/forget", self.base);
         let resp = send_api(
-            authorize(ureq::post(&url)),
+            authorize(http_write_agent().post(&url)),
             Some(&serde_json::json!({"workspace": workspace})),
             timeout(),
         )
@@ -1489,7 +1523,7 @@ impl PacksetClient {
         mode: Option<&str>,
     ) -> Result<serde_json::Value, Error> {
         let url = format!("{}/v1/activate", self.base);
-        let mut req = authorize(ureq::get(&url))
+        let mut req = authorize(http_agent().get(&url))
             .query("workspace", workspace)
             .query("q", q)
             .query("limit", &limit.to_string())
@@ -1517,7 +1551,7 @@ impl PacksetClient {
     ) -> Result<Vec<serde_json::Value>, Error> {
         let url = format!("{}/v1/pack", self.base);
         let resp = send_api(
-            authorize(ureq::get(&url))
+            authorize(http_agent().get(&url))
                 .query("workspace", workspace)
                 .query("set", set),
             None,
@@ -1534,8 +1568,12 @@ impl PacksetClient {
 
     pub fn post_atom(&self, atom: &serde_json::Value) -> Result<serde_json::Value, Error> {
         let url = format!("{}/v1/atoms", self.base);
-        let resp = send_api(authorize(ureq::post(&url)), Some(atom), timeout())
-            .map_err(|e| into_error(&url, e))?;
+        let resp = send_api(
+            authorize(http_write_agent().post(&url)),
+            Some(atom),
+            timeout(),
+        )
+        .map_err(|e| into_error(&url, e))?;
         decode_response_value(resp)
     }
 }

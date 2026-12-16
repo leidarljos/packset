@@ -118,9 +118,10 @@ impl PacksetServer {
         &self,
         Parameters(args): Parameters<SearchArgs>,
     ) -> Result<Json<Vec<AtomRow>>, McpError> {
+        let port = self.port;
         let workspace = self.workspace_for(args.workspace.as_deref());
-        let found = client(self.port)
-            .search_ranked(
+        let found = tokio::task::spawn_blocking(move || {
+            client(port).search_ranked(
                 &workspace,
                 &args.query,
                 args.limit.unwrap_or(10),
@@ -128,7 +129,10 @@ impl PacksetServer {
                 args.rerank.unwrap_or(false),
                 args.rank.as_deref(),
             )
-            .map_err(down)?;
+        })
+        .await
+        .map_err(|e| down(format!("worker panicked: {e}")))?
+        .map_err(down)?;
         Ok(Json(
             found
                 .hits
@@ -157,10 +161,14 @@ impl PacksetServer {
         &self,
         Parameters(args): Parameters<AtomsArgs>,
     ) -> Result<Json<Vec<AtomRow>>, McpError> {
+        let port = self.port;
         let workspace = self.workspace_for(args.workspace.as_deref());
-        let atoms = client(self.port)
-            .atoms_as_of(&workspace, args.as_of.as_deref())
-            .map_err(down)?;
+        let atoms = tokio::task::spawn_blocking(move || {
+            client(port).atoms_as_of(&workspace, args.as_of.as_deref())
+        })
+        .await
+        .map_err(|e| down(format!("worker panicked: {e}")))?
+        .map_err(down)?;
         Ok(Json(
             atoms
                 .iter()
@@ -199,10 +207,13 @@ impl PacksetServer {
         &self,
         Parameters(args): Parameters<WorkspaceArgs>,
     ) -> Result<Json<Vec<String>>, McpError> {
+        let port = self.port;
         let workspace = self.workspace_for(args.workspace.as_deref());
-        Ok(Json(
-            client(self.port).accessions(&workspace).map_err(down)?,
-        ))
+        let res = tokio::task::spawn_blocking(move || client(port).accessions(&workspace))
+            .await
+            .map_err(|e| down(format!("worker panicked: {e}")))?
+            .map_err(down)?;
+        Ok(Json(res))
     }
 
     #[tool(
@@ -217,10 +228,14 @@ impl PacksetServer {
         &self,
         Parameters(args): Parameters<CitersArgs>,
     ) -> Result<Json<Vec<AtomRow>>, McpError> {
+        let port = self.port;
         let workspace = self.workspace_for(args.workspace.as_deref());
-        let atoms = client(self.port)
-            .citers(&workspace, &args.accession)
-            .map_err(down)?;
+        let accession = args.accession;
+        let atoms =
+            tokio::task::spawn_blocking(move || client(port).citers(&workspace, &accession))
+                .await
+                .map_err(|e| down(format!("worker panicked: {e}")))?
+                .map_err(down)?;
         Ok(Json(
             atoms
                 .iter()
@@ -259,15 +274,20 @@ impl PacksetServer {
         &self,
         Parameters(args): Parameters<WorkspaceArgs>,
     ) -> Result<Json<PackState>, McpError> {
+        let port = self.port;
         let workspace = self.workspace_for(args.workspace.as_deref());
+        let ws_for_req = workspace.clone();
         // The one verb that answers when the writer is down.
-        match client(self.port).status(Some(&workspace)) {
-            Ok(detail) => Ok(Json(PackState {
+        let status = tokio::task::spawn_blocking(move || client(port).status(Some(&ws_for_req)))
+            .await
+            .ok();
+        match status {
+            Some(Ok(detail)) => Ok(Json(PackState {
                 up: true,
                 workspace,
                 detail: Some(detail),
             })),
-            Err(_) => Ok(Json(PackState {
+            _ => Ok(Json(PackState {
                 up: false,
                 workspace,
                 detail: None,

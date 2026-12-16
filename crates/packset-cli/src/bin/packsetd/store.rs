@@ -202,9 +202,9 @@ fn documents_bytes(documents: &[Vec<String>]) -> usize {
 
 fn searchable_bytes(set: &Searchable) -> usize {
     let (_, (fingerprint, index, documents)) = set;
-    let names = fingerprint.iter().fold(0usize, |sum, (id, hash)| {
+    let names = fingerprint.iter().fold(0usize, |sum, (id, _)| {
         sum.saturating_add(str_bytes(id.len()))
-            .saturating_add(str_bytes(hash.len()))
+            .saturating_add(std::mem::size_of::<u128>())
     });
     names
         .saturating_add(index.resident_bytes())
@@ -275,7 +275,7 @@ impl Drop for Writing<'_> {
 /// than copying it.
 type Searchable = (
     u64,
-    (Vec<(String, String)>, Arc<Index>, Arc<Vec<Vec<String>>>),
+    (Vec<(String, u128)>, Arc<Index>, Arc<Vec<Vec<String>>>),
 );
 
 /// The id and a hash of the indexed fields of each atom, the fingerprint
@@ -284,7 +284,7 @@ type Searchable = (
 /// The write stamp is not the fingerprint. It has millisecond resolution,
 /// so a rewrite in the same millisecond as the previous write compared
 /// equal and the index kept the old tokens.
-fn fingerprint(atoms: &[Arc<Record>]) -> Vec<(String, String)> {
+fn fingerprint(atoms: &[Arc<Record>]) -> Vec<(String, u128)> {
     atoms
         .iter()
         .map(|atom| {
@@ -303,7 +303,7 @@ fn fingerprint(atoms: &[Arc<Record>]) -> Vec<(String, String)> {
 /// reads. Either changing is a different document. The clock is not an
 /// input: two writes in one millisecond still compare unequal when the
 /// text does.
-fn indexed_hash(atom: &Record) -> String {
+fn indexed_hash(atom: &Record) -> u128 {
     // FNV-1a, 128 bits. A collision would leave a stale document, which
     // is the failure this comparison exists to prevent, so 64 bits is
     // too narrow for a pack that keeps growing.
@@ -325,7 +325,7 @@ fn indexed_hash(atom: &Record) -> String {
             }
         }
     }
-    format!("{hash:032x}")
+    hash
 }
 
 /// When a record was last written: `updated`, else `ts` on a record no
@@ -2106,7 +2106,7 @@ impl Store {
                 for (ordinal, ((_, old_hash), new)) in
                     old_atoms.iter().zip(atoms.iter()).enumerate()
                 {
-                    if old_hash.as_str() != indexed_hash(new) {
+                    if *old_hash != indexed_hash(new) {
                         let tokens = packset_core::search::atom_tokens(new);
                         idx.replace(ordinal, &docs[ordinal], &tokens);
                         docs[ordinal] = tokens;
@@ -2234,10 +2234,9 @@ impl Store {
                 *slot += 1;
             }
         })?;
-        // The walk parsed every record. Return what that freed, and drop
-        // the file pages the walk faulted.
+        // The walk parsed every record. Return free heap without evicting hot
+        // LMDB pages that active searches rely on (idle trim handles page drop).
         release_heap();
-        self.release_pages();
         counts.entry("global".into()).or_insert(0);
         Ok(counts.into_iter().collect())
     }
