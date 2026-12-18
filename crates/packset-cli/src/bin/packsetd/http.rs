@@ -1563,6 +1563,9 @@ mod tests {
 
     #[test]
     fn dated_search_returns_the_claim_live_then() {
+        let _embed = crate::embed::EMBED
+            .lock()
+            .unwrap_or_else(|err| err.into_inner());
         let (_dir, svc) = dated_pack();
         let panel = packset_core::Panel::default();
         let mut q = HashMap::new();
@@ -1591,6 +1594,9 @@ mod tests {
     /// it to a client says `unknown`, and the stored row stays without one.
     #[test]
     fn a_record_with_no_origin_reads_as_unknown() {
+        let _embed = crate::embed::EMBED
+            .lock()
+            .unwrap_or_else(|err| err.into_inner());
         let (_dir, svc) = dated_pack();
         let panel = packset_core::Panel::default();
         let get = |path: &str, extra: &[(&str, &str)]| {
@@ -1656,6 +1662,9 @@ mod tests {
 
     #[test]
     fn an_accept_retry_reads_a_record_with_no_origin_as_unknown() {
+        let _embed = crate::embed::EMBED
+            .lock()
+            .unwrap_or_else(|err| err.into_inner());
         let (_dir, svc) = dated_pack();
         crate::proposals::mark_accepted(svc.home(), "w", &json!({"id": "p1"}), "neu").unwrap();
         let got = post(
@@ -1671,6 +1680,9 @@ mod tests {
 
     #[test]
     fn a_delete_reads_a_record_with_no_origin_as_unknown() {
+        let _embed = crate::embed::EMBED
+            .lock()
+            .unwrap_or_else(|err| err.into_inner());
         let (_dir, svc) = dated_pack();
         let got = post(
             &svc,
@@ -1683,6 +1695,9 @@ mod tests {
 
     #[test]
     fn a_grade_reads_a_record_with_no_origin_as_unknown() {
+        let _embed = crate::embed::EMBED
+            .lock()
+            .unwrap_or_else(|err| err.into_inner());
         let (_dir, svc) = dated_pack();
         let got = post(&svc, "/v1/grade", &json!({"workspace": "w", "id": "neu"}));
         assert_eq!(got.body["origin"], json!("unknown"), "{:?}", got.body);
@@ -1727,6 +1742,9 @@ mod tests {
 
     #[test]
     fn atoms_leave_the_vectors_out_when_asked() {
+        let _embed = crate::embed::EMBED
+            .lock()
+            .unwrap_or_else(|err| err.into_inner());
         let (_pack, svc) = two_claim_pack();
         let panel = packset_core::Panel::default();
         let list = |extra: &[(&str, &str)]| {
@@ -1753,6 +1771,9 @@ mod tests {
 
     #[test]
     fn a_write_answers_without_the_vector() {
+        let _embed = crate::embed::EMBED
+            .lock()
+            .unwrap_or_else(|err| err.into_inner());
         let dir = tempfile::tempdir().unwrap();
         let svc = Service::open(crate::home::Home::new(dir.path())).unwrap();
         let panel = packset_core::Panel::default();
@@ -1798,6 +1819,9 @@ mod tests {
     /// cut at byte 161 used to sit inside that rewrite.
     #[test]
     fn a_message_with_the_leader_on_the_cut_is_stored() {
+        let _embed = crate::embed::EMBED
+            .lock()
+            .unwrap_or_else(|err| err.into_inner());
         let dir = tempfile::tempdir().unwrap();
         let svc = Service::open(crate::home::Home::new(dir.path())).unwrap();
         let panel = packset_core::Panel::default();
@@ -1846,6 +1870,9 @@ mod tests {
     #[test]
     fn a_flagged_claim_is_stored_with_its_label_and_a_warning() {
         use packset_core::record::{CREDENTIAL_SHAPED, INSTRUCTION_SHAPED};
+        let _embed = crate::embed::EMBED
+            .lock()
+            .unwrap_or_else(|err| err.into_inner());
         let dir = tempfile::tempdir().unwrap();
         let svc = Service::open(crate::home::Home::new(dir.path())).unwrap();
         let ghp = format!("ghp_{}", "a1".repeat(18));
@@ -1907,6 +1934,9 @@ mod tests {
     #[test]
     fn a_tool_dump_is_stored_with_its_label_and_a_warning() {
         use packset_core::record::TOOL_DUMP;
+        let _embed = crate::embed::EMBED
+            .lock()
+            .unwrap_or_else(|err| err.into_inner());
         let dir = tempfile::tempdir().unwrap();
         let svc = Service::open(crate::home::Home::new(dir.path())).unwrap();
         let text = "```\nstdout: build ok\n```";
@@ -1962,6 +1992,9 @@ mod tests {
     /// at once, and the answer carries the reason the gate gave.
     #[test]
     fn an_agents_hard_prose_is_stored_and_found_with_the_reason() {
+        let _embed = crate::embed::EMBED
+            .lock()
+            .unwrap_or_else(|err| err.into_inner());
         let dir = tempfile::tempdir().unwrap();
         let svc = Service::open(crate::home::Home::new(dir.path())).unwrap();
         let text = "Payment webhooks retry three times. The backoff starts at 2 seconds. It doubles each time.";
@@ -2003,6 +2036,9 @@ mod tests {
     #[test]
     fn an_unknown_origin_and_text_past_the_soft_cap_are_stored_and_found() {
         use packset_core::record::{OVER_SOFT_CAP, TEXT_SOFT_CAP, UNKNOWN_ORIGIN_FLAG};
+        let _embed = crate::embed::EMBED
+            .lock()
+            .unwrap_or_else(|err| err.into_inner());
         let dir = tempfile::tempdir().unwrap();
         let svc = Service::open(crate::home::Home::new(dir.path())).unwrap();
         let panel = packset_core::Panel::default();
@@ -2149,6 +2185,9 @@ mod tests {
     #[test]
     fn a_flagged_card_is_written_with_its_label_and_a_warning() {
         use packset_core::record::{CREDENTIAL_SHAPED, INSTRUCTION_SHAPED};
+        let _embed = crate::embed::EMBED
+            .lock()
+            .unwrap_or_else(|err| err.into_inner());
         let dir = tempfile::tempdir().unwrap();
         let svc = Service::open(crate::home::Home::new(dir.path())).unwrap();
         let panel = packset_core::Panel::default();
@@ -2215,6 +2254,9 @@ mod tests {
     /// The new text is stored under a fresh id. The old id stays the tombstone.
     #[test]
     fn a_tombstoned_id_is_not_posted_again() {
+        let _embed = crate::embed::EMBED
+            .lock()
+            .unwrap_or_else(|err| err.into_inner());
         let dir = tempfile::tempdir().unwrap();
         let svc = Service::open(crate::home::Home::new(dir.path())).unwrap();
         let panel = packset_core::Panel::default();
@@ -2399,6 +2441,9 @@ mod tests {
     /// is unchanged.
     #[test]
     fn a_plain_text_retraction_is_stored_with_its_reason() {
+        let _embed = crate::embed::EMBED
+            .lock()
+            .unwrap_or_else(|err| err.into_inner());
         let dir = tempfile::tempdir().unwrap();
         let svc = Service::open(crate::home::Home::new(dir.path())).unwrap();
         let panel = packset_core::Panel::default();
@@ -2515,6 +2560,9 @@ mod tests {
     /// tombstone keeps the old one, and search finds the new claim.
     #[test]
     fn a_post_over_a_retired_id_is_stored_under_a_fresh_id() {
+        let _embed = crate::embed::EMBED
+            .lock()
+            .unwrap_or_else(|err| err.into_inner());
         let dir = tempfile::tempdir().unwrap();
         let svc = Service::open(crate::home::Home::new(dir.path())).unwrap();
         let panel = packset_core::Panel::default();
@@ -2623,6 +2671,9 @@ mod tests {
     #[test]
     fn a_retired_id_with_an_unknown_origin_keeps_both_warnings() {
         use packset_core::record::UNKNOWN_ORIGIN_FLAG;
+        let _embed = crate::embed::EMBED
+            .lock()
+            .unwrap_or_else(|err| err.into_inner());
         let dir = tempfile::tempdir().unwrap();
         let svc = Service::open(crate::home::Home::new(dir.path())).unwrap();
         let panel = packset_core::Panel::default();
@@ -2701,11 +2752,11 @@ mod tests {
 
     #[test]
     fn a_working_child_reorders_live_search() {
-        let (_pack, svc) = two_claim_pack();
-        let panel = packset_core::Panel::default();
         let _guard = crate::embed::EMBED
             .lock()
             .unwrap_or_else(|e| e.into_inner());
+        let (_pack, svc) = two_claim_pack();
+        let panel = packset_core::Panel::default();
         crate::embed::reset_for_test();
         let (_stub, path) = write_embed_stub(
             r#"#!/usr/bin/env python3
@@ -2767,11 +2818,11 @@ for line in sys.stdin:
 
     #[test]
     fn a_broken_child_leaves_live_search_order() {
-        let (_pack, svc) = two_claim_pack();
-        let panel = packset_core::Panel::default();
         let _guard = crate::embed::EMBED
             .lock()
             .unwrap_or_else(|e| e.into_inner());
+        let (_pack, svc) = two_claim_pack();
+        let panel = packset_core::Panel::default();
         crate::embed::reset_for_test();
         let (_stub, path) = write_embed_stub("#!/bin/sh\nexit 1\n");
         let old = std::env::var_os("PACKSET_EMBED");
@@ -2814,6 +2865,9 @@ for line in sys.stdin:
     /// and the answer echoes the cut that ran.
     #[test]
     fn rank_is_a_query_parameter() {
+        let _embed = crate::embed::EMBED
+            .lock()
+            .unwrap_or_else(|err| err.into_inner());
         let (_pack, svc) = two_claim_pack();
         let panel = packset_core::Panel::default();
         let mut q = search_query(None);
@@ -2832,6 +2886,9 @@ for line in sys.stdin:
     /// returns, including `instructions`.
     #[test]
     fn pin_by_name_sticks_and_the_answer_names_the_set() {
+        let _embed = crate::embed::EMBED
+            .lock()
+            .unwrap_or_else(|err| err.into_inner());
         let dir = tempfile::tempdir().unwrap();
         let svc = Service::open(crate::home::Home::new(dir.path())).unwrap();
         let panel = packset_core::Panel::default();

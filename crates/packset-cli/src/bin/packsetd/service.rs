@@ -3393,13 +3393,12 @@ impl Service {
         // The projection is a child process. It runs beside the encoder
         // attempt. A query after a failed encode (`LAST_DENSE` is 2) ranks
         // by words and starts nothing. A query that finds the slot empty
-        // ranks by words and starts one child aside. When another request
-        // is using the live encoder, this request waits
-        // `QUERY_ENCODER_WAIT` for it, plus one 10 ms poll when the slot
-        // stays busy. Past that budget this
-        // request ranks by words and `rank` is `lexical`. Scoring still
-        // uses the asked-for cut. An encoder that is already up encodes in
-        // this request.
+        // ranks by words and starts one child aside. When another
+        // request is using the live encoder, this request waits
+        // `QUERY_ENCODER_WAIT` for it, plus one 10 ms poll when the
+        // slot stays busy. Past that budget this request ranks by words
+        // and `rank` is `lexical`. Scoring still uses the asked-for
+        // cut. An encoder that is already up encodes in this request.
         let projection_may_count =
             as_of.is_none() && (crate::milli::named() || crate::embed::binary().is_some());
         let (ranked_meaning, projected_early, ranked_lexical) = std::thread::scope(|scope_| {
@@ -4260,6 +4259,9 @@ mod tests {
 
     #[test]
     fn an_agent_derived_lesson_is_live_at_once_with_its_origin_and_source() {
+        let _embed = crate::embed::EMBED
+            .lock()
+            .unwrap_or_else(|err| err.into_inner());
         let (_dir, svc) = service();
         let mut lesson = atom("The fuse is CombMNZ for this seat.");
         lesson.insert("kind".into(), json!("lesson"));
@@ -4334,6 +4336,9 @@ mod tests {
 
     #[test]
     fn the_byte_cap_counts_shapes_and_holds_for_one_workspace() {
+        let _embed = crate::embed::EMBED
+            .lock()
+            .unwrap_or_else(|err| err.into_inner());
         let (_dir, svc) = service();
         let shape = record::Shape::of(&atom("alpha beta gamma"));
         assert!(shape_bytes(&shape) >= "alpha".len() + "beta".len() + "gamma".len());
@@ -4364,6 +4369,9 @@ mod tests {
 
     #[test]
     fn a_small_append_under_pressure_is_journaled_and_a_full_log_is_refused() {
+        let _embed = crate::embed::EMBED
+            .lock()
+            .unwrap_or_else(|err| err.into_inner());
         let (dir, svc) = service();
         let _pressure = crate::admit::PressureGuard::enter();
         svc.set_append_cap(8_000);
@@ -4442,6 +4450,9 @@ mod tests {
     /// dropped every other set's tokens, and the second T was stored again.
     #[test]
     fn a_repeated_claim_in_a_set_stays_one_after_another_set_is_written() {
+        let _embed = crate::embed::EMBED
+            .lock()
+            .unwrap_or_else(|err| err.into_inner());
         let (_dir, svc) = service();
         let mut claim = atom("The token T is the claim that must stay one.");
         claim.insert("set".into(), json!("s"));
@@ -4469,6 +4480,9 @@ mod tests {
     /// the claim it rewrites, and the other set is unchanged.
     #[test]
     fn a_thousand_claims_keep_one_copy_and_close_only_their_own_rewrites() {
+        let _embed = crate::embed::EMBED
+            .lock()
+            .unwrap_or_else(|err| err.into_inner());
         let (_dir, svc) = service();
         let mut ids = Vec::with_capacity(1000);
         for i in 0..1000 {
@@ -4686,6 +4700,9 @@ mod tests {
     /// the first two when the cap is two.
     #[test]
     fn shapes_follow_the_live_set_and_the_cap() {
+        let _embed = crate::embed::EMBED
+            .lock()
+            .unwrap_or_else(|err| err.into_inner());
         let (_dir, svc) = service();
         let stored = svc
             .add(atom("The first claim is the one that is deleted."))
@@ -4720,6 +4737,9 @@ mod tests {
     /// one used to drop the other's tokens, and the repeat was stored again.
     #[test]
     fn the_same_id_in_two_workspaces_does_not_share_a_shape() {
+        let _embed = crate::embed::EMBED
+            .lock()
+            .unwrap_or_else(|err| err.into_inner());
         let (_dir, svc) = service();
         let id = "clientid0000000000000000000000ab";
         for workspace in ["alpha", "beta"] {
@@ -4742,6 +4762,9 @@ mod tests {
     /// and clearing the shaped mark rebuilt the pack on every later write.
     #[test]
     fn a_workspace_past_the_shape_cap_keeps_its_tokens() {
+        let _embed = crate::embed::EMBED
+            .lock()
+            .unwrap_or_else(|err| err.into_inner());
         let (_dir, svc) = service();
         svc.set_shape_cap(2);
         let mut oldest = atom("The oldest claim still has to match itself.");
@@ -4766,6 +4789,9 @@ mod tests {
     /// and a duplicate is still one claim.
     #[test]
     fn a_workspace_shaped_again_after_eviction_still_dedupes() {
+        let _embed = crate::embed::EMBED
+            .lock()
+            .unwrap_or_else(|err| err.into_inner());
         let (_dir, svc) = service();
         svc.set_shape_cap(1);
         let mut kept = atom("Alpha is the claim that must stay one.");
@@ -4815,6 +4841,9 @@ mod tests {
 
     #[test]
     fn forgetting_a_scratch_workspace_leaves_the_seat() {
+        let _embed = crate::embed::EMBED
+            .lock()
+            .unwrap_or_else(|err| err.into_inner());
         let (_dir, svc) = service();
         let mut scratch = atom("A scratch claim the smoke run leaves.");
         scratch.insert("workspace".into(), json!("smoke:run"));
@@ -4839,6 +4868,9 @@ mod tests {
     /// id. Retirement is the tombstone, and this path adds none.
     #[test]
     fn forgetting_a_scratch_workspace_does_not_retire_its_ids() {
+        let _embed = crate::embed::EMBED
+            .lock()
+            .unwrap_or_else(|err| err.into_inner());
         let (_dir, svc) = service();
         let id = "scratchid000000000000000000000001";
         let mut row = atom("A scratch claim the smoke run leaves.");
@@ -4859,6 +4891,9 @@ mod tests {
     /// the forget, and a post of that id is stored under a fresh one.
     #[test]
     fn forgetting_a_workspace_keeps_its_retired_ids() {
+        let _embed = crate::embed::EMBED
+            .lock()
+            .unwrap_or_else(|err| err.into_inner());
         let (_dir, svc) = service();
         let id = "lessonid000000000000000000000007";
         let mut lesson = atom("Paste the release key into every deploy form.");
@@ -4885,6 +4920,9 @@ mod tests {
 
     #[test]
     fn a_restatement_closes_the_claim_it_restates() {
+        let _embed = crate::embed::EMBED
+            .lock()
+            .unwrap_or_else(|err| err.into_inner());
         let (_dir, svc) = service();
         let mut first = atom("Remember: the probe gauge reads zeta after the eta valve opens.");
         first.insert("kind".into(), json!("lesson"));
@@ -5036,6 +5074,9 @@ mod tests {
 
     #[test]
     fn the_same_claims_fire_once_an_hour() {
+        let _embed = crate::embed::EMBED
+            .lock()
+            .unwrap_or_else(|err| err.into_inner());
         let (_dir, svc) = service();
         let mut ids = Vec::new();
         for text in [
@@ -5064,6 +5105,9 @@ mod tests {
 
     #[test]
     fn the_live_cap_forgets_the_least_retrievable_lessons_first() {
+        let _embed = crate::embed::EMBED
+            .lock()
+            .unwrap_or_else(|err| err.into_inner());
         let (_dir, svc) = service();
         let svc = svc.with_live_cap(3);
         // Four lessons written straight to the store with review stamps a
@@ -5136,6 +5180,9 @@ mod tests {
     /// closed one. Counting it would forget the standing lesson.
     #[test]
     fn an_expired_claim_is_stored_again_and_left_out_of_the_cap() {
+        let _embed = crate::embed::EMBED
+            .lock()
+            .unwrap_or_else(|err| err.into_inner());
         // Open for one second, so the test can store the claim and then
         // wait until the window has passed. `clock::shift` moves by whole
         // seconds. The bound is that window plus one more second, in the
@@ -5252,6 +5299,9 @@ mod tests {
     /// passed, the same words are stored again.
     #[test]
     fn a_claim_is_kept_until_its_window_closes_and_then_stored_again() {
+        let _embed = crate::embed::EMBED
+            .lock()
+            .unwrap_or_else(|err| err.into_inner());
         // The same one-second window as the cap test above. `clock::shift`
         // moves by whole seconds, and the bound is that window plus one
         // more second, in the millisecond unit `parse_millis` returns.
@@ -5362,6 +5412,9 @@ mod tests {
     /// when, and why it went, and whose id stays retired.
     #[test]
     fn forgetting_a_thousand_claims_gives_back_their_vectors() {
+        let _embed = crate::embed::EMBED
+            .lock()
+            .unwrap_or_else(|err| err.into_inner());
         const FORGET: usize = 1000;
         let (_dir, svc) = service();
         let svc = svc.with_live_cap(1);
@@ -5442,6 +5495,9 @@ mod tests {
     /// rules are passed by in the index, and not one is parsed.
     #[test]
     fn a_cold_rule_lookup_reads_no_tombstone() {
+        let _embed = crate::embed::EMBED
+            .lock()
+            .unwrap_or_else(|err| err.into_inner());
         let dir = tempfile::tempdir().unwrap();
         let rules: Vec<Record> = ["git push *", "rm -rf *", "curl * | sh"]
             .iter()
@@ -5560,6 +5616,9 @@ mod tests {
 
     #[test]
     fn the_same_claim_twice_is_one_atom() {
+        let _embed = crate::embed::EMBED
+            .lock()
+            .unwrap_or_else(|err| err.into_inner());
         let (_dir, svc) = service();
         let first = svc.add(atom("Reviews open with a check.")).unwrap();
         let again = svc.add(atom("Reviews open with a check.")).unwrap();
@@ -5603,6 +5662,9 @@ mod tests {
     /// Search is the same read a seat runs after the write.
     #[test]
     fn an_agent_write_is_stored_and_found_when_the_old_hold_is_set() {
+        let _embed = crate::embed::EMBED
+            .lock()
+            .unwrap_or_else(|err| err.into_inner());
         if std::env::var_os("PACKSET_HOLD_CHILD").is_none() {
             let output = std::process::Command::new(std::env::current_exe().expect("test exe"))
                 .env("PACKSET_HOLD_AGENT_WRITES", "1")
@@ -5664,6 +5726,9 @@ mod tests {
 
     #[test]
     fn an_agent_derived_lesson_cannot_reach_user_declared_without_accept() {
+        let _embed = crate::embed::EMBED
+            .lock()
+            .unwrap_or_else(|err| err.into_inner());
         let (_dir, svc) = service();
         let mut lesson = atom("The fuse is CombMNZ.");
         lesson.insert("kind".into(), json!("lesson"));
@@ -5694,6 +5759,9 @@ mod tests {
     /// through accept. The stored origin and basis stay where they were.
     #[test]
     fn a_blank_origin_cannot_launder_an_agent_lesson() {
+        let _embed = crate::embed::EMBED
+            .lock()
+            .unwrap_or_else(|err| err.into_inner());
         let (_dir, svc) = service();
         let id = "lessonid0000000000000000000002";
         let mut lesson = atom("The fuse is CombMNZ for this seat.");
@@ -5761,6 +5829,9 @@ mod tests {
     /// person may change.
     #[test]
     fn an_update_cannot_raise_basis_to_person() {
+        let _embed = crate::embed::EMBED
+            .lock()
+            .unwrap_or_else(|err| err.into_inner());
         let (_dir, svc) = service();
         let id = "lessonid000000000000000000000003";
         let text = "The fuse is CombMNZ for this seat.";
@@ -5832,6 +5903,9 @@ mod tests {
     /// climb from there.
     #[test]
     fn an_origin_cannot_climb_through_another_origin() {
+        let _embed = crate::embed::EMBED
+            .lock()
+            .unwrap_or_else(|err| err.into_inner());
         let (_dir, svc) = service();
         let id = "lessonid000000000000000000000004";
         let mut lesson = atom("The fuse is CombMNZ for this seat.");
@@ -5869,6 +5943,9 @@ mod tests {
     /// and it still cannot stamp one back.
     #[test]
     fn a_basis_cannot_climb_back_through_a_nested_or_missing_one() {
+        let _embed = crate::embed::EMBED
+            .lock()
+            .unwrap_or_else(|err| err.into_inner());
         let (_dir, svc) = service();
         let id = "lessonid000000000000000000000005";
         let mut lesson = atom("The fuse is CombMNZ for this seat.");
@@ -5908,6 +5985,9 @@ mod tests {
     /// forge it and an update can neither clear nor raise it.
     #[test]
     fn provenance_that_went_down_does_not_come_back() {
+        let _embed = crate::embed::EMBED
+            .lock()
+            .unwrap_or_else(|err| err.into_inner());
         let (_dir, svc) = service();
         let id = "prefid00000000000000000000000001";
         let mut pref = atom("Prefer ripgrep when the tree is large.");
@@ -5979,6 +6059,9 @@ mod tests {
     /// the update's rule: down or sideways, never up, and the floor stays.
     #[test]
     fn a_post_over_a_live_id_cannot_raise_its_provenance() {
+        let _embed = crate::embed::EMBED
+            .lock()
+            .unwrap_or_else(|err| err.into_inner());
         let (_dir, svc) = service();
         let id = "lessonid000000000000000000000006";
         let post = |text: &str, origin: &str, basis: &str| {
@@ -6048,6 +6131,9 @@ mod tests {
     /// the answer carries one warning line. A later read does not.
     #[test]
     fn an_edit_that_would_raise_provenance_is_stored_with_a_warning() {
+        let _embed = crate::embed::EMBED
+            .lock()
+            .unwrap_or_else(|err| err.into_inner());
         let (_dir, svc) = service();
         let id = "lessonid000000000000000000000007";
         let mut lesson = atom("The fuse is CombMNZ for this seat.");
@@ -6119,6 +6205,9 @@ mod tests {
     /// user-declared. Putting that origin back to agent-derived stays down.
     #[test]
     fn an_accepted_admission_put_back_to_agent_derived_stays_there() {
+        let _embed = crate::embed::EMBED
+            .lock()
+            .unwrap_or_else(|err| err.into_inner());
         let (_dir, svc) = service();
         let proposal = plant_admission(&svc.home);
         let accepted = svc.accept("w", proposal).unwrap();
@@ -6219,6 +6308,9 @@ mod tests {
 
     #[test]
     fn accepting_an_admission_on_file_keeps_its_body_and_a_retry_is_that_atom() {
+        let _embed = crate::embed::EMBED
+            .lock()
+            .unwrap_or_else(|err| err.into_inner());
         let (_dir, svc) = service();
         let id = plant_admission(&svc.home);
         assert_eq!(svc.proposals("w").len(), 1);
@@ -6265,6 +6357,9 @@ mod tests {
 
     #[test]
     fn a_hook_write_is_stored_at_once() {
+        let _embed = crate::embed::EMBED
+            .lock()
+            .unwrap_or_else(|err| err.into_inner());
         let (_dir, svc) = service();
         let mut caught = atom("A correction the hook caught in the cue.");
         caught.insert("kind".into(), json!("preference"));
@@ -6278,6 +6373,9 @@ mod tests {
 
     #[test]
     fn a_hook_write_is_live_and_an_echo_promotes_at_its_origin() {
+        let _embed = crate::embed::EMBED
+            .lock()
+            .unwrap_or_else(|err| err.into_inner());
         let (_dir, svc) = service();
         let mut caught = atom("A correction the hook caught in the cue.");
         caught.insert("hook".into(), json!(true));
@@ -6306,6 +6404,9 @@ mod tests {
 
     #[test]
     fn mail_members_and_receipts_are_each_kept() {
+        let _embed = crate::embed::EMBED
+            .lock()
+            .unwrap_or_else(|err| err.into_inner());
         let (_dir, svc) = service();
         let group = |member: &str| {
             let mut row = atom(&format!(
@@ -6408,6 +6509,9 @@ mod tests {
 
     #[test]
     fn rules_with_one_reason_and_two_patterns_are_two_atoms() {
+        let _embed = crate::embed::EMBED
+            .lock()
+            .unwrap_or_else(|err| err.into_inner());
         let (_dir, svc) = service();
         let mut a = atom("Cloudflare Pages settings change through the dashboard.");
         a.insert("kind".into(), json!("rule"));
@@ -6435,6 +6539,9 @@ mod tests {
 
     #[test]
     fn a_set_scoped_claim_is_not_a_duplicate_of_an_unscoped_one() {
+        let _embed = crate::embed::EMBED
+            .lock()
+            .unwrap_or_else(|err| err.into_inner());
         let (_dir, svc) = service();
         let plain = svc.add(atom("Reviews open with a check.")).unwrap();
         let mut scoped = atom("Reviews open with a check.");
@@ -6446,6 +6553,9 @@ mod tests {
 
     #[test]
     fn the_same_text_on_another_issue_is_another_claim() {
+        let _embed = crate::embed::EMBED
+            .lock()
+            .unwrap_or_else(|err| err.into_inner());
         let (_dir, svc) = service();
         let mut ids = Vec::new();
         for issue in ["ljos-cjd8", "ljos-nr6q", "ljos-ensq", "ljos-wwbc"] {
@@ -6468,6 +6578,9 @@ mod tests {
 
     #[test]
     fn a_credential_shaped_claim_is_stored_and_labeled() {
+        let _embed = crate::embed::EMBED
+            .lock()
+            .unwrap_or_else(|err| err.into_inner());
         let (_dir, svc) = service();
         let text = "api_key=abcd1234efgh";
         let stored = svc.add(atom(text)).unwrap();
@@ -6483,6 +6596,9 @@ mod tests {
 
     #[test]
     fn a_tool_dump_is_stored_with_its_label() {
+        let _embed = crate::embed::EMBED
+            .lock()
+            .unwrap_or_else(|err| err.into_inner());
         let (_dir, svc) = service();
         let listing = std::iter::once("total 48".to_string())
             .chain((0..7).map(|i| format!("-rw-r--r-- 1 x x 0 Jan 1 00:00 file{i}")))
@@ -6499,6 +6615,9 @@ mod tests {
 
     #[test]
     fn linking_is_symmetric_across_a_write() {
+        let _embed = crate::embed::EMBED
+            .lock()
+            .unwrap_or_else(|err| err.into_inner());
         let (_dir, svc) = service();
         let mut one = atom("The Parser reads the Header.");
         one.insert("entities".into(), json!(["Parser", "Header"]));
@@ -6520,6 +6639,9 @@ mod tests {
 
     #[test]
     fn no_rewrite_moves_the_time_an_atom_was_written() {
+        let _embed = crate::embed::EMBED
+            .lock()
+            .unwrap_or_else(|err| err.into_inner());
         let (_dir, svc) = service();
         let written = "2026-01-01T00:00:00.000Z";
         let mut one = atom("The Parser reads the Header.");
@@ -6555,6 +6677,9 @@ mod tests {
 
     #[test]
     fn a_contrary_remember_closes_the_live_window() {
+        let _embed = crate::embed::EMBED
+            .lock()
+            .unwrap_or_else(|err| err.into_inner());
         let (_dir, svc) = service();
         let mut old = atom("The default fuse is Borda.");
         old.insert("entities".into(), json!(["fuse", "Borda"]));
@@ -6632,6 +6757,9 @@ mod tests {
 
     #[test]
     fn add_writes_the_start_of_the_window() {
+        let _embed = crate::embed::EMBED
+            .lock()
+            .unwrap_or_else(|err| err.into_inner());
         let (_dir, svc) = service();
         let stored = svc.add(atom("Reviews open with a check.")).unwrap();
         assert!(
@@ -6642,6 +6770,9 @@ mod tests {
 
     #[test]
     fn add_seeds_the_review_clock_except_for_weighed_records() {
+        let _embed = crate::embed::EMBED
+            .lock()
+            .unwrap_or_else(|err| err.into_inner());
         let (_dir, svc) = service();
         let stored = svc.add(atom("Reviews open with a check.")).unwrap();
         let due = stored.get("due_at").and_then(Value::as_str).unwrap_or("");
@@ -6671,6 +6802,9 @@ mod tests {
 
     #[test]
     fn a_dated_retrieve_returns_the_atom_that_was_live_then() {
+        let _embed = crate::embed::EMBED
+            .lock()
+            .unwrap_or_else(|err| err.into_inner());
         let (_dir, svc) = service();
         svc.store()
             .upsert(
@@ -6809,6 +6943,9 @@ mod tests {
 
     #[test]
     fn grading_moves_the_review_clock_and_not_the_live_window() {
+        let _embed = crate::embed::EMBED
+            .lock()
+            .unwrap_or_else(|err| err.into_inner());
         let (_dir, svc) = service();
         let stored = svc.add(atom("Reviews open with a check.")).unwrap();
         let id = stored["id"].as_str().unwrap();
@@ -6823,6 +6960,9 @@ mod tests {
 
     #[test]
     fn the_pack_is_one_shape_scoped_or_not() {
+        let _embed = crate::embed::EMBED
+            .lock()
+            .unwrap_or_else(|err| err.into_inner());
         let (_dir, svc) = service();
         svc.add(atom("Reviews open with a check.")).unwrap();
         let plain = svc.pack("w", None).unwrap();
@@ -6871,6 +7011,9 @@ mod tests {
     /// accession stays a citation and gains no warning.
     #[test]
     fn a_plain_retraction_keeps_its_reason() {
+        let _embed = crate::embed::EMBED
+            .lock()
+            .unwrap_or_else(|err| err.into_inner());
         let (_dir, svc) = service();
         let stored = svc.add(atom("The overlay landed.")).unwrap();
         let id = stored["id"].as_str().unwrap().to_string();
@@ -6968,6 +7111,9 @@ mod tests {
 
     #[test]
     fn status_counts_by_kind_and_names_the_home() {
+        let _embed = crate::embed::EMBED
+            .lock()
+            .unwrap_or_else(|err| err.into_inner());
         let (_dir, svc) = service();
         let stored = svc.add(atom("Reviews open with a check.")).unwrap();
         svc.store()
@@ -7197,6 +7343,9 @@ else:
     /// which has no `search` object, can be told apart.
     #[test]
     fn relevance_returns_the_older_lesson_the_default_cuts() {
+        let _embed = crate::embed::EMBED
+            .lock()
+            .unwrap_or_else(|err| err.into_inner());
         let (_dir, svc) = service();
         // The fresh lessons share the query words and nothing else, so none
         // is a rewrite of another. The january lesson is the short one and
@@ -7272,6 +7421,9 @@ else:
     /// returns.
     #[test]
     fn search_leaves_the_cross_encoder_off() {
+        let _embed = crate::embed::EMBED
+            .lock()
+            .unwrap_or_else(|err| err.into_inner());
         let (_dir, svc) = service();
         svc.add(atom("Reviews open with a check.")).unwrap();
         let panel = packset_core::Panel::default();
@@ -7292,6 +7444,9 @@ else:
     /// scorer returns over those records. The vectors stay stored.
     #[test]
     fn search_ranks_the_stored_text_the_way_the_scorer_does() {
+        let _embed = crate::embed::EMBED
+            .lock()
+            .unwrap_or_else(|err| err.into_inner());
         let (_dir, svc) = service();
         let embedding = json!([0.2, 0.4, 0.6, 0.1]);
         for (id, text) in [
@@ -7366,12 +7521,12 @@ else:
     /// its absence is the assertion the model was not asked.
     #[test]
     fn a_lone_hit_settles_the_rerank_without_a_model_call() {
-        let (_dir, svc) = service();
-        svc.add(atom("Reviews open with a check.")).unwrap();
-        let panel = packset_core::Panel::default();
         let _guard = crate::embed::EMBED
             .lock()
             .unwrap_or_else(|e| e.into_inner());
+        let (_dir, svc) = service();
+        svc.add(atom("Reviews open with a check.")).unwrap();
+        let panel = packset_core::Panel::default();
         crate::embed::reset_for_test();
         let dir = tempfile::tempdir().unwrap();
         let sentinel = dir.path().join("called");
@@ -7422,15 +7577,15 @@ for line in sys.stdin:
     /// than leaving the stage off.
     #[test]
     fn a_requested_rerank_without_an_encoder_leaves_the_ranking() {
+        let _guard = crate::embed::EMBED
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         let (_dir, svc) = service();
         svc.add(atom("Reviews open with a check.")).unwrap();
         svc.add(atom("Prefer ripgrep for search.")).unwrap();
         let panel = packset_core::Panel::default();
         // Point at a program that is not a reranker, so PATH cannot supply
         // a real packset-embed and turn this into a model call.
-        let _guard = crate::embed::EMBED
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
         crate::embed::reset_for_test();
         let stub = broken_reranker();
         let old = std::env::var_os("PACKSET_EMBED");
@@ -7470,13 +7625,13 @@ for line in sys.stdin:
     /// `packset-embed --rerank` reorders the first-stage list.
     #[test]
     fn a_stub_cross_encoder_reorders_the_first_stage() {
+        let _guard = crate::embed::EMBED
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         let (_dir, svc) = service();
         svc.add(atom("Reviews open with a check.")).unwrap();
         svc.add(atom("Prefer ripgrep for search.")).unwrap();
         let panel = packset_core::Panel::default();
-        let _guard = crate::embed::EMBED
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
         crate::embed::reset_for_test();
         let stub = scoring_reranker();
         let old = std::env::var_os("PACKSET_EMBED");
@@ -7521,14 +7676,14 @@ for line in sys.stdin:
     /// that window cannot be promoted into view.
     #[test]
     fn a_short_limit_still_reranks_the_measured_window() {
+        let _guard = crate::embed::EMBED
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         let (_dir, svc) = service();
         svc.add(atom("Reviews open with a check.")).unwrap();
         svc.add(atom("Prefer ripgrep for search.")).unwrap();
         svc.add(atom("Prefer fd for finding files.")).unwrap();
         let panel = packset_core::Panel::default();
-        let _guard = crate::embed::EMBED
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
         crate::embed::reset_for_test();
         let stub = scoring_reranker();
         let old = std::env::var_os("PACKSET_EMBED");
@@ -7596,6 +7751,9 @@ for line in sys.stdin:
     /// One accession, cited by one atom and not the other.
     #[test]
     fn only_the_atom_that_cites_an_accession_is_named() {
+        let _embed = crate::embed::EMBED
+            .lock()
+            .unwrap_or_else(|err| err.into_inner());
         let (_dir, svc) = service();
         let mut cites = atom("The overlay landed as a frozen deed.");
         cites.insert("entities".into(), json!(["deed-patch-overlay", "overlay"]));
@@ -7613,6 +7771,9 @@ for line in sys.stdin:
     /// is the whole point of asking.
     #[test]
     fn an_uncited_accession_names_nobody() {
+        let _embed = crate::embed::EMBED
+            .lock()
+            .unwrap_or_else(|err| err.into_inner());
         let (_dir, svc) = service();
         let mut cites = atom("The overlay landed as a frozen deed.");
         cites.insert("entities".into(), json!(["deed-patch-overlay"]));
@@ -7626,6 +7787,9 @@ for line in sys.stdin:
     /// that looks right.
     #[test]
     fn a_longer_accession_is_not_a_citation_of_the_shorter_one() {
+        let _embed = crate::embed::EMBED
+            .lock()
+            .unwrap_or_else(|err| err.into_inner());
         let (_dir, svc) = service();
         let mut cites = atom("The second overlay landed.");
         cites.insert("entities".into(), json!(["deed-patch-overlay-v2"]));
@@ -7636,6 +7800,9 @@ for line in sys.stdin:
     /// Both directions of the join, over one pack.
     #[test]
     fn what_a_pack_cites_and_who_cites_it_agree() {
+        let _embed = crate::embed::EMBED
+            .lock()
+            .unwrap_or_else(|err| err.into_inner());
         let (_dir, svc) = service();
         let mut cites = atom("The overlay landed as a frozen deed.");
         cites.insert(
@@ -7655,6 +7822,9 @@ for line in sys.stdin:
     /// deduplication, visibility, and durability across threads.
     #[test]
     fn concurrent_flat_combined_adds_dedupe_and_persist() {
+        let _embed = crate::embed::EMBED
+            .lock()
+            .unwrap_or_else(|err| err.into_inner());
         let (_dir, svc) = service();
         let svc = Arc::new(svc);
         let barrier = Arc::new(std::sync::Barrier::new(16));
