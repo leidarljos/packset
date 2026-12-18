@@ -8,14 +8,14 @@
 |---+---|
 | =packset ensure= | start the writer if it is down, print =PACKSET_URL= |
 | =packset start= / =stop= | the writer alone |
-| =packset status [--all \vert WS]= | up or down; counts by kind, the pin, the index and dense state; =--all= over every workspace |
+| =packset status [--all \vert WS] [--json]= | up or down; counts by kind, the pin, the index and dense state; =--all= over every workspace |
 | =packset port= / =url= / =which= | the port, the URL, the daemon binary |
 | =packset remember [--workspace WS] TEXT= | one lesson |
 | =packset prefer [--workspace WS] TEXT= | one standing preference |
-| =packset search [--workspace WS] [--as-of TS] [--rerank] [--rank MODE] QUERY= | ranked claims live now, or those live at =TS=: score, kind, id, text; =--rank relevance= chooses the top k by lexical, BM25 and cosine, with no half-life and no retrievability (the default order is unchanged); =--rerank= runs the measured cross-encoder over the top 20; a lone hit reports =settled= (no model call: one candidate cannot be reordered) |
-| =packset due [WS]= | claims whose review clock has run out, soonest first |
-| =packset islands [WS]= | the link graph's clusters, largest first: size and first claim |
-| =packset hubs [WS]= | the claims the link graph turns on, highest first: a weighted PageRank over the links |
+| =packset search [--workspace WS] [--as-of TS] [--rerank] [--rank MODE] [--json] QUERY= | ranked claims live now, or those live at =TS=: score, kind, id, text; =--rank relevance= chooses the top k by lexical, BM25 and cosine, with no half-life and no retrievability (the default order is unchanged); =--rerank= runs the measured cross-encoder over the top 20; a lone hit reports =settled= (no model call: one candidate cannot be reordered) |
+| =packset due [--json] [WS]= | claims whose review clock has run out, soonest first |
+| =packset islands [--json] [WS]= | the link graph's clusters, largest first: size and first claim |
+| =packset hubs [--json] [WS]= | the claims the link graph turns on, highest first: a weighted PageRank over the links |
 | =packset island [--workspace WS] [--fire] CUE= | the memories a cue activates: activation, seed mark, id, text; =--fire= wires the top eight together, held within an hour of the same cue's last fire. The verb takes no persona: a persona's weights come through =as= on =GET /v1/activate=, which =ljos island --as NAME= sets |
 | =packset sweep [WS]= | the neglect sweep now: reviews left due past twice their interval lapse; a never-recalled forgettable claim missed three times is tombstoned =forgotten: neglect= |
 | =packset forget WS= | drop a scratch workspace's atoms whole, no deed; a tombstone stays, so a deleted id is not posted again; per-run scratch workspaces call this on the way out so the long-lived writer does not keep every run's atoms |
@@ -23,10 +23,20 @@
 | =packset fire [--workspace WS] ID ID...= | these claims fired together; their links gain weight, their other links lose a little |
 | =packset grade ID [--lapsed] [WS]= | mark a review recalled, or lapsed |
 | =packset pin [NAME]= | read or set the pinned set; an empty name clears it |
-| =packset accessions [WS]= | deed accessions the live claims cite |
+| =packset accessions [--json] [WS]= | deed accessions the live claims cite |
 | =packset atoms [--as-of TS] [WS]= | live-now claims, or those live at =TS= |
 | =packset citers ACCESSION [WS]= | the live claims citing one accession |
 | =packset export --into DIR [WS]= | claims to =DIR/<ws>.jsonl=; the count on stderr; cited accessions on stdout |
+
+=--json= prints one JSON object and a newline on stdout.
+The text form stays the default.
+=--json= and =--capnp= together are refused.
+=search --json= prints ={"hits": [...]}=, the same object =--capnp= sends.
+=accessions --json= prints ={"workspace": "...", "accessions": [...]}=.
+=status --json= prints the status object =--capnp= sends, as one line.
+=due --json= prints ={"due": [{"due_at", "id", "text"}]}=, soonest first.
+=islands --json= prints ={"islands": [{"size", "text"}]}=, largest first.
+=hubs --json= prints ={"hubs": [{"score", "links", "id", "text"}]}=, highest first.
 
 A workspace argument defaults to =PACKSET_WORKSPACE=, else the git remote of
 the working directory, else =default=.

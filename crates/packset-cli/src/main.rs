@@ -8,16 +8,16 @@
 //! packset ensure [--owned] | start [--owned] | stop | status | port | url | which
 //! packset remember [--workspace WS] TEXT...
 //! packset prefer [--workspace WS] TEXT...
-//! packset search [--workspace WS] [--as-of TS] [--rerank] [--rank MODE] QUERY...
-//! packset due [WORKSPACE]
-//! packset islands [WORKSPACE]
+//! packset search [--workspace WS] [--as-of TS] [--rerank] [--rank MODE] [--json] QUERY...
+//! packset due [--json] [WORKSPACE]
+//! packset islands [--json] [WORKSPACE]
 //! packset island [--workspace WS] [--fire] CUE
 //! packset fire [--workspace WS] ID ID...
 //! packset grade ID [--lapsed] [WORKSPACE]
 //! packset forget WORKSPACE
 //! packset retract ID [--workspace WS] [--why ACCESSION]
 //! packset pin [NAME]
-//! packset accessions [WORKSPACE]
+//! packset accessions [--json] [WORKSPACE]
 //! packset atoms [--as-of TS] [WORKSPACE]
 //! packset citers ACCESSION [WORKSPACE]
 //! ```
@@ -54,8 +54,15 @@ fn main() -> std::process::ExitCode {
     match run() {
         Ok(()) => std::process::ExitCode::SUCCESS,
         Err(err) => {
+            // `--json` and `--capnp` name two forms. That refusal is exit 2.
+            // Every other error stays exit 1.
+            let code = if err.downcast_ref::<BothForms>().is_some() {
+                std::process::ExitCode::from(2)
+            } else {
+                std::process::ExitCode::FAILURE
+            };
             eprintln!("packset: {err}");
-            std::process::ExitCode::FAILURE
+            code
         }
     }
 }
@@ -152,6 +159,7 @@ fn run() -> anyhow::Result<()> {
             port,
             args.switch("--all"),
             args.switch("--capnp"),
+            args.switch("--json"),
             args.first(),
         ),
         "port" => {
@@ -171,17 +179,17 @@ fn run() -> anyhow::Result<()> {
         "remember" => write("lesson", &args),
         "prefer" => write("preference", &args),
         "search" => search(&args),
-        "due" => due(args.first()),
+        "due" => due(args.first(), args.switch("--json")),
         "sweep" => sweep(args.first()),
         "forget" => forget(args.first()),
         "retract" => retract(&args),
-        "islands" => islands(args.first()),
-        "hubs" => hubs(args.first()),
+        "islands" => islands(args.first(), args.switch("--json")),
+        "hubs" => hubs(args.first(), args.switch("--json")),
         "island" => island(&args),
         "fire" => fire(&args),
         "grade" => grade(&args),
         "pin" => pin(args.first()),
-        "accessions" => accessions(args.first(), args.switch("--capnp")),
+        "accessions" => accessions(args.first(), args.switch("--capnp"), args.switch("--json")),
         "atoms" => atoms(&args),
         "export" => export(&args),
         "citers" => citers(args.first(), args.second()),
@@ -227,12 +235,16 @@ fn spec(verb: &str) -> Option<Spec> {
         },
         "stop" | "port" | "url" | "which" | "migrate-home" => NOTHING,
         "status" => Spec {
-            switches: &["--all", "--capnp"],
+            switches: &["--all", "--capnp", "--json"],
             ..ONE_WORKSPACE
         },
-        "due" | "sweep" | "forget" | "islands" | "hubs" | "pin" => ONE_WORKSPACE,
+        "due" | "islands" | "hubs" => Spec {
+            switches: &["--json"],
+            ..ONE_WORKSPACE
+        },
+        "sweep" | "forget" | "pin" => ONE_WORKSPACE,
         "accessions" => Spec {
-            switches: &["--capnp"],
+            switches: &["--capnp", "--json"],
             ..ONE_WORKSPACE
         },
         "retract" => Spec {
@@ -249,7 +261,7 @@ fn spec(verb: &str) -> Option<Spec> {
         },
         "search" => Spec {
             values: &["--workspace", "--as-of", "--rank"],
-            switches: &["--rerank", "--capnp"],
+            switches: &["--rerank", "--capnp", "--json"],
             most: None,
             text: true,
         },
@@ -408,8 +420,27 @@ fn parse(verb: &str, takes: &Spec, args: &[String]) -> anyhow::Result<Parsed> {
             );
         }
     }
+    if out.switch("--json") && out.switch("--capnp") {
+        return Err(anyhow::Error::new(BothForms {
+            verb: verb.to_string(),
+        }));
+    }
     Ok(Parsed::Run(out))
 }
+
+/// `--json` and `--capnp` were both set. The process exits 2.
+#[derive(Debug)]
+struct BothForms {
+    verb: String,
+}
+
+impl std::fmt::Display for BothForms {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}: --json and --capnp together are refused", self.verb)
+    }
+}
+
+impl std::error::Error for BothForms {}
 
 /// The verbs one usage line names: `forget WS ...` names `forget`, and
 /// `start | stop` names both.
@@ -453,20 +484,22 @@ fn usage() -> String {
          retract ID [--workspace WS] [--why ACCESSION]  withdraw one claim; the deed that showed it wrong, or none\n\
          start [--owned]        the writer alone. With --owned this process stays, and the writer exits when it does\n\
          stop                   stop the writer\n\
-         status [--all | WORKSPACE] [--capnp]  counts by kind, pin, index; --all over every workspace\n\
+         status [--all | WORKSPACE] [--capnp] [--json]  \
+         counts by kind, pin, index; --all over every workspace\n\
          port | url | which\n\
          migrate-home           move ~/.ljos/memory to $XDG_DATA_HOME/packset; the writer must be stopped\n\
          remember [--workspace WS] TEXT   one lesson\n\
          prefer [--workspace WS] TEXT     one standing preference\n\
-         search [--workspace WS] [--as-of TS] [--rerank] [--rank MODE] [--capnp] QUERY  ranked claims live now, or at TS\n\
-         due [WORKSPACE]        claims whose review clock has run out\n\
-         islands [WORKSPACE]    the link graph's clusters, largest first\n\
-         hubs [WORKSPACE]       the claims the link graph turns on, highest first\n\
+         search [--workspace WS] [--as-of TS] [--rerank] [--rank MODE] \
+         [--capnp] [--json] QUERY  ranked claims live now, or at TS\n\
+         due [--json] [WORKSPACE]        claims whose review clock has run out\n\
+         islands [--json] [WORKSPACE]    the link graph's clusters, largest first\n\
+         hubs [--json] [WORKSPACE]       the claims the link graph turns on, highest first\n\
          island [--workspace WS] [--fire] [--ppr] CUE   the memories a cue activates (or PPR)\n\
          fire [--workspace WS] ID ID...   these claims fired together; their links gain weight\n\
          grade ID [--lapsed] [WS]  mark a review recalled, or lapsed\n\
          pin [NAME]             read, or set, the pinned set\n\
-         accessions [--capnp] [WORKSPACE] deed accessions live atoms cite\n\
+         accessions [--capnp] [--json] [WORKSPACE] deed accessions live atoms cite\n\
          atoms [--as-of TS] [--capnp] [WS] live-now atoms, or those live at TS\n\
          citers ACCESSION [WS]  the live atoms citing one accession\n\
          export --into DIR [WS] atoms to a satchel; the count on stderr; cited accessions on stdout"
@@ -1036,6 +1069,12 @@ fn write_capnp_stdout(path: &str, value: &serde_json::Value) -> anyhow::Result<(
     Ok(())
 }
 
+/// One JSON object and a newline. Stdout carries nothing else.
+fn write_json_stdout(value: &serde_json::Value) -> anyhow::Result<()> {
+    println!("{}", serde_json::to_string(value)?);
+    Ok(())
+}
+
 /// The directory this ensure will open. The same resolution the writer uses.
 fn pack_home() -> PathBuf {
     packset_core::home::resolve().unwrap_or_else(|| PathBuf::from(".").join("packset"))
@@ -1119,7 +1158,13 @@ fn embed_switched_off(raw: &str) -> bool {
     )
 }
 
-fn status(port: u16, all: bool, capnp: bool, given: Option<&str>) -> anyhow::Result<()> {
+fn status(
+    port: u16,
+    all: bool,
+    capnp: bool,
+    json: bool,
+    given: Option<&str>,
+) -> anyhow::Result<()> {
     let client = client()?;
     // A named PACKSET_URL points the read at that writer; the loopback
     // port gates only when the URL did not name one.
@@ -1156,6 +1201,9 @@ fn status(port: u16, all: bool, capnp: bool, given: Option<&str>) -> anyhow::Res
     // The up line is for a person. Stdout stays the object, so
     // `packset status seat | jq .embedder` reads it.
     eprintln!("packset: up on {} ({})", client.base(), health.trim());
+    if json {
+        return write_json_stdout(&detail);
+    }
     println!("{}", serde_json::to_string_pretty(&detail)?);
     Ok(())
 }
@@ -1339,6 +1387,9 @@ fn search(args: &Args) -> anyhow::Result<()> {
     if found.hits.is_empty() {
         eprintln!("packset: no claims matched {query:?} in {workspace}");
     }
+    if args.switch("--json") {
+        return write_json_stdout(&serde_json::json!({ "hits": found.hits }));
+    }
     for hit in found.hits {
         let id = hit.id.as_deref().unwrap_or("-");
         // The fifth column is the cross-encoder score, and only when the
@@ -1419,7 +1470,7 @@ fn retract(args: &Args) -> anyhow::Result<()> {
     Ok(())
 }
 
-fn due(given: Option<&str>) -> anyhow::Result<()> {
+fn due(given: Option<&str>, json: bool) -> anyhow::Result<()> {
     let workspace = workspace(given)?;
     let now = packset_core::clock::utcnow();
     let held = client()?.atoms_without_vectors(&workspace, None)?;
@@ -1444,9 +1495,15 @@ fn due(given: Option<&str>) -> anyhow::Result<()> {
             }
             None => eprintln!("packset: nothing is due in {workspace}"),
         }
+        if json {
+            write_json_stdout(&due_object(&[]))?;
+        }
         return Ok(());
     }
     atoms.sort_by(|a, b| a["due_at"].as_str().cmp(&b["due_at"].as_str()));
+    if json {
+        return write_json_stdout(&due_object(&atoms));
+    }
     for atom in atoms {
         println!(
             "{}{FIELD}{}{FIELD}{}",
@@ -1460,9 +1517,12 @@ fn due(given: Option<&str>) -> anyhow::Result<()> {
 
 /// One line per island: size, then the first claim in it.
 /// One line per hub: score, links, id, text.
-fn hubs(given: Option<&str>) -> anyhow::Result<()> {
+fn hubs(given: Option<&str>, json: bool) -> anyhow::Result<()> {
     let workspace = workspace(given)?;
     let body = client()?.hubs(&workspace, 10)?;
+    if json {
+        return write_json_stdout(&hub_object(&body));
+    }
     for hub in body["hubs"].as_array().into_iter().flatten() {
         println!(
             "{:.4}{FIELD}{}{FIELD}{}{FIELD}{}",
@@ -1475,7 +1535,7 @@ fn hubs(given: Option<&str>) -> anyhow::Result<()> {
     Ok(())
 }
 
-fn islands(given: Option<&str>) -> anyhow::Result<()> {
+fn islands(given: Option<&str>, json: bool) -> anyhow::Result<()> {
     let workspace = workspace(given)?;
     let body = client()?.islands(&workspace)?;
     let rows = body
@@ -1492,7 +1552,13 @@ fn islands(given: Option<&str>) -> anyhow::Result<()> {
         {
             eprintln!("{}", empty_pack_line(&workspace));
         }
+        if json {
+            write_json_stdout(&serde_json::json!({ "islands": [] }))?;
+        }
         return Ok(());
+    }
+    if json {
+        return write_json_stdout(&island_object(rows));
     }
     for island in rows {
         let first = island["atoms"][0]["text"].as_str().unwrap_or("");
@@ -1668,19 +1734,68 @@ fn atoms(args: &Args) -> anyhow::Result<()> {
     Ok(())
 }
 
-fn accessions(given: Option<&str>, capnp: bool) -> anyhow::Result<()> {
+fn accessions(given: Option<&str>, capnp: bool, json: bool) -> anyhow::Result<()> {
     let workspace = workspace(given)?;
     let list = client()?.accessions(&workspace)?;
-    if capnp {
-        return write_capnp_stdout(
-            "/v1/accessions",
-            &serde_json::json!({ "workspace": workspace, "accessions": list }),
-        );
+    if capnp || json {
+        let body = serde_json::json!({ "workspace": workspace, "accessions": list });
+        if capnp {
+            return write_capnp_stdout("/v1/accessions", &body);
+        }
+        return write_json_stdout(&body);
     }
     for accession in list {
         println!("{accession}");
     }
     Ok(())
+}
+
+/// `due`'s rows: `due_at`, id, text. The same three fields the text line prints.
+fn due_object(atoms: &[serde_json::Value]) -> serde_json::Value {
+    let rows: Vec<serde_json::Value> = atoms
+        .iter()
+        .map(|atom| {
+            serde_json::json!({
+                "due_at": atom["due_at"].as_str().unwrap_or(""),
+                "id": atom["id"].as_str().unwrap_or("-"),
+                "text": atom["text"].as_str().unwrap_or(""),
+            })
+        })
+        .collect();
+    serde_json::json!({ "due": rows })
+}
+
+/// `islands`'s rows: size, then the first claim. The same two fields the text prints.
+fn island_object(rows: &[serde_json::Value]) -> serde_json::Value {
+    let printed: Vec<serde_json::Value> = rows
+        .iter()
+        .map(|island| {
+            let first = island["atoms"][0]["text"].as_str().unwrap_or("");
+            serde_json::json!({
+                "size": island["size"],
+                "text": first,
+            })
+        })
+        .collect();
+    serde_json::json!({ "islands": printed })
+}
+
+/// `hubs`'s rows: score, links, id, text. The same four fields the text line prints.
+fn hub_object(body: &serde_json::Value) -> serde_json::Value {
+    let rows: Vec<serde_json::Value> = body["hubs"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .map(|hub| {
+            serde_json::json!({
+                "score": hub["score"].as_f64().unwrap_or(0.0),
+                "links": hub["links"].as_u64().unwrap_or(0),
+                "id": hub["id"].as_str().unwrap_or("-"),
+                "text": hub["text"].as_str().unwrap_or(""),
+            })
+        })
+        .collect();
+    serde_json::json!({ "hubs": rows })
 }
 
 #[cfg(test)]
@@ -1987,6 +2102,42 @@ mod tests {
         assert!(run_args("search", &["--capnp", "fusion"]).switch("--capnp"));
         assert!(run_args("atoms", &["--capnp", "seat"]).switch("--capnp"));
         assert!(run_args("accessions", &["--capnp", "seat"]).switch("--capnp"));
+    }
+
+    #[test]
+    fn json_switch_is_accepted_on_the_report_verbs() {
+        assert!(run_args("search", &["--json", "fusion"]).switch("--json"));
+        assert!(!run_args("search", &["--json", "fusion"]).switch("--capnp"));
+        assert!(run_args("due", &["--json", "seat"]).switch("--json"));
+        assert!(run_args("accessions", &["--json", "seat"]).switch("--json"));
+        assert!(run_args("islands", &["--json", "seat"]).switch("--json"));
+        assert!(run_args("hubs", &["--json", "seat"]).switch("--json"));
+        assert!(run_args("status", &["--json"]).switch("--json"));
+        assert!(run_args("status", &["--all", "--json"]).switch("--all"));
+
+        for (verb, args) in [
+            ("remember", &["--json", "a claim"][..]),
+            ("forget", &["--json", "seat"]),
+            ("atoms", &["--json", "seat"]),
+        ] {
+            let err = refused(verb, args);
+            let line = format!("{verb}: unknown flag --json");
+            assert!(err.contains(&line), "{verb}: {err}");
+        }
+
+        for (verb, args) in [
+            ("search", &["--json", "--capnp", "fusion"][..]),
+            ("accessions", &["--json", "--capnp", "seat"]),
+            ("status", &["--capnp", "--json"]),
+        ] {
+            let err = refused(verb, args);
+            let line = format!("{verb}: --json and --capnp together are refused");
+            assert_eq!(err, line);
+        }
+
+        // `due` has no Cap'n Proto form, so the pair is an unknown flag.
+        let err = refused("due", &["--json", "--capnp", "seat"]);
+        assert!(err.contains("unknown flag --capnp"), "{err}");
     }
 
     #[test]
