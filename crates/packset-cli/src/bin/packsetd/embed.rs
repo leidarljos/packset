@@ -3,7 +3,8 @@
 //! back to the lexical scorers. `INSIDE_EMBED=off` and `--no-embed` are
 //! that state on purpose: no child is started. A vector is derivable from
 //! the text, never the store. The writer starts the child when it binds
-//! its listener ([`warm_at_listen`]), so the first search is not the load.
+//! its listener ([`warm_at_listen`]). A search waits [`QUERY_ENCODER_WAIT`]
+//! for that load, and for the child a later search starts after an idle stop.
 
 use std::cell::Cell;
 use std::collections::HashMap;
@@ -719,9 +720,10 @@ fn poll_slots(slots: &[Slot]) -> Option<std::sync::MutexGuard<'_, Option<Encoder
 /// spins the pool a millisecond at a time and takes whichever slot frees
 /// first. A document encode waits until the slot frees: a dense ballot
 /// that gave up under load would silently thin the panel. A query waits
-/// in [`try_encode_query`] for [`QUERY_ENCODER_WAIT`] plus one 10 ms poll.
-/// Past that budget the query ranks by words and the search answer names
-/// `rank` `lexical`, inside the caller's socket. A poisoned slot is
+/// in [`try_encode_query`] for [`QUERY_ENCODER_WAIT`] plus one 10 ms poll,
+/// including while the child is still loading. Past that budget the query
+/// ranks by words and the search answer names `rank` `lexical`, inside the
+/// caller's socket. A poisoned slot is
 /// recovered with `into_inner` and `clear_poison`, the same way
 /// `reset_for_test` recovers one, and the caller keeps that guard.
 fn lock_dense() -> Option<std::sync::MutexGuard<'static, Option<Encoder>>> {
@@ -1051,6 +1053,14 @@ fn encode_now(texts: &[String], query: bool) -> Option<Vec<Vec<f32>>> {
     #[cfg(test)]
     let _test_slot = enter_test_slot();
     let binary = binary()?;
+    encode_known(&binary, texts, query)
+}
+
+/// Encode with a binary path the caller already resolved.
+///
+/// A query that is waiting out a cold start passes the path in, so the
+/// start thread does not read `PACKSET_EMBED` while the caller holds it.
+fn encode_known(binary: &Path, texts: &[String], query: bool) -> Option<Vec<Vec<f32>>> {
     touch_embed();
     let mut held = lock_dense()?;
     let mut noted = String::new();
@@ -1059,10 +1069,10 @@ fn encode_now(texts: &[String], query: bool) -> Option<Vec<Vec<f32>>> {
         // and only when it answers: that is the next cold start's budget.
         let cold = held
             .as_mut()
-            .is_none_or(|running| running.path != binary || !running.alive());
+            .is_none_or(|running| running.path.as_path() != binary || !running.alive());
         let started = std::time::Instant::now();
         if cold {
-            *held = Encoder::start(&binary, query);
+            *held = Encoder::start(binary, query);
         }
         let note = {
             let Some(running) = held.as_mut() else {
@@ -1088,7 +1098,7 @@ fn encode_now(texts: &[String], query: bool) -> Option<Vec<Vec<f32>>> {
     // Say it once per outage. The next encode that answers ends the outage.
     LAST_DENSE_FAILED_AT.store(now_unix_secs(), Ordering::Relaxed);
     if LAST_DENSE.swap(2, Ordering::Relaxed) != 2 {
-        let line = encoder_failure_line(&binary, &noted);
+        let line = encoder_failure_line(binary, &noted);
         eprintln!("{line}");
         #[cfg(test)]
         {
@@ -1149,20 +1159,72 @@ pub fn encode_query(text: &str) -> Option<Vec<f32>> {
     encode(text, true)
 }
 
-/// How long a query waits for the dense slot.
+/// How long a query waits for the dense slot or a cold start.
 ///
 /// One second, under a caller's three-second search budget. [`wait_for`]
 /// polls every 10 ms, so a busy slot returns after this budget plus one
-/// poll. Past this budget the query ranks by words. A document encode
+/// poll. The same budget covers a slot a write holds, a child that is
+/// still loading, and the child this query starts after an idle stop.
+/// Past this budget the query ranks by words. A document encode
 /// waits in [`lock_dense`] until the slot frees.
+/// `PACKSET_EMBED_QUERY_WAIT_MS` replaces this default.
 pub const QUERY_ENCODER_WAIT: Duration = Duration::from_secs(1);
+
+/// What a person runs when a query ranked by words because the encoder
+/// did not answer inside [`QUERY_ENCODER_WAIT`].
+pub const QUERY_WAIT_COMMAND: &str = "packset status";
+
+/// Why a query ranked by words after waiting out [`QUERY_ENCODER_WAIT`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum QueryWaitWhy {
+    /// A write, or another encode, held the slot for the whole budget.
+    SlotHeld,
+    /// The encoder was still loading when the budget ran out.
+    Loading,
+    /// The encoder was down when the budget ran out.
+    Down,
+}
+
+impl QueryWaitWhy {
+    /// The phrase the search body and the log line carry.
+    #[must_use]
+    pub(crate) const fn as_str(self) -> &'static str {
+        match self {
+            Self::SlotHeld => "slot held by a write",
+            Self::Loading => "encoder still loading",
+            Self::Down => "encoder down",
+        }
+    }
+}
+
+/// How long a query waited, and why it then ranked by words.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct QueryWait {
+    pub waited_ms: u64,
+    pub why: QueryWaitWhy,
+}
+
+/// The sentence under the `packset` and `packsetd` prefixes.
+#[must_use]
+pub(crate) fn ranked_by_words_line(waited_ms: u64, why: &str, command: &str) -> String {
+    format!("ranked by words after {waited_ms} ms ({why}); run {command}")
+}
 
 /// Queries that gave the dense slot up after [`QUERY_ENCODER_WAIT`].
 /// `/stats` reports this as `query_encoder_waits_shed`.
 static QUERY_ENCODER_WAITS_SHED: AtomicU64 = AtomicU64::new(0);
 
+/// Test budget in milliseconds. Zero uses [`QUERY_ENCODER_WAIT`].
+#[cfg(test)]
+static QUERY_WAIT_BUDGET_MS: AtomicU64 = AtomicU64::new(0);
+
+/// How many queries have passed the circuit check and asked the slot.
+#[cfg(test)]
+static QUERY_ATTEMPT: AtomicU64 = AtomicU64::new(0);
+
 thread_local! {
     static QUERY_RANKED_LEXICAL: Cell<bool> = const { Cell::new(false) };
+    static QUERY_WAIT: Cell<Option<QueryWait>> = const { Cell::new(None) };
 }
 
 fn set_query_ranked_lexical(lexical: bool) {
@@ -1171,6 +1233,71 @@ fn set_query_ranked_lexical(lexical: bool) {
 
 pub(crate) fn clear_query_ranked_lexical() {
     set_query_ranked_lexical(false);
+}
+
+pub(crate) fn clear_query_wait() {
+    QUERY_WAIT.with(|cell| cell.set(None));
+}
+
+/// The give-up on this thread, if the query waited out its budget.
+/// Reading clears it.
+#[must_use]
+pub(crate) fn take_query_wait() -> Option<QueryWait> {
+    QUERY_WAIT.with(|cell| cell.take())
+}
+
+fn query_wait_budget() -> Duration {
+    #[cfg(test)]
+    {
+        let ms = QUERY_WAIT_BUDGET_MS.load(Ordering::Relaxed);
+        if ms > 0 {
+            return Duration::from_millis(ms);
+        }
+    }
+    query_wait_from(std::env::var("PACKSET_EMBED_QUERY_WAIT_MS").ok().as_deref())
+}
+
+/// The query wait a `PACKSET_EMBED_QUERY_WAIT_MS` value names.
+///
+/// Milliseconds. `0`, `off` and `none` do not wait: a query that finds
+/// the encoder cold starts it and ranks by words at once. Unset or
+/// unreadable is [`QUERY_ENCODER_WAIT`].
+fn query_wait_from(raw: Option<&str>) -> Duration {
+    match raw.map(str::trim) {
+        Some("off" | "none") => Duration::ZERO,
+        Some(value) => value
+            .parse::<u64>()
+            .map_or(QUERY_ENCODER_WAIT, Duration::from_millis),
+        None => QUERY_ENCODER_WAIT,
+    }
+}
+
+fn waited_ms(started: std::time::Instant) -> u64 {
+    u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX)
+}
+
+fn why_while_waiting() -> QueryWaitWhy {
+    if STARTING.load(Ordering::Acquire) || LOAD_STARTED_MS.load(Ordering::Acquire) != 0 {
+        QueryWaitWhy::Loading
+    } else if LAST_DENSE.load(Ordering::Relaxed) == 2 {
+        QueryWaitWhy::Down
+    } else {
+        QueryWaitWhy::SlotHeld
+    }
+}
+
+fn note_give_up(started: std::time::Instant, why: QueryWaitWhy) {
+    let _ = QUERY_ENCODER_WAITS_SHED.fetch_add(1, Ordering::Relaxed);
+    set_query_ranked_lexical(true);
+    let waited_ms = waited_ms(started);
+    QUERY_WAIT.with(|cell| cell.set(Some(QueryWait { waited_ms, why })));
+}
+
+fn note_encoder_down() {
+    LAST_DENSE_FAILED_AT.store(now_unix_secs(), Ordering::Relaxed);
+    if LAST_DENSE.swap(2, Ordering::Relaxed) != 2 {
+        eprintln!("packsetd: the encoder is down; search is ranked by words until it answers");
+    }
 }
 
 /// Queries that gave the dense slot up after [`QUERY_ENCODER_WAIT`].
@@ -1186,17 +1313,16 @@ pub fn take_query_ranked_lexical() -> bool {
     QUERY_RANKED_LEXICAL.with(|cell| cell.replace(false))
 }
 
-/// A query vector when an encoder is up and the slot frees within
-/// [`QUERY_ENCODER_WAIT`].
+/// A query vector when the encoder can answer inside [`query_wait_budget`].
 ///
 /// A query after a failed encode (`LAST_DENSE` is 2) ranks by words and
-/// starts nothing. A query that finds the slot empty, with no child yet,
-/// ranks by words and starts one aside. When another request is using
-/// the live encoder, the query waits [`QUERY_ENCODER_WAIT`] for it,
-/// plus one 10 ms poll when the slot stays busy. Past that budget the
-/// wait ends, [`query_encoder_waits_shed`] counts the give-up, and the
-/// search names `rank` `lexical`. Scoring still uses the asked-for
-/// cut. Document encodes wait in [`lock_dense`] until the slot frees.
+/// starts nothing. A query that finds the slot empty starts the child and
+/// waits for that load. A query that finds the slot held waits the same
+/// budget, whether the holder is a write or a cold start. Past that
+/// budget the wait ends, [`query_encoder_waits_shed`] counts the give-up,
+/// and the search names `rank` `lexical` plus how long it waited and why.
+/// Scoring still uses the asked-for cut. Document encodes wait in
+/// [`lock_dense`] until the slot frees.
 #[must_use]
 pub fn try_encode_query(text: &str) -> Option<Vec<f32>> {
     // The test gate. A neighbour waits here while the owning test has the
@@ -1204,6 +1330,7 @@ pub fn try_encode_query(text: &str) -> Option<Vec<f32>> {
     #[cfg(test)]
     let _test_slot = enter_test_slot();
     set_query_ranked_lexical(false);
+    clear_query_wait();
     if text.trim().is_empty() || !enabled() {
         return None;
     }
@@ -1214,63 +1341,82 @@ pub fn try_encode_query(text: &str) -> Option<Vec<f32>> {
     if let Some(hit) = query_cache_get(&bin, text) {
         return Some(hit);
     }
-    let slot = dense_slot();
-    let held = match slot.try_lock() {
-        Ok(guard) => guard,
-        Err(std::sync::TryLockError::Poisoned(poisoned)) => {
-            let guard = poisoned.into_inner();
-            slot.clear_poison();
-            guard
-        }
-        Err(std::sync::TryLockError::WouldBlock) => {
-            if LAST_DENSE.load(Ordering::Relaxed) != 1 {
-                return None;
-            }
-            match wait_for(slot, QUERY_ENCODER_WAIT) {
-                Some(guard) => guard,
-                None => {
-                    let _ = QUERY_ENCODER_WAITS_SHED.fetch_add(1, Ordering::Relaxed);
-                    set_query_ranked_lexical(true);
-                    return None;
-                }
-            }
-        }
-    };
-    let vec = encode_if_up(held, text)?;
-    query_cache_put(&bin, text, &vec);
-    Some(vec)
+    #[cfg(test)]
+    {
+        QUERY_ATTEMPT.fetch_add(1, Ordering::SeqCst);
+    }
+    let started = std::time::Instant::now();
+    wait_for_query_vector(&bin, text, started, query_wait_budget())
 }
 
-/// Encode with `held` when the child is alive. Otherwise leave this
-/// request and, if a child has never come up, start one aside.
-fn encode_if_up(
-    mut held: std::sync::MutexGuard<'static, Option<Encoder>>,
+/// Take the slot, encode, or start the child, until `budget` is gone.
+fn wait_for_query_vector(
+    bin: &Path,
     text: &str,
+    started: std::time::Instant,
+    budget: Duration,
 ) -> Option<Vec<f32>> {
-    let alive = held.as_mut().is_some_and(|running| running.alive());
-    if !alive {
-        let failed = held.is_some();
+    let slot = dense_slot();
+    let mut started_load = false;
+    loop {
+        // The budget is checked where the loop would wait, not here, so a
+        // zero budget still starts the child it finds missing.
+        let left = budget.saturating_sub(started.elapsed());
+        let mut held = match slot.try_lock() {
+            Ok(guard) => guard,
+            Err(std::sync::TryLockError::Poisoned(poisoned)) => {
+                let guard = poisoned.into_inner();
+                slot.clear_poison();
+                guard
+            }
+            Err(std::sync::TryLockError::WouldBlock) => match wait_for(slot, left) {
+                Some(guard) => guard,
+                None => {
+                    note_give_up(started, why_while_waiting());
+                    return None;
+                }
+            },
+        };
+        let alive = held.as_mut().is_some_and(|running| running.alive());
+        if alive {
+            let vec = encode_live_query(&mut held, text)?;
+            drop(held);
+            query_cache_put(bin, text, &vec);
+            return Some(vec);
+        }
+        let dead = held.is_some();
         *held = None;
         drop(held);
-        if failed {
-            LAST_DENSE_FAILED_AT.store(now_unix_secs(), Ordering::Relaxed);
-            if LAST_DENSE.swap(2, Ordering::Relaxed) != 2 {
-                eprintln!(
-                    "packsetd: the encoder is down; search is ranked by words until it answers"
-                );
-            }
+        if dead {
+            note_encoder_down();
             return None;
         }
-        if binary().is_some() {
-            warm_in_background();
+        if STARTING.load(Ordering::Acquire) {
+            if started.elapsed() >= budget {
+                note_give_up(started, why_while_waiting());
+                return None;
+            }
+            std::thread::sleep(Duration::from_millis(10).min(left));
+            continue;
         }
-        return None;
+        if started_load || LAST_DENSE.load(Ordering::Relaxed) == 2 {
+            return None;
+        }
+        start_query_encoder(bin.to_path_buf());
+        started_load = true;
     }
+}
+
+/// Encode `text` with the live child in `held`.
+fn encode_live_query(
+    held: &mut std::sync::MutexGuard<'static, Option<Encoder>>,
+    text: &str,
+) -> Option<Vec<f32>> {
     let owned = text.to_string();
-    match held
+    let encoded = held
         .as_mut()?
-        .encode_batch(std::slice::from_ref(&owned), true)
-    {
+        .encode_batch(std::slice::from_ref(&owned), true);
+    match encoded {
         Some(mut vectors) => {
             LAST_DENSE_FAILED_AT.store(0, Ordering::Relaxed);
             LAST_DENSE.store(1, Ordering::Relaxed);
@@ -1278,7 +1424,7 @@ fn encode_if_up(
             vectors.pop()
         }
         None => {
-            *held = None;
+            **held = None;
             mark_dense_failed();
             None
         }
@@ -1451,6 +1597,52 @@ fn warm_in_background() {
         });
     if spawned.is_err() {
         STARTING.store(false, Ordering::Release);
+    }
+}
+
+/// The query start thread, so a test can join it before the next case.
+#[cfg(test)]
+static QUERY_WARM: Mutex<Option<JoinHandle<()>>> = Mutex::new(None);
+
+/// Start the encoder for a query that found the slot empty.
+///
+/// The load runs on `packset-embed-start` and holds the slot until the
+/// first vector. The query waits [`query_wait_budget`] for that, and the
+/// load keeps going when the query gives up. The path is the caller's, so
+/// this thread does not read `PACKSET_EMBED`.
+fn start_query_encoder(binary: PathBuf) {
+    if STARTING.swap(true, Ordering::AcqRel) {
+        return;
+    }
+    mark_loading();
+    let spawned = std::thread::Builder::new()
+        .name("packset-embed-start".into())
+        .spawn(move || {
+            #[cfg(test)]
+            let _pass = slot_gate::pass();
+            let _done = StopWarm;
+            let _ = encode_known(&binary, std::slice::from_ref(&".".to_string()), true);
+        });
+    match spawned {
+        Ok(handle) => {
+            #[cfg(test)]
+            {
+                let mut warm = QUERY_WARM.lock().unwrap_or_else(|err| err.into_inner());
+                if let Some(previous) = warm.replace(handle) {
+                    drop(warm);
+                    let _ = previous.join();
+                }
+            }
+            #[cfg(not(test))]
+            {
+                // The load outlives this call. Dropping the handle detaches it.
+                drop(handle);
+            }
+        }
+        Err(_) => {
+            LOAD_STARTED_MS.store(0, Ordering::Release);
+            STARTING.store(false, Ordering::Release);
+        }
     }
 }
 
@@ -1811,6 +2003,18 @@ pub fn rerank(question: &str, candidates: &[String]) -> Option<Vec<f32>> {
 
 #[cfg(test)]
 pub fn reset_for_test() {
+    // The query start thread holds the dense slot until its load ends.
+    // Join it before taking that slot, and do not call this while holding
+    // the slot: the join would wait for a lock this thread still owns.
+    if let Some(handle) = QUERY_WARM
+        .lock()
+        .unwrap_or_else(|err| err.into_inner())
+        .take()
+    {
+        let _ = handle.join();
+    }
+    QUERY_WAIT_BUDGET_MS.store(0, Ordering::Relaxed);
+    QUERY_ATTEMPT.store(0, Ordering::Relaxed);
     // Drain any queued jobs from before the caller switched env vars, then
     // lock each slot so any in-flight encode completes before LAST_DENSE resets.
     if let Ok(mut queue) = pending().0.lock() {
@@ -2340,6 +2544,410 @@ for line in sys.stdin:
             took >= QUERY_ENCODER_WAIT && took < QUERY_ENCODER_WAIT + Duration::from_millis(250),
             "query wait took {took:?}"
         );
+    }
+
+    /// A stub and the globals a query test changes. `EMBED` and the slot
+    /// gate are taken by the caller, before this, and stay held until this
+    /// drops. The drop restores the variables before that gate drops.
+    struct QueryEnv {
+        old_embed: Option<std::ffi::OsString>,
+        old_inside: Option<std::ffi::OsString>,
+        dense: u8,
+        failed_at: u64,
+        shed: u64,
+        last_embed: u64,
+        budget_ms: u64,
+        failure: String,
+        _dir: tempfile::TempDir,
+    }
+
+    impl QueryEnv {
+        fn install(script: &str) -> Self {
+            let dir = tempfile::tempdir().unwrap();
+            let stub = dir.path().join("packset-embed");
+            crate::test_support::write_executable(&stub, script);
+            let old_embed = std::env::var_os("PACKSET_EMBED");
+            let old_inside = std::env::var_os("INSIDE_EMBED");
+            let dense = LAST_DENSE.load(Ordering::Relaxed);
+            let failed_at = LAST_DENSE_FAILED_AT.load(Ordering::Relaxed);
+            let shed = QUERY_ENCODER_WAITS_SHED.load(Ordering::Relaxed);
+            let last_embed = LAST_EMBED.load(Ordering::Relaxed);
+            let budget_ms = QUERY_WAIT_BUDGET_MS.load(Ordering::Relaxed);
+            let failure = LAST_ENCODER_FAILURE
+                .lock()
+                .unwrap_or_else(|err| err.into_inner())
+                .clone();
+            // SAFETY: `EMBED` is locked, and the test gate is entered before
+            // these variables change. The start thread for a query encodes
+            // with the path captured on this thread.
+            unsafe {
+                std::env::set_var("PACKSET_EMBED", &stub);
+                std::env::set_var("INSIDE_EMBED", "on");
+            }
+            reset_for_test();
+            QUERY_ENCODER_WAITS_SHED.store(0, Ordering::Relaxed);
+            Self {
+                old_embed,
+                old_inside,
+                dense,
+                failed_at,
+                shed,
+                last_embed,
+                budget_ms,
+                failure,
+                _dir: dir,
+            }
+        }
+    }
+
+    impl Drop for QueryEnv {
+        fn drop(&mut self) {
+            reset_for_test();
+            LAST_DENSE.store(self.dense, Ordering::Relaxed);
+            LAST_DENSE_FAILED_AT.store(self.failed_at, Ordering::Relaxed);
+            LAST_EMBED.store(self.last_embed, Ordering::Relaxed);
+            QUERY_ENCODER_WAITS_SHED.store(self.shed, Ordering::Relaxed);
+            QUERY_WAIT_BUDGET_MS.store(self.budget_ms, Ordering::Relaxed);
+            *LAST_ENCODER_FAILURE
+                .lock()
+                .unwrap_or_else(|err| err.into_inner()) = std::mem::take(&mut self.failure);
+            // SAFETY: the test gate is still entered. These variables are
+            // restored before that gate drops, and `EMBED` stays locked
+            // until after the gate.
+            unsafe {
+                match self.old_embed.take() {
+                    Some(value) => std::env::set_var("PACKSET_EMBED", value),
+                    None => std::env::remove_var("PACKSET_EMBED"),
+                }
+                match self.old_inside.take() {
+                    Some(value) => std::env::set_var("INSIDE_EMBED", value),
+                    None => std::env::remove_var("INSIDE_EMBED"),
+                }
+            }
+        }
+    }
+
+    fn slow_answering_stub(seconds: &str) -> String {
+        // A backslash before a newline would drop the Python indentation.
+        format!(
+            "#!/usr/bin/env python3
+import json, sys, time
+for line in sys.stdin:
+    line = line.strip()
+    if not line:
+        continue
+    time.sleep({seconds})
+    try:
+        asked = json.loads(line)
+    except json.JSONDecodeError:
+        asked = {{}}
+    texts = asked.get(\"texts\")
+    if isinstance(texts, list):
+        print(json.dumps({{\"vs\": [[0.25, 0.5] for _ in texts]}}), flush=True)
+    else:
+        print(json.dumps({{\"v\": [0.25, 0.5]}}), flush=True)
+"
+        )
+    }
+
+    fn park_answering_child() {
+        let path = binary().expect("the stub is the encoder");
+        let child = Encoder::start(&path, true).expect("the stub starts");
+        let mut slot = dense_slot().lock().unwrap_or_else(|err| err.into_inner());
+        *slot = Some(child);
+    }
+
+    /// The first query after an idle stop starts the child and waits for it.
+    #[test]
+    fn an_idle_stop_is_waited_for() {
+        let _held = EMBED.lock().unwrap_or_else(|err| err.into_inner());
+        let _gate = enter_test_slot();
+        let _env = QueryEnv::install(ANSWERING_STUB);
+        park_answering_child();
+        LAST_DENSE.store(1, Ordering::Relaxed);
+        LAST_EMBED.store(1, Ordering::Relaxed);
+        assert!(
+            reap_if_older_than(Duration::from_secs(60)),
+            "the idle encoder stayed up"
+        );
+        assert!(!dense_child_alive(), "the idle encoder was left up");
+        assert_eq!(last_dense(), None);
+        let started = std::time::Instant::now();
+        let got = try_encode_query("a question after the encoder stopped");
+        let took = started.elapsed();
+        assert_eq!(got, Some(vec![0.25, 0.5]), "took {took:?}");
+        assert!(
+            took < QUERY_ENCODER_WAIT,
+            "the query waited out its budget: {took:?}"
+        );
+        assert!(!take_query_ranked_lexical());
+        assert!(take_query_wait().is_none());
+        assert_eq!(query_encoder_waits_shed(), 0);
+    }
+
+    /// A document batch holds the slot before the encoder has answered.
+    /// The query waits and keeps the vector.
+    #[test]
+    fn a_held_slot_is_waited_for_before_the_encoder_has_answered() {
+        let _held = EMBED.lock().unwrap_or_else(|err| err.into_inner());
+        let _gate = enter_test_slot();
+        let _env = QueryEnv::install(ANSWERING_STUB);
+        park_answering_child();
+        LAST_DENSE.store(0, Ordering::Relaxed);
+        let _slot = SlotHold::for_millis(80);
+        let started = std::time::Instant::now();
+        let got = try_encode_query("a question behind a write");
+        let took = started.elapsed();
+        assert_eq!(got, Some(vec![0.25, 0.5]), "took {took:?}");
+        assert!(
+            took >= Duration::from_millis(60),
+            "the query did not wait: {took:?}"
+        );
+        assert!(took < QUERY_ENCODER_WAIT, "{took:?}");
+        assert!(!take_query_ranked_lexical());
+        assert_eq!(query_encoder_waits_shed(), 0);
+    }
+
+    /// A query that arrives while a cold start holds the slot waits for it.
+    #[test]
+    fn a_query_waits_while_a_cold_start_loads() {
+        let _held = EMBED.lock().unwrap_or_else(|err| err.into_inner());
+        let _gate = enter_test_slot();
+        let _env = QueryEnv::install(&slow_answering_stub("0.12"));
+        LAST_DENSE.store(0, Ordering::Relaxed);
+        let worker = std::thread::spawn(|| {
+            let _pass = super::slot_gate::pass();
+            encode_document("a document that loads the encoder")
+        });
+        let spin = std::time::Instant::now();
+        loop {
+            if dense_slot().try_lock().is_err() {
+                break;
+            }
+            assert!(
+                !worker.is_finished(),
+                "the load finished before it held the slot"
+            );
+            assert!(
+                spin.elapsed() < Duration::from_secs(2),
+                "the slot was not taken"
+            );
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let started = std::time::Instant::now();
+        let got = try_encode_query("a question while the encoder loads");
+        let took = started.elapsed();
+        let doc = worker.join().expect("the load thread");
+        assert_eq!(doc, Some(vec![0.25, 0.5]), "the load did not answer");
+        assert_eq!(got, Some(vec![0.25, 0.5]), "took {took:?}");
+        assert!(
+            took >= Duration::from_millis(50) && took < QUERY_ENCODER_WAIT,
+            "{took:?}"
+        );
+        assert!(!take_query_ranked_lexical());
+        assert_eq!(query_encoder_waits_shed(), 0);
+    }
+
+    /// Past the budget the search body names the wait, the reason, and
+    /// `packset status`. A later search, with the slot free, stays dense.
+    #[test]
+    fn a_budget_expiry_names_the_wait_in_the_body() {
+        let _held = EMBED.lock().unwrap_or_else(|err| err.into_inner());
+        let _gate = enter_test_slot();
+        let _env = QueryEnv::install(ANSWERING_STUB);
+        let dir = tempfile::tempdir().unwrap();
+        let svc = crate::service::Service::open(crate::home::Home::new(dir.path())).unwrap();
+        let atom = json!({
+            "workspace": "w",
+            "text": "Reviews open with a check.",
+            "kind": "voice",
+            "about_peer": "rgoswami",
+            "by_peer": "hermes"
+        });
+        svc.add(atom.as_object().unwrap().clone()).unwrap();
+        LAST_DENSE.store(0, Ordering::Relaxed);
+        QUERY_WAIT_BUDGET_MS.store(80, Ordering::Relaxed);
+        let hold = SlotHold::until_released();
+        let panel = packset_core::Panel::default();
+        let started = std::time::Instant::now();
+        let found = svc
+            .search("w", "reviews", 8, None, &panel, None, false, None)
+            .unwrap();
+        let took = started.elapsed();
+        assert_eq!(found["rank"], json!("lexical"), "took {took:?}: {found}");
+        assert!(
+            took >= Duration::from_millis(80) && took < Duration::from_millis(330),
+            "query wait took {took:?}"
+        );
+        let wait_ms = found["wait_ms"].as_u64().expect("wait_ms");
+        assert!(wait_ms >= 80, "{found}");
+        assert_eq!(
+            found["wait_reason"],
+            json!("slot held by a write"),
+            "{found}"
+        );
+        assert_eq!(found["command"], json!("packset status"), "{found}");
+        assert_eq!(query_encoder_waits_shed(), 1, "{found}");
+        drop(hold);
+        let again = svc
+            .search("w", "reviews", 8, None, &panel, None, false, None)
+            .unwrap();
+        assert_eq!(again["rank"], json!("fused"), "{again}");
+        assert!(again.get("wait_ms").is_none(), "{again}");
+        assert_eq!(query_encoder_waits_shed(), 1);
+    }
+
+    /// A cold start that outlasts the budget ranks by words and says so.
+    #[test]
+    fn a_load_past_the_budget_names_the_load() {
+        let _held = EMBED.lock().unwrap_or_else(|err| err.into_inner());
+        let _gate = enter_test_slot();
+        let _env = QueryEnv::install(&slow_answering_stub("0.4"));
+        QUERY_WAIT_BUDGET_MS.store(80, Ordering::Relaxed);
+        LAST_DENSE.store(0, Ordering::Relaxed);
+        let started = std::time::Instant::now();
+        let got = try_encode_query("a question during a cold start");
+        let took = started.elapsed();
+        assert!(got.is_none(), "{got:?} took {took:?}");
+        assert!(
+            took >= Duration::from_millis(80) && took < Duration::from_millis(330),
+            "{took:?}"
+        );
+        assert!(take_query_ranked_lexical());
+        let note = take_query_wait().expect("the give-up was recorded");
+        assert_eq!(note.why, QueryWaitWhy::Loading);
+        assert!(note.waited_ms >= 80, "{}", note.waited_ms);
+        assert_eq!(query_encoder_waits_shed(), 1);
+        let line = ranked_by_words_line(note.waited_ms, note.why.as_str(), QUERY_WAIT_COMMAND);
+        assert_eq!(
+            line,
+            format!(
+                "ranked by words after {} ms (encoder still loading); run packset status",
+                note.waited_ms
+            )
+        );
+    }
+
+    /// The budget runs out while the encoder is already down. The query
+    /// names that, instead of returning with the counter left at zero.
+    #[test]
+    fn a_down_encoder_past_the_budget_names_the_outage() {
+        let _held = EMBED.lock().unwrap_or_else(|err| err.into_inner());
+        let _gate = enter_test_slot();
+        let _env = QueryEnv::install(ANSWERING_STUB);
+        QUERY_WAIT_BUDGET_MS.store(150, Ordering::Relaxed);
+        LAST_DENSE.store(0, Ordering::Relaxed);
+        let seen = QUERY_ATTEMPT.load(Ordering::SeqCst);
+        let (ready_tx, ready_rx) = std::sync::mpsc::channel();
+        let holder = std::thread::spawn(move || {
+            let guard = dense_slot().lock().unwrap_or_else(|err| err.into_inner());
+            let _ = ready_tx.send(());
+            let spin = std::time::Instant::now();
+            while QUERY_ATTEMPT.load(Ordering::SeqCst) == seen
+                && spin.elapsed() < Duration::from_secs(2)
+            {
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            LAST_DENSE.store(2, Ordering::Relaxed);
+            std::thread::sleep(Duration::from_millis(500));
+            drop(guard);
+        });
+        ready_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("the slot was not taken");
+        let started = std::time::Instant::now();
+        let got = try_encode_query("a question while the encoder is down");
+        let took = started.elapsed();
+        let _ = holder.join();
+        assert!(got.is_none(), "{got:?} took {took:?}");
+        assert!(
+            took >= Duration::from_millis(120) && took < Duration::from_millis(400),
+            "{took:?}"
+        );
+        assert!(take_query_ranked_lexical());
+        let note = take_query_wait().expect("the give-up was recorded");
+        assert_eq!(note.why, QueryWaitWhy::Down);
+        assert_eq!(note.why.as_str(), "encoder down");
+        assert!(note.waited_ms >= 120, "{}", note.waited_ms);
+        assert_eq!(query_encoder_waits_shed(), 1);
+    }
+
+    #[test]
+    fn the_query_wait_is_a_setting() {
+        assert_eq!(query_wait_from(None), QUERY_ENCODER_WAIT);
+        assert_eq!(query_wait_from(Some("250")), Duration::from_millis(250));
+        assert_eq!(query_wait_from(Some(" 3000 ")), Duration::from_secs(3));
+        assert_eq!(query_wait_from(Some("0")), Duration::ZERO);
+        assert_eq!(query_wait_from(Some("off")), Duration::ZERO);
+        assert_eq!(query_wait_from(Some("none")), Duration::ZERO);
+        assert_eq!(query_wait_from(Some("soon")), QUERY_ENCODER_WAIT);
+    }
+
+    /// `PACKSET_EMBED_QUERY_WAIT_MS=0` ranks by words at once and still
+    /// starts the encoder, so the next query is dense.
+    #[test]
+    fn a_zero_query_wait_starts_the_encoder_and_does_not_wait() {
+        struct RestoreWait(Option<std::ffi::OsString>);
+        impl Drop for RestoreWait {
+            fn drop(&mut self) {
+                // SAFETY: `EMBED` is locked and the test gate is entered
+                // until after this guard drops.
+                unsafe {
+                    match self.0.take() {
+                        Some(value) => std::env::set_var("PACKSET_EMBED_QUERY_WAIT_MS", value),
+                        None => std::env::remove_var("PACKSET_EMBED_QUERY_WAIT_MS"),
+                    }
+                }
+            }
+        }
+        let _held = EMBED.lock().unwrap_or_else(|err| err.into_inner());
+        let _gate = enter_test_slot();
+        let _env = QueryEnv::install(&slow_answering_stub("0.3"));
+        let _wait = RestoreWait(std::env::var_os("PACKSET_EMBED_QUERY_WAIT_MS"));
+        // SAFETY: `EMBED` is locked and the test gate is entered.
+        unsafe { std::env::set_var("PACKSET_EMBED_QUERY_WAIT_MS", "0") };
+        LAST_DENSE.store(0, Ordering::Relaxed);
+        let started = std::time::Instant::now();
+        let got = try_encode_query("a question that will not wait");
+        let took = started.elapsed();
+        assert!(got.is_none(), "{got:?} took {took:?}");
+        assert!(
+            took < Duration::from_millis(200),
+            "the query waited: {took:?}"
+        );
+        assert!(take_query_ranked_lexical());
+        let note = take_query_wait().expect("the give-up was recorded");
+        assert_eq!(note.why, QueryWaitWhy::Loading);
+        assert_eq!(query_encoder_waits_shed(), 1);
+        let spin = std::time::Instant::now();
+        while STARTING.load(Ordering::Acquire) && spin.elapsed() < Duration::from_secs(5) {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(dense_child_alive(), "the query did not start the encoder");
+        let again = try_encode_query("a question once the encoder is up");
+        assert_eq!(again, Some(vec![0.25, 0.5]));
+        assert!(take_query_wait().is_none());
+    }
+
+    /// A free encoder answers without spending the wait budget.
+    #[test]
+    fn a_free_encoder_is_not_delayed() {
+        let _held = EMBED.lock().unwrap_or_else(|err| err.into_inner());
+        let _gate = enter_test_slot();
+        let _env = QueryEnv::install(ANSWERING_STUB);
+        park_answering_child();
+        LAST_DENSE.store(1, Ordering::Relaxed);
+        let started = std::time::Instant::now();
+        let got = try_encode_query("a question the encoder can answer now");
+        let took = started.elapsed();
+        assert_eq!(got, Some(vec![0.25, 0.5]), "took {took:?}");
+        assert!(
+            took < Duration::from_millis(200),
+            "a free encoder was delayed: {took:?}"
+        );
+        assert!(!take_query_ranked_lexical());
+        assert!(take_query_wait().is_none());
+        assert_eq!(query_encoder_waits_shed(), 0);
     }
 
     /// The child is stopped after it has sat unused, and another can be

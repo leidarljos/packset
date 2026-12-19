@@ -3268,7 +3268,8 @@ impl Service {
     /// [`Self::search`] with an explicit rank. `Rank::Relevance` chooses
     /// the top k by lexical, BM25 and cosine, with no half-life and no
     /// retrievability. A query that waits out `QUERY_ENCODER_WAIT` still
-    /// scores with that cut and reports `rank` `lexical`.
+    /// scores with that cut and reports `rank` `lexical`. The body then
+    /// carries `wait_ms`, `wait_reason`, and `command`.
     ///
     /// # Errors
     ///
@@ -3405,48 +3406,54 @@ impl Service {
         // The projection is a child process. It runs beside the encoder
         // attempt. A query after a failed encode (`LAST_DENSE` is 2) ranks
         // by words and starts nothing. A query that finds the slot empty
-        // ranks by words and starts one child aside. When another
-        // request is using the live encoder, this request waits
-        // `QUERY_ENCODER_WAIT` for it, plus one 10 ms poll when the
-        // slot stays busy. Past that budget this request ranks by words
-        // and `rank` is `lexical`. Scoring still uses the asked-for
-        // cut. An encoder that is already up encodes in this request.
+        // starts the child and waits `QUERY_ENCODER_WAIT` for that load.
+        // A query that finds the slot held waits the same budget, whether
+        // the holder is a write or a cold start. Past that budget this
+        // request ranks by words, `rank` is `lexical`, and the body names
+        // the wait. Scoring still uses the asked-for cut. An encoder that
+        // is already up encodes in this request.
         let projection_may_count =
             as_of.is_none() && (crate::milli::named() || crate::embed::binary().is_some());
-        let (ranked_meaning, projected_early, ranked_lexical) = std::thread::scope(|scope_| {
-            let projecting = projection_may_count.then(|| {
-                scope_.spawn(|| crate::milli::search(corpus, query, first_limit, &dir, scope, kind))
-            });
-            // The dense ballot is the encoder's, when one is already up
-            // and free within `QUERY_ENCODER_WAIT`. `INSIDE_EMBED=off` and
-            // `--no-embed` leave it out. A miss leaves the two word rankings.
-            // This thread may still carry the flag from an earlier search.
-            crate::embed::clear_query_ranked_lexical();
-            let meaning = if crate::embed::enabled() {
-                crate::embed::try_encode_query(query)
-                    .map(|vector| {
-                        packset_core::search::search_dense_ref(&ask, &vector, |ordinal| {
-                            let atom = atoms.get(ordinal)?;
-                            if let Some(parsed) = packset_core::search::embedding_of(atom) {
-                                return Some(std::borrow::Cow::Owned(parsed));
-                            }
-                            let id = atom.get("id").and_then(Value::as_str)?;
-                            if let Some(cached) = vectors.get(id) {
-                                return Some(std::borrow::Cow::Borrowed(cached.as_ref()));
-                            }
-                            self.store
-                                .stored_vector(workspace, id)
-                                .map(std::borrow::Cow::Owned)
-                        })
+        let (ranked_meaning, projected_early, ranked_lexical, query_wait) =
+            std::thread::scope(|scope_| {
+                let projecting = projection_may_count.then(|| {
+                    scope_.spawn(|| {
+                        crate::milli::search(corpus, query, first_limit, &dir, scope, kind)
                     })
-                    .filter(|hits| !hits.is_empty())
-            } else {
-                None
-            };
-            let projected = projecting.and_then(|handle| handle.join().ok()).flatten();
-            let ranked_lexical = crate::embed::take_query_ranked_lexical();
-            (meaning, projected, ranked_lexical)
-        });
+                });
+                // The dense ballot is the encoder's when it answers inside
+                // `QUERY_ENCODER_WAIT`, including a cold start this query waits
+                // out. `INSIDE_EMBED=off` and `--no-embed` leave it out. A miss
+                // leaves the two word rankings. This thread may still carry the
+                // flag from an earlier search.
+                crate::embed::clear_query_ranked_lexical();
+                crate::embed::clear_query_wait();
+                let meaning = if crate::embed::enabled() {
+                    crate::embed::try_encode_query(query)
+                        .map(|vector| {
+                            packset_core::search::search_dense_ref(&ask, &vector, |ordinal| {
+                                let atom = atoms.get(ordinal)?;
+                                if let Some(parsed) = packset_core::search::embedding_of(atom) {
+                                    return Some(std::borrow::Cow::Owned(parsed));
+                                }
+                                let id = atom.get("id").and_then(Value::as_str)?;
+                                if let Some(cached) = vectors.get(id) {
+                                    return Some(std::borrow::Cow::Borrowed(cached.as_ref()));
+                                }
+                                self.store
+                                    .stored_vector(workspace, id)
+                                    .map(std::borrow::Cow::Owned)
+                            })
+                        })
+                        .filter(|hits| !hits.is_empty())
+                } else {
+                    None
+                };
+                let projected = projecting.and_then(|handle| handle.join().ok()).flatten();
+                let ranked_lexical = crate::embed::take_query_ranked_lexical();
+                let query_wait = crate::embed::take_query_wait();
+                (meaning, projected, ranked_lexical, query_wait)
+            });
         let meaning = ranked_meaning.clone();
         let projected = if as_of.is_some() || (ranked_meaning.is_none() && !crate::milli::named()) {
             None
@@ -3525,13 +3532,30 @@ impl Service {
         }
         // Due is the clock (`/v1/due`, `ljos due`). Mixing it into search
         // put 212 due personas at score 3.1 on every query.
-        Ok(json!({
+        let mut body = json!({
             "hits": ranked,
             "engine": engine,
             "as_of": as_of,
             "rerank": stage,
             "rank": if ranked_lexical { "lexical" } else { rank.as_str() },
-        }))
+        });
+        if let Some(wait) = query_wait {
+            let line = crate::embed::ranked_by_words_line(
+                wait.waited_ms,
+                wait.why.as_str(),
+                crate::embed::QUERY_WAIT_COMMAND,
+            );
+            eprintln!("packsetd: {line}");
+            if let Some(object) = body.as_object_mut() {
+                object.insert("wait_ms".to_string(), json!(wait.waited_ms));
+                object.insert("wait_reason".to_string(), json!(wait.why.as_str()));
+                object.insert(
+                    "command".to_string(),
+                    json!(crate::embed::QUERY_WAIT_COMMAND),
+                );
+            }
+        }
+        Ok(body)
     }
 
     /// Mine one archived day into proposals.

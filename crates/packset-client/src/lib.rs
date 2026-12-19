@@ -867,12 +867,20 @@ pub struct Hit {
 }
 
 /// One search. `rerank` and `rank` are the stage names the writer echoed.
-/// Either is absent when an older writer omits the field.
+/// Either is absent when an older writer omits the field. `wait_ms`,
+/// `wait_reason`, and `command` are set when the query ranked by words
+/// after waiting out the encoder, and absent on any other answer.
 #[derive(Debug, Clone)]
 pub struct SearchAnswer {
     pub hits: Vec<Hit>,
     pub rerank: Option<String>,
     pub rank: Option<String>,
+    /// Milliseconds the query waited for the encoder.
+    pub wait_ms: Option<u64>,
+    /// Why the query ranked by words: a held slot, a load, or a down encoder.
+    pub wait_reason: Option<String>,
+    /// One command to run, such as `packset status`.
+    pub command: Option<String>,
 }
 
 /// A status the writer answered, as the error a person reads.
@@ -1272,6 +1280,9 @@ impl PacksetClient {
             hits: serde_json::from_value(hits)?,
             rerank: named("rerank"),
             rank: named("rank"),
+            wait_ms: body.get("wait_ms").and_then(serde_json::Value::as_u64),
+            wait_reason: named("wait_reason"),
+            command: named("command"),
         })
     }
 

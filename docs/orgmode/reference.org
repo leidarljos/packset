@@ -55,9 +55,10 @@ with a dash.
 =packset search --rank relevance= chooses the top k by lexical, BM25 and
 cosine. The fourteen-day half-life and the retrievability scale stay on
 the default, which is =rank=fused= when it is named. The answer echoes
-=rank=. A query that gives the encoder slot up after its one second plus
-one 10 ms poll echoes =lexical= and still scores with the cut it was
-asked for.
+=rank=. A query that gives the encoder up after its wait, one second
+plus one 10 ms poll by default, echoes =lexical= and still scores with
+the cut it was asked for. =packset search= then prints one stderr line,
+=packset: ranked by words after N ms (REASON); run packset status=.
 =GET /v1/status= lists =search.ranks=. An older writer omits
 =search=, and a client keeps the default order then. A hit carries
 =rerank_score=, the cross-encoder's number, or null when the stage
@@ -83,7 +84,7 @@ carry the port the kernel assigned.
 | =POST /v1/atoms/update= | merge fields into one live claim |
 | =POST /v1/atoms/delete= | tombstone. =why= as a deed accession is stored as =retracted_by=. Plain text is stored as =why_text=, and the answer carries one =warning= line. The claim is retracted either way |
 | =POST /v1/grade= | =recalled= true or false; moves =due_at= |
-| =GET /v1/search?workspace=&q=&limit=&as_of=&rerank=&rank== | ranked hits, the engine, the stage, and =rank= (=fused= or =relevance=, or =lexical= when the query gave the encoder slot up after its wait); =rank=relevance= chooses the top k by lexical, BM25 and cosine, with no half-life and no retrievability; a hit the encoder named carries =dense_rank= (cosine plus a tenth of trust, not age) and =cosine= |
+| =GET /v1/search?workspace=&q=&limit=&as_of=&rerank=&rank== | ranked hits, the engine, the stage, and =rank= (=fused= or =relevance=, or =lexical= when the query gave the encoder up after its wait); past that wait the body also carries =wait_ms=, =wait_reason= (=slot held by a write=, =encoder still loading=, or =encoder down=), and =command= (=packset status=); =rank=relevance= chooses the top k by lexical, BM25 and cosine, with no half-life and no retrievability; a hit the encoder named carries =dense_rank= (cosine plus a tenth of trust, not age) and =cosine= |
 | =GET /v1/islands?workspace== | the link graph's communities, largest first |
 | =GET /v1/hubs?workspace=&limit== | the claims the link graph turns on, highest first, with their scores |
 | =GET /v1/activate?workspace=&q=&limit=&fire=&as== | the cluster a cue activates: top hits as seeds, two hops along the links, as =island=; =seeds=, =agreed_seeds= (two scorers agreed), =weak= (no seed both scorers agreed on), =fired= and =held= (the same cue fired within the hour, so nothing moved), =as=; =fire=1= wires the top eight; =as=NAME= reads and writes that persona's weights (=link_weights_by=), the shared ones untouched |
@@ -101,8 +102,11 @@ carry the port the kernel assigned.
 | =GET/POST /v1/proposals=, =POST /v1/proposals/accept=, =POST /v1/compact= | proposals a person accepts into claims |
 
 =packsetd= starts the query encoder when the listener is bound, on its
-own thread, so =GET /health= does not wait for the model. The first
-search is ranked by words until that load answers. =embedder.remaining_ms=
+own thread, so =GET /health= does not wait for the model. A search waits
+one second for that load, for a write that holds the encoder, and for the
+child it starts after an idle stop. Past that second it is ranked by
+words, and the body names the wait. =PACKSET_EMBED_QUERY_WAIT_MS= sets
+the wait. =embedder.remaining_ms=
 is the milliseconds the writer still expects the load to take. The budget
 is the last cold start that answered: the time from spawning
 =packset-embed= to its first vector, written as one integer to =load-ms=
@@ -205,6 +209,7 @@ a search score by =R=, floored at 0.25; cards are never scaled.
 | =PACKSET_WORKSPACE_CACHE= | writer | parsed workspaces kept at once, with the inverted index and the status counts; default 8, =off= for every workspace a read has touched; one that falls out is read from the database again |
 | =PACKSET_CACHE_MB= | =packsetd= | the cache cap in mebibytes, default 128. It covers cached atoms, indexes, snapshots, shapes and live sets. =packsetd --cache-mb= sets it too, and =0= or =off= lifts it. Past the cap =packsetd= drops the least recently used workspace, and then indexes, vectors and the remaining snapshot, until =cache_bytes= is inside the cap. =/metrics= and =/stats= report =cache_bytes= |
 | =PACKSET_EMBED_IDLE_MIN= | =packsetd= | minutes the encoder child may sit with no call before it is stopped, default 5; =packsetd --embed-idle-min= sets it too; =off= leaves it up; the next search or rerank starts it again |
+| =PACKSET_EMBED_QUERY_WAIT_MS= | =packsetd= | milliseconds a search waits for a loading or busy encoder before it ranks by words, default 1000; =0= or =off= does not wait, and a search that finds the encoder stopped still starts it |
 | =PACKSET_SHAPE_CAP= | writer | claims whose tokens are kept for the replacement rule; default 65536, =off= for no cap; a claim that leaves the live set drops its tokens, and a workspace that falls out is shaped again on its next write |
 | =PACKSET_FIRE_CAP= | writer | recent fires and activation cues kept for the hour; default 4096, =off= for no cap; past it the oldest are dropped |
 | =PACKSET_BACKFILL_CAP= | writer | set names remembered as already uploaded into the search index; default 1024, =off= for no cap; a set that falls out is uploaded once more on its next scoped search |

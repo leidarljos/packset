@@ -1436,6 +1436,11 @@ fn write(kind: &str, args: &Args) -> anyhow::Result<()> {
     Ok(())
 }
 
+/// One stderr line when the writer ranked by words after waiting for the encoder.
+fn encoder_wait_line(wait_ms: u64, reason: &str, command: &str) -> String {
+    format!("packset: ranked by words after {wait_ms} ms ({reason}); run {command}")
+}
+
 /// Ranked claims for a question: score, kind, id, text.
 /// `--as-of TS` ranks the claims whose window contained TS.
 /// `--rerank` runs the measured cross-encoder second stage.
@@ -1460,6 +1465,13 @@ fn search(args: &Args) -> anyhow::Result<()> {
         args.switch("--rerank"),
         args.value("--rank"),
     )?;
+    if let (Some(wait_ms), Some(reason), Some(command)) = (
+        found.wait_ms,
+        found.wait_reason.as_deref(),
+        found.command.as_deref(),
+    ) {
+        eprintln!("{}", encoder_wait_line(wait_ms, reason, command));
+    }
     if args.switch("--capnp") {
         return write_capnp_stdout("/v1/search", &serde_json::json!({ "hits": found.hits }));
     }
@@ -2166,6 +2178,16 @@ mod tests {
         assert_eq!(args.value("--rank"), Some("relevance"));
         assert_eq!(args.positional, ["fusion"]);
         assert!(!args.switch("--rerank"));
+    }
+
+    #[test]
+    fn an_encoder_wait_is_one_stderr_line() {
+        let line = super::encoder_wait_line(80, "encoder still loading", "packset status");
+        assert_eq!(
+            line,
+            "packset: ranked by words after 80 ms (encoder still loading); run packset status"
+        );
+        assert_eq!(line.lines().count(), 1, "{line}");
     }
 
     #[test]
