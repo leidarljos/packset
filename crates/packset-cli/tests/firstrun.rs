@@ -255,24 +255,23 @@ fn a_clean_home_remembers_and_says_when_nothing_is_due() {
         "{stdout}"
     );
 
-    let (ok, stdout, stderr) = output(
-        packset(home.path(), port)
-            .env("INSIDE_EMBED", "off")
-            .args([
-                "remember",
-                "--workspace",
-                "demo",
-                "The lexical default is BM25+.",
-            ]),
-    );
+    let (ok, stdout, stderr) =
+        output(packset(home.path(), port).env("INSIDE_EMBED", "off").args([
+            "remember",
+            "--workspace",
+            "demo",
+            "The lexical default is BM25+.",
+        ]));
     assert!(ok, "{stderr}");
     assert!(stdout.contains("lesson"), "{stdout}");
 
-    let (ok, stdout, stderr) = output(
-        packset(home.path(), port)
-            .env("INSIDE_EMBED", "off")
-            .args(["search", "--workspace", "demo", "no-such-token-zz"]),
-    );
+    let (ok, stdout, stderr) =
+        output(packset(home.path(), port).env("INSIDE_EMBED", "off").args([
+            "search",
+            "--workspace",
+            "demo",
+            "no-such-token-zz",
+        ]));
     assert!(ok, "{stderr}");
     assert!(stdout.trim().is_empty(), "{stdout}");
     assert!(stderr.contains("no claims matched"), "{stderr}");
