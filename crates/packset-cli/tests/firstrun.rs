@@ -242,7 +242,11 @@ fn the_first_ensure_skips_the_lexical_line_when_an_embedder_is_on_path() {
 fn a_clean_home_remembers_and_says_when_nothing_is_due() {
     let home = tempfile::tempdir().unwrap();
     let (port, ok, stdout, stderr) = common::with_port(|port| {
-        let (ok, stdout, stderr) = output(packset(home.path(), port).arg("ensure"));
+        let (ok, stdout, stderr) = output(
+            packset(home.path(), port)
+                .env("INSIDE_EMBED", "off")
+                .arg("ensure"),
+        );
         (port, ok, stdout, stderr)
     });
     assert!(ok, "{stderr}");
@@ -251,21 +255,24 @@ fn a_clean_home_remembers_and_says_when_nothing_is_due() {
         "{stdout}"
     );
 
-    let (ok, stdout, stderr) = output(packset(home.path(), port).args([
-        "remember",
-        "--workspace",
-        "demo",
-        "The lexical default is BM25+.",
-    ]));
+    let (ok, stdout, stderr) = output(
+        packset(home.path(), port)
+            .env("INSIDE_EMBED", "off")
+            .args([
+                "remember",
+                "--workspace",
+                "demo",
+                "The lexical default is BM25+.",
+            ]),
+    );
     assert!(ok, "{stderr}");
     assert!(stdout.contains("lesson"), "{stdout}");
 
-    let (ok, stdout, stderr) = output(packset(home.path(), port).args([
-        "search",
-        "--workspace",
-        "demo",
-        "no-such-token-zz",
-    ]));
+    let (ok, stdout, stderr) = output(
+        packset(home.path(), port)
+            .env("INSIDE_EMBED", "off")
+            .args(["search", "--workspace", "demo", "no-such-token-zz"]),
+    );
     assert!(ok, "{stderr}");
     assert!(stdout.trim().is_empty(), "{stdout}");
     assert!(stderr.contains("no claims matched"), "{stderr}");

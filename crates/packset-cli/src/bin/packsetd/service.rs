@@ -3412,8 +3412,9 @@ impl Service {
         // request ranks by words, `rank` is `lexical`, and the body names
         // the wait. Scoring still uses the asked-for cut. An encoder that
         // is already up encodes in this request.
-        let projection_may_count =
-            as_of.is_none() && (crate::milli::named() || crate::embed::binary().is_some());
+        let projection_may_count = as_of.is_none()
+            && (crate::milli::named()
+                || (crate::embed::enabled() && crate::embed::binary().is_some()));
         let (ranked_meaning, projected_early, ranked_lexical, query_wait) =
             std::thread::scope(|scope_| {
                 let projecting = projection_may_count.then(|| {
@@ -7452,74 +7453,95 @@ else:
         let _embed = crate::embed::EMBED
             .lock()
             .unwrap_or_else(|err| err.into_inner());
-        let (_dir, svc) = service();
-        // The fresh lessons share the query words and nothing else, so none
-        // is a rewrite of another. The january lesson is the short one and
-        // is held with twice the trust: BM25 likes it, the scan puts it a
-        // tenth ahead rather than tied, and the half-life still puts the
-        // fresh ones ahead. Tied, it would go behind them as the older write.
-        let old = {
-            let mut row = atom("Zeta quorum kept.");
-            row.insert("id".into(), json!("a-january"));
-            row.insert("kind".into(), json!("lesson"));
-            row.insert("trust".into(), json!(2.0));
-            row.insert("ts".into(), json!("2025-01-15T00:00:00.000Z"));
-            row.insert("entities".into(), json!([]));
-            row
-        };
-        svc.add(old).unwrap();
-        for i in 0..24 {
-            let mut row = atom(&format!(
-                "Zeta quorum n{i:02}a n{i:02}b n{i:02}c n{i:02}d n{i:02}e n{i:02}f."
-            ));
-            row.insert("id".into(), json!(format!("f-{i:02}")));
-            row.insert("kind".into(), json!("lesson"));
-            row.insert("entities".into(), json!([]));
-            svc.add(row).unwrap();
+        let old_inside = std::env::var_os("INSIDE_EMBED");
+        let old_milli = std::env::var_os("PACKSET_MILLI");
+        unsafe {
+            std::env::set_var("INSIDE_EMBED", "off");
+            std::env::remove_var("PACKSET_MILLI");
         }
-        assert_eq!(svc.store().live("w").unwrap().len(), 25);
-        let panel = packset_core::Panel::default();
-        let fused = svc
-            .search("w", "zeta quorum", 20, None, &panel, None, false, None)
-            .unwrap();
-        let rel = svc
-            .search_ranked(
-                "w",
-                "zeta quorum",
-                20,
-                None,
-                &panel,
-                None,
-                false,
-                None,
-                packset_core::search::Rank::Relevance,
-            )
-            .unwrap();
-        let ids = |body: &Value| -> Vec<String> {
-            body["hits"]
-                .as_array()
-                .unwrap()
-                .iter()
-                .filter_map(|h| h["id"].as_str().map(str::to_string))
-                .collect()
-        };
-        let fused_ids = ids(&fused);
-        let rel_ids = ids(&rel);
-        assert_eq!(fused["rank"], json!("fused"), "{fused}");
-        assert_eq!(rel["rank"], json!("relevance"), "{rel}");
-        assert_eq!(fused_ids.len(), 20, "{fused_ids:?}");
-        assert!(
-            !fused_ids.iter().any(|id| id == "a-january"),
-            "default order changed: {fused_ids:?}"
-        );
-        assert!(
-            rel_ids.iter().any(|id| id == "a-january"),
-            "relevance dropped the january lesson: {rel_ids:?}"
-        );
-        let status = svc.status(Some("w"), &panel).unwrap();
-        let ranks = status["search"]["ranks"].as_array().unwrap();
-        assert!(ranks.iter().any(|v| v == "fused"));
-        assert!(ranks.iter().any(|v| v == "relevance"));
+        let outcome = std::panic::catch_unwind(|| {
+            let (_dir, svc) = service();
+            // The fresh lessons share the query words and nothing else, so none
+            // is a rewrite of another. The january lesson is the short one and
+            // is held with twice the trust: BM25 likes it, the scan puts it a
+            // tenth ahead rather than tied, and the half-life still puts the
+            // fresh ones ahead. Tied, it would go behind them as the older write.
+            let old = {
+                let mut row = atom("Zeta quorum kept.");
+                row.insert("id".into(), json!("a-january"));
+                row.insert("kind".into(), json!("lesson"));
+                row.insert("trust".into(), json!(2.0));
+                row.insert("ts".into(), json!("2025-01-15T00:00:00.000Z"));
+                row.insert("entities".into(), json!([]));
+                row
+            };
+            svc.add(old).unwrap();
+            for i in 0..24 {
+                let mut row = atom(&format!(
+                    "Zeta quorum n{i:02}a n{i:02}b n{i:02}c n{i:02}d n{i:02}e n{i:02}f."
+                ));
+                row.insert("id".into(), json!(format!("f-{i:02}")));
+                row.insert("kind".into(), json!("lesson"));
+                row.insert("entities".into(), json!([]));
+                svc.add(row).unwrap();
+            }
+            assert_eq!(svc.store().live("w").unwrap().len(), 25);
+            let panel = packset_core::Panel::default();
+            let fused = svc
+                .search("w", "zeta quorum", 20, None, &panel, None, false, None)
+                .unwrap();
+            let rel = svc
+                .search_ranked(
+                    "w",
+                    "zeta quorum",
+                    20,
+                    None,
+                    &panel,
+                    None,
+                    false,
+                    None,
+                    packset_core::search::Rank::Relevance,
+                )
+                .unwrap();
+            let ids = |body: &Value| -> Vec<String> {
+                body["hits"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .filter_map(|h| h["id"].as_str().map(str::to_string))
+                    .collect()
+            };
+            let fused_ids = ids(&fused);
+            let rel_ids = ids(&rel);
+            assert_eq!(fused["rank"], json!("fused"), "{fused}");
+            assert_eq!(rel["rank"], json!("relevance"), "{rel}");
+            assert_eq!(fused_ids.len(), 20, "{fused_ids:?}");
+            assert!(
+                !fused_ids.iter().any(|id| id == "a-january"),
+                "default order changed: {fused_ids:?}"
+            );
+            assert!(
+                rel_ids.iter().any(|id| id == "a-january"),
+                "relevance dropped the january lesson: {rel_ids:?}"
+            );
+            let status = svc.status(Some("w"), &panel).unwrap();
+            let ranks = status["search"]["ranks"].as_array().unwrap();
+            assert!(ranks.iter().any(|v| v == "fused"));
+            assert!(ranks.iter().any(|v| v == "relevance"));
+        });
+        unsafe {
+            match old_inside {
+                Some(value) => std::env::set_var("INSIDE_EMBED", value),
+                None => std::env::remove_var("INSIDE_EMBED"),
+            }
+            match old_milli {
+                Some(value) => std::env::set_var("PACKSET_MILLI", value),
+                None => std::env::remove_var("PACKSET_MILLI"),
+            }
+        }
+        if let Err(payload) = outcome {
+            std::panic::resume_unwind(payload);
+        }
     }
 
     /// The seat search path does not run the measured second stage unless

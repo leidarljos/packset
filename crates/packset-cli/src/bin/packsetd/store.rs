@@ -5001,6 +5001,8 @@ mod tests {
     fn start_in_child(home: &Path, test: &str) -> StartReport {
         let output = std::process::Command::new(std::env::current_exe().unwrap())
             .env("PACKSET_START_CHILD", home)
+            .env("INSIDE_EMBED", "off")
+            .env_remove("PACKSET_MILLI")
             .args([
                 "--exact",
                 test,

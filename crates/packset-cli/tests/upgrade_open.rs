@@ -57,6 +57,7 @@ impl Seat {
             .env("PACKSET_HOME", &self.home)
             .env("PACKSET_PORT", self.port.to_string())
             .env("PACKSET_LOG", &self.log)
+            .env("INSIDE_EMBED", "off")
             .env("PACKSET_BIN", env!("CARGO_BIN_EXE_packsetd"));
         cmd
     }
