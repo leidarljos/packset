@@ -1868,10 +1868,10 @@ fn accessions(given: Option<&str>, capnp: bool, json: bool) -> anyhow::Result<()
     Ok(())
 }
 
-/// `search --json`: the hits, plus the stage names when the writer sent them.
+/// `search --json`: the hits, plus stage names and encoder-wait metadata when the writer sent them.
 ///
-/// A text search prints `rerank` and `rank` on stderr. The object keeps
-/// them on stdout so a reader of the JSON sees the same stage.
+/// A text search prints `rerank`, `rank`, and any encoder-wait fallback on stderr.
+/// The object keeps them on stdout so a reader of the JSON sees the same fields.
 fn search_object(answer: &packset_client::SearchAnswer) -> serde_json::Value {
     let mut body = serde_json::json!({ "hits": answer.hits });
     if let Some(stage) = answer.rerank.as_deref().filter(|stage| !stage.is_empty()) {
@@ -1879,6 +1879,23 @@ fn search_object(answer: &packset_client::SearchAnswer) -> serde_json::Value {
     }
     if let Some(rank) = answer.rank.as_deref().filter(|rank| !rank.is_empty()) {
         body["rank"] = serde_json::json!(rank);
+    }
+    if let Some(wait_ms) = answer.wait_ms {
+        body["wait_ms"] = serde_json::json!(wait_ms);
+    }
+    if let Some(reason) = answer
+        .wait_reason
+        .as_deref()
+        .filter(|reason| !reason.is_empty())
+    {
+        body["wait_reason"] = serde_json::json!(reason);
+    }
+    if let Some(command) = answer
+        .command
+        .as_deref()
+        .filter(|command| !command.is_empty())
+    {
+        body["command"] = serde_json::json!(command);
     }
     body
 }
@@ -2134,19 +2151,31 @@ mod tests {
             }],
             rerank: Some("cross-encoder".into()),
             rank: Some("relevance".into()),
+            wait_ms: Some(1000),
+            wait_reason: Some("encoder busy".into()),
+            command: Some("packset status".into()),
         };
         let body = search_object(&answer);
         assert_eq!(body["rerank"], "cross-encoder");
         assert_eq!(body["rank"], "relevance");
+        assert_eq!(body["wait_ms"], 1000);
+        assert_eq!(body["wait_reason"], "encoder busy");
+        assert_eq!(body["command"], "packset status");
         assert_eq!(body["hits"][0]["rerank_score"], 0.5);
         let plain = packset_client::SearchAnswer {
             hits: vec![],
             rerank: None,
             rank: None,
+            wait_ms: None,
+            wait_reason: None,
+            command: None,
         };
         let body = search_object(&plain);
         assert!(body.get("rerank").is_none());
         assert!(body.get("rank").is_none());
+        assert!(body.get("wait_ms").is_none());
+        assert!(body.get("wait_reason").is_none());
+        assert!(body.get("command").is_none());
         assert_eq!(body["hits"].as_array().map(Vec::len), Some(0));
     }
 

@@ -6,6 +6,7 @@ packset is a local memory pack. One daemon owns one LMDB file. Clients on the sa
 
 | Version | Supported |
 | --- | --- |
+| 0.20.x | Yes |
 | 0.19.x | Yes |
 | main | Yes |
 | older | No |
