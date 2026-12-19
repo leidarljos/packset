@@ -83,7 +83,7 @@ carry the port the kernel assigned.
 | =POST /v1/atoms/update= | merge fields into one live claim |
 | =POST /v1/atoms/delete= | tombstone. =why= as a deed accession is stored as =retracted_by=. Plain text is stored as =why_text=, and the answer carries one =warning= line. The claim is retracted either way |
 | =POST /v1/grade= | =recalled= true or false; moves =due_at= |
-| =GET /v1/search?workspace=&q=&limit=&as_of=&rerank=&rank== | ranked hits, the engine, the stage, and =rank= (=fused= or =relevance=, or =lexical= when the query gave the encoder slot up after its wait); =rank=relevance= chooses the top k by lexical, BM25 and cosine, with no half-life and no retrievability; a hit the encoder named carries =dense_rank= (cosine plus a tenth of trust, not age) and =cosine= |
+| =GET /v1/search?workspace=&q=&limit=&as_of=&rerank=&rank== | ranked hits, the engine, the stage, and =rank= (=fused= or =relevance=, or =lexical= when the query gave the encoder up after its wait); past that wait the body also carries =wait_ms=, =wait_reason= (=slot held by a write=, =encoder still loading=, or =encoder down=), and =command= (=packset status=); =rank=relevance= chooses the top k by lexical, BM25 and cosine, with no half-life and no retrievability; a hit the encoder named carries =dense_rank= (cosine plus a tenth of trust, not age) and =cosine= |
 | =GET /v1/islands?workspace== | the link graph's communities, largest first |
 | =GET /v1/hubs?workspace=&limit== | the claims the link graph turns on, highest first, with their scores |
 | =GET /v1/activate?workspace=&q=&limit=&fire=&as== | the cluster a cue activates: top hits as seeds, two hops along the links, as =island=; =seeds=, =agreed_seeds= (two scorers agreed), =weak= (no seed both scorers agreed on), =fired= and =held= (the same cue fired within the hour, so nothing moved), =as=; =fire=1= wires the top eight; =as=NAME= reads and writes that persona's weights (=link_weights_by=), the shared ones untouched |
@@ -101,8 +101,10 @@ carry the port the kernel assigned.
 | =GET/POST /v1/proposals=, =POST /v1/proposals/accept=, =POST /v1/compact= | proposals a person accepts into claims |
 
 =packsetd= starts the query encoder when the listener is bound, on its
-own thread, so =GET /health= does not wait for the model. The first
-search is ranked by words until that load answers. =embedder.remaining_ms=
+own thread, so =GET /health= does not wait for the model. A search waits
+one second for that load, for a write that holds the encoder, and for the
+child it starts after an idle stop. Past that second it is ranked by
+words, and the body names the wait. =embedder.remaining_ms=
 is the milliseconds the writer still expects the load to take. The budget
 is the last cold start that answered: the time from spawning
 =packset-embed= to its first vector, written as one integer to =load-ms=

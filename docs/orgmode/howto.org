@@ -198,11 +198,13 @@ on the lexical ballots. The up line is on stderr. The pipe reads the
 JSON object.
 
 With a binary, =packsetd= starts it when the listener is bound. The load
-does not hold =/health=. Until the encoder answers, search is ranked by
-words and =embedder.remaining_ms= estimates how long is left, from the
-last cold start in =load-ms= (see the reference) or one second when that
-file is not there yet. The field is absent once the encoder is answering
-or unavailable. A binary that does not answer is logged once.
+does not hold =/health=. A search waits up to one second for that load
+and uses the encoder if it answers in time. Past that second it is
+ranked by words, and the answer names the wait. =embedder.remaining_ms=
+estimates how long is left, from the last cold start in =load-ms= (see
+the reference) or one second when that file is not there yet. The field
+is absent once the encoder is answering or unavailable. A binary that
+does not answer is logged once.
 
 #+begin_src console
 $ packset stop && packset ensure
