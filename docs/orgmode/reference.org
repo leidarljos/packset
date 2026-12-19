@@ -55,9 +55,10 @@ with a dash.
 =packset search --rank relevance= chooses the top k by lexical, BM25 and
 cosine. The fourteen-day half-life and the retrievability scale stay on
 the default, which is =rank=fused= when it is named. The answer echoes
-=rank=. A query that gives the encoder slot up after its one second plus
-one 10 ms poll echoes =lexical= and still scores with the cut it was
-asked for.
+=rank=. A query that gives the encoder up after its wait, one second
+plus one 10 ms poll by default, echoes =lexical= and still scores with
+the cut it was asked for. =packset search= then prints one stderr line,
+=packset: ranked by words after N ms (REASON); run packset status=.
 =GET /v1/status= lists =search.ranks=. An older writer omits
 =search=, and a client keeps the default order then. A hit carries
 =rerank_score=, the cross-encoder's number, or null when the stage
