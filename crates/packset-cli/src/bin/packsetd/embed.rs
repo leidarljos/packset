@@ -1167,6 +1167,7 @@ pub fn encode_query(text: &str) -> Option<Vec<f32>> {
 /// still loading, and the child this query starts after an idle stop.
 /// Past this budget the query ranks by words. A document encode
 /// waits in [`lock_dense`] until the slot frees.
+/// `PACKSET_EMBED_QUERY_WAIT_MS` replaces this default.
 pub const QUERY_ENCODER_WAIT: Duration = Duration::from_secs(1);
 
 /// What a person runs when a query ranked by words because the encoder
@@ -1253,7 +1254,22 @@ fn query_wait_budget() -> Duration {
             return Duration::from_millis(ms);
         }
     }
-    QUERY_ENCODER_WAIT
+    query_wait_from(std::env::var("PACKSET_EMBED_QUERY_WAIT_MS").ok().as_deref())
+}
+
+/// The query wait a `PACKSET_EMBED_QUERY_WAIT_MS` value names.
+///
+/// Milliseconds. `0`, `off` and `none` do not wait: a query that finds
+/// the encoder cold starts it and ranks by words at once. Unset or
+/// unreadable is [`QUERY_ENCODER_WAIT`].
+fn query_wait_from(raw: Option<&str>) -> Duration {
+    match raw.map(str::trim) {
+        Some("off" | "none") => Duration::ZERO,
+        Some(value) => value
+            .parse::<u64>()
+            .map_or(QUERY_ENCODER_WAIT, Duration::from_millis),
+        None => QUERY_ENCODER_WAIT,
+    }
 }
 
 fn waited_ms(started: std::time::Instant) -> u64 {
@@ -1343,10 +1359,8 @@ fn wait_for_query_vector(
     let slot = dense_slot();
     let mut started_load = false;
     loop {
-        if started.elapsed() >= budget {
-            note_give_up(started, why_while_waiting());
-            return None;
-        }
+        // The budget is checked where the loop would wait, not here, so a
+        // zero budget still starts the child it finds missing.
         let left = budget.saturating_sub(started.elapsed());
         let mut held = match slot.try_lock() {
             Ok(guard) => guard,
@@ -1378,6 +1392,10 @@ fn wait_for_query_vector(
             return None;
         }
         if STARTING.load(Ordering::Acquire) {
+            if started.elapsed() >= budget {
+                note_give_up(started, why_while_waiting());
+                return None;
+            }
             std::thread::sleep(Duration::from_millis(10).min(left));
             continue;
         }
@@ -2852,6 +2870,63 @@ for line in sys.stdin:
         assert_eq!(note.why.as_str(), "encoder down");
         assert!(note.waited_ms >= 120, "{}", note.waited_ms);
         assert_eq!(query_encoder_waits_shed(), 1);
+    }
+
+    #[test]
+    fn the_query_wait_is_a_setting() {
+        assert_eq!(query_wait_from(None), QUERY_ENCODER_WAIT);
+        assert_eq!(query_wait_from(Some("250")), Duration::from_millis(250));
+        assert_eq!(query_wait_from(Some(" 3000 ")), Duration::from_secs(3));
+        assert_eq!(query_wait_from(Some("0")), Duration::ZERO);
+        assert_eq!(query_wait_from(Some("off")), Duration::ZERO);
+        assert_eq!(query_wait_from(Some("none")), Duration::ZERO);
+        assert_eq!(query_wait_from(Some("soon")), QUERY_ENCODER_WAIT);
+    }
+
+    /// `PACKSET_EMBED_QUERY_WAIT_MS=0` ranks by words at once and still
+    /// starts the encoder, so the next query is dense.
+    #[test]
+    fn a_zero_query_wait_starts_the_encoder_and_does_not_wait() {
+        struct RestoreWait(Option<std::ffi::OsString>);
+        impl Drop for RestoreWait {
+            fn drop(&mut self) {
+                // SAFETY: `EMBED` is locked and the test gate is entered
+                // until after this guard drops.
+                unsafe {
+                    match self.0.take() {
+                        Some(value) => std::env::set_var("PACKSET_EMBED_QUERY_WAIT_MS", value),
+                        None => std::env::remove_var("PACKSET_EMBED_QUERY_WAIT_MS"),
+                    }
+                }
+            }
+        }
+        let _held = EMBED.lock().unwrap_or_else(|err| err.into_inner());
+        let _gate = enter_test_slot();
+        let _env = QueryEnv::install(&slow_answering_stub("0.3"));
+        let _wait = RestoreWait(std::env::var_os("PACKSET_EMBED_QUERY_WAIT_MS"));
+        // SAFETY: `EMBED` is locked and the test gate is entered.
+        unsafe { std::env::set_var("PACKSET_EMBED_QUERY_WAIT_MS", "0") };
+        LAST_DENSE.store(0, Ordering::Relaxed);
+        let started = std::time::Instant::now();
+        let got = try_encode_query("a question that will not wait");
+        let took = started.elapsed();
+        assert!(got.is_none(), "{got:?} took {took:?}");
+        assert!(
+            took < Duration::from_millis(200),
+            "the query waited: {took:?}"
+        );
+        assert!(take_query_ranked_lexical());
+        let note = take_query_wait().expect("the give-up was recorded");
+        assert_eq!(note.why, QueryWaitWhy::Loading);
+        assert_eq!(query_encoder_waits_shed(), 1);
+        let spin = std::time::Instant::now();
+        while STARTING.load(Ordering::Acquire) && spin.elapsed() < Duration::from_secs(5) {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(dense_child_alive(), "the query did not start the encoder");
+        let again = try_encode_query("a question once the encoder is up");
+        assert_eq!(again, Some(vec![0.25, 0.5]));
+        assert!(take_query_wait().is_none());
     }
 
     /// A free encoder answers without spending the wait budget.
