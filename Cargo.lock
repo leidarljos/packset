@@ -1541,14 +1541,14 @@ dependencies = [
 
 [[package]]
 name = "heed"
-version = "0.20.5"
+version = "0.23.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "7d4f449bab7320c56003d37732a917e18798e2f1709d80263face2b4f9436ddb"
+checksum = "25dcdefc0856f2c0bfd7b4ede3784f4f458ec32e85df16abdf32ded00e16886e"
 dependencies = [
  "bitflags 2.13.2",
  "byteorder",
  "heed-traits 0.20.0",
- "heed-types 0.20.1",
+ "heed-types 0.21.0",
  "libc",
  "lmdb-master-sys",
  "once_cell",
@@ -1582,9 +1582,9 @@ dependencies = [
 
 [[package]]
 name = "heed-types"
-version = "0.20.1"
+version = "0.21.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "9d3f528b053a6d700b2734eabcd0fd49cb8230647aa72958467527b0b7917114"
+checksum = "13c255bdf46e07fb840d120a36dcc81f385140d7191c76a7391672675c01a55d"
 dependencies = [
  "byteorder",
  "heed-traits 0.20.0",
@@ -2973,7 +2973,7 @@ version = "0.20.0"
 dependencies = [
  "anyhow",
  "capnp",
- "heed 0.20.5",
+ "heed 0.23.1",
  "indexmap",
  "libc",
  "packset-client",
@@ -3019,7 +3019,7 @@ version = "0.20.0"
 dependencies = [
  "anyhow",
  "capnp",
- "heed 0.20.5",
+ "heed 0.23.1",
  "indexmap",
  "libc",
  "packset-client",
