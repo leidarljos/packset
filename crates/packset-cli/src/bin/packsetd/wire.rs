@@ -743,15 +743,17 @@ fn linger_loop(rx: Receiver<Parked>, tx: SyncSender<Waiting>) {
         while slots.len() > LINGER_CAP {
             slots.remove(0);
         }
-        let ready = poll_ready(&slots);
+        let mut ready = poll_ready(&slots);
         let now = Instant::now();
         let idle = keep_alive_idle();
         let mut index = 0;
         while index < slots.len() {
             let expired = now.saturating_duration_since(slots[index].since) >= idle;
             if ready[index] {
+                ready.swap_remove(index);
                 enqueue_or_shed(slots.swap_remove(index), &tx);
             } else if expired {
+                ready.swap_remove(index);
                 slots.swap_remove(index);
             } else {
                 index += 1;
@@ -2155,6 +2157,93 @@ mod tests {
                 rest.split_whitespace().next()?.parse().ok()
             })
             .unwrap_or(0)
+    }
+
+    fn loopback_pair() -> (TcpStream, TcpStream) {
+        let listener = crate::test_support::bind();
+        let addr = listener.local_addr().unwrap();
+        let client = TcpStream::connect(addr).unwrap();
+        let (server, _) = listener.accept().unwrap();
+        (client, server)
+    }
+
+    #[test]
+    fn linger_loop_keeps_ready_flags_aligned_on_swap_remove() {
+        let (mut client_a, server_a) = loopback_pair();
+        let (mut client_b, server_b) = loopback_pair();
+        client_a.write_all(b"G").unwrap();
+
+        let (park_tx, park_rx) = sync_channel::<Parked>(4);
+        let (wait_tx, wait_rx) = sync_channel::<Waiting>(4);
+        let now = Instant::now();
+        park_tx
+            .send(Parked {
+                stream: server_a,
+                pending: Vec::new(),
+                served: 10,
+                since: now,
+            })
+            .unwrap();
+        park_tx
+            .send(Parked {
+                stream: server_b,
+                pending: Vec::new(),
+                served: 20,
+                since: now,
+            })
+            .unwrap();
+
+        let handle = std::thread::spawn(move || linger_loop(park_rx, wait_tx));
+        let first = wait_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("ready slot 0 must be enqueued");
+        assert_eq!(first.served, 10);
+        assert!(
+            wait_rx.recv_timeout(Duration::from_millis(300)).is_err(),
+            "idle slot 1 must not inherit ready[0] after swap_remove"
+        );
+
+        client_b.write_all(b"G").unwrap();
+        let second = wait_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("slot 1 must be enqueued once its client writes");
+        assert_eq!(second.served, 20);
+
+        if let Some(expired_since) =
+            Instant::now().checked_sub(keep_alive_idle() + Duration::from_secs(1))
+        {
+            let (_client_c, server_c) = loopback_pair();
+            let (mut client_d, server_d) = loopback_pair();
+            client_d.write_all(b"G").unwrap();
+            let (park_tx2, park_rx2) = sync_channel::<Parked>(4);
+            let (wait_tx2, wait_rx2) = sync_channel::<Waiting>(4);
+            park_tx2
+                .send(Parked {
+                    stream: server_c,
+                    pending: Vec::new(),
+                    served: 30,
+                    since: expired_since,
+                })
+                .unwrap();
+            park_tx2
+                .send(Parked {
+                    stream: server_d,
+                    pending: Vec::new(),
+                    served: 40,
+                    since: Instant::now(),
+                })
+                .unwrap();
+            let handle2 = std::thread::spawn(move || linger_loop(park_rx2, wait_tx2));
+            let woke = wait_rx2
+                .recv_timeout(Duration::from_secs(2))
+                .expect("ready slot 1 must not inherit ready[0]==false when slot 0 expires");
+            assert_eq!(woke.served, 40);
+            drop(park_tx2);
+            handle2.join().unwrap();
+        }
+
+        drop(park_tx);
+        handle.join().unwrap();
     }
 
     #[cfg(not(target_os = "linux"))]
