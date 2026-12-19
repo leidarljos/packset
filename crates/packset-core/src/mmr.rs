@@ -27,7 +27,14 @@ pub fn mmr_rerank(items: &[Ranked], lambda: f64) -> Vec<String> {
         .map(|i| i.rel)
         .fold(f64::NEG_INFINITY, f64::max);
     let span = (max - min).max(1e-9);
-    let rel = |r: f64| (r - min) / span;
+    // A non-finite relevance is not a rank. Mapping it to the floor keeps
+    // the comparison total; finite values use the same scale as before.
+    let rel = |r: f64| {
+        if !r.is_finite() {
+            return 0.0;
+        }
+        (r - min) / span
+    };
 
     // Every item's tokens, sorted, in one allocation; `bounds[i]` is
     // item i's run of it.
@@ -202,5 +209,32 @@ mod tests {
                 "lambda {lambda}"
             );
         }
+    }
+
+    #[test]
+    fn a_non_finite_relevance_does_not_panic_and_loses_to_a_real_one() {
+        let items = vec![
+            Ranked {
+                id: "nan".into(),
+                rel: f64::NAN,
+                tokens: ["review"].into_iter().map(str::to_string).collect(),
+            },
+            Ranked {
+                id: "low".into(),
+                rel: 0.0,
+                tokens: ["open"].into_iter().map(str::to_string).collect(),
+            },
+            Ranked {
+                id: "ok".into(),
+                rel: 1.0,
+                tokens: ["pin"].into_iter().map(str::to_string).collect(),
+            },
+        ];
+        assert_eq!(
+            mmr_rerank(&items, f64::NAN),
+            vec!["nan", "low", "ok"],
+            "a non-finite lambda keeps input order"
+        );
+        assert_eq!(mmr_rerank(&items, 0.7)[0], "ok");
     }
 }

@@ -130,6 +130,23 @@ pub struct Index {
     total_length: u64,
 }
 
+/// Skip postings whose ordinal is past the length table. A truncated index
+/// must end the walk, not panic or spin on an ordinal that never advances.
+#[inline]
+fn skip_past_corpus(postings: &[Posting], pos: &mut usize, docs: usize) {
+    while postings
+        .get(*pos)
+        .is_some_and(|(doc, _)| (*doc as usize) >= docs)
+    {
+        *pos += 1;
+    }
+}
+
+#[inline]
+fn doc_len_at(lengths: &[u32], ord: u32) -> Option<u32> {
+    lengths.get(ord as usize).copied()
+}
+
 /// Term frequencies of one document, in first-seen order, reusing caller buffers.
 fn term_counts_into<'a>(
     tokens: &'a [String],
@@ -376,7 +393,7 @@ impl Index {
         // Merge duplicate query terms so each posting list is traversed once.
         let mut active: Vec<(&str, &TermEntry, f64, f64)> = Vec::with_capacity(query.len());
         for (term, weight) in query {
-            if *weight <= 0.0 {
+            if !weight.is_finite() || *weight <= 0.0 {
                 continue;
             }
             if let Some(existing) = active.iter_mut().find(|(t, _, _, _)| *t == term.as_str()) {
@@ -417,27 +434,42 @@ impl Index {
                 Scorer::Bm25 => {
                     let scale = weight * param * (K1 + 1.0);
                     for &(ord, tf) in &entry.postings {
+                        let Some(doc_len) = doc_len_at(lengths, ord) else {
+                            continue;
+                        };
                         let c = f64::from(tf);
-                        let len = f64::from(lengths[ord as usize]);
+                        let len = f64::from(doc_len);
                         let score = (scale * c) / (c1.mul_add(len, c0) + c);
-                        visit(ord as usize, score);
+                        if score.is_finite() {
+                            visit(ord as usize, score);
+                        }
                     }
                 }
                 Scorer::Bm25Plus => {
                     let w_idf = weight * param;
                     for &(ord, tf) in &entry.postings {
+                        let Some(doc_len) = doc_len_at(lengths, ord) else {
+                            continue;
+                        };
                         let c = f64::from(tf);
-                        let len = f64::from(lengths[ord as usize]);
+                        let len = f64::from(doc_len);
                         let score = w_idf * ((c * (K1 + 1.0)) / (c1.mul_add(len, c0) + c) + DELTA);
-                        visit(ord as usize, score);
+                        if score.is_finite() {
+                            visit(ord as usize, score);
+                        }
                     }
                 }
                 Scorer::Dirichlet => {
                     for &(ord, tf) in &entry.postings {
+                        let Some(doc_len) = doc_len_at(lengths, ord) else {
+                            continue;
+                        };
                         let c = f64::from(tf);
-                        let len = f64::from(lengths[ord as usize]);
+                        let len = f64::from(doc_len);
                         let score = weight * ((c * param).ln_1p() + (MU / (len + MU)).ln());
-                        visit(ord as usize, score);
+                        if score.is_finite() {
+                            visit(ord as usize, score);
+                        }
                     }
                 }
             }
@@ -449,6 +481,10 @@ impl Index {
         let mut mask = [0_u64; ACC_BLOCK / 64];
 
         loop {
+            let docs = lengths.len();
+            for (t, &(_, entry, _, _)) in active.iter().enumerate() {
+                skip_past_corpus(entry.postings.as_slice(), &mut cursors[t], docs);
+            }
             let mut next_doc = u32::MAX;
             for (t, &(_, entry, _, _)) in active.iter().enumerate() {
                 if let Some(&(doc, _)) = entry.postings.get(cursors[t]) {
@@ -541,7 +577,9 @@ impl Index {
                     let local = local_base + tz;
                     let score = acc[local];
                     acc[local] = 0.0;
-                    visit(word_base + tz, score);
+                    if score.is_finite() {
+                        visit(word_base + tz, score);
+                    }
                 }
             }
         }
@@ -672,7 +710,7 @@ impl Index {
 
         let mut merged: Vec<(&str, &TermEntry, f64, f64)> = Vec::with_capacity(query.len());
         for (term, weight) in query {
-            if *weight <= 0.0 {
+            if !weight.is_finite() || *weight <= 0.0 {
                 continue;
             }
             if let Some(existing) = merged.iter_mut().find(|(t, _, _, _)| *t == term.as_str()) {
@@ -736,6 +774,13 @@ impl Index {
         let eps = 1e-12;
 
         loop {
+            let docs = lengths.len();
+            for c in &mut cursors {
+                if c.doc != u32::MAX && c.doc as usize >= docs {
+                    c.pos = c.entry.postings.len();
+                    c.doc = u32::MAX;
+                }
+            }
             cursors.sort_unstable_by_key(|c| c.doc);
             if cursors[0].doc == u32::MAX {
                 break;
@@ -804,15 +849,20 @@ impl Index {
 
             if cursors[0].doc == pivot_doc {
                 // All cursors in 0..=p sit at pivot_doc: score it exactly.
-                let doc_len = lengths[pivot_doc as usize];
+                // A posting past the length table is advanced and not scored.
+                let doc_len = doc_len_at(lengths, pivot_doc);
                 let mut rel = 0.0_f64;
                 for c in &mut cursors[..=p] {
-                    let tf = c.entry.postings[c.pos].1;
-                    rel += score_one(scorer, c.weight, c.param, tf, doc_len, c0, c1);
+                    if let Some(doc_len) = doc_len {
+                        let tf = c.entry.postings[c.pos].1;
+                        rel += score_one(scorer, c.weight, c.param, tf, doc_len, c0, c1);
+                    }
                     c.pos += 1;
                     c.doc = c.entry.postings.get(c.pos).map_or(u32::MAX, |&(d, _)| d);
                 }
-                threshold = visit(pivot_doc as usize, rel);
+                if doc_len.is_some() && rel.is_finite() {
+                    threshold = visit(pivot_doc as usize, rel);
+                }
             } else {
                 // Advance cursors below pivot_doc up to pivot_doc.
                 for c in &mut cursors[..p] {
@@ -914,9 +964,16 @@ impl Index {
             }
         }
         // P(t | R) unweighted: scoring applies idf once already.
+        // Only the top `terms` are kept, so the rest of the vocabulary is
+        // partitioned off instead of fully sorted.
         let mut ranked: Vec<(&str, f64)> = model.into_iter().collect();
-        ranked.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(b.0)));
-        ranked.truncate(terms);
+        let by_weight =
+            |a: &(&str, f64), b: &(&str, f64)| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(b.0));
+        if terms > 0 && ranked.len() > terms {
+            ranked.select_nth_unstable_by(terms - 1, by_weight);
+            ranked.truncate(terms);
+        }
+        ranked.sort_by(by_weight);
         let total: f64 = ranked.iter().map(|(_, value)| *value).sum();
         if total > 0.0 {
             for (term, value) in ranked {
@@ -971,8 +1028,22 @@ impl Index {
         query: &[(String, f64)],
         document: &[String],
     ) -> f64 {
+        self.foreign_parts(scorer, query, document)
+            .into_iter()
+            .sum()
+    }
+
+    /// One addend of [`Self::score_foreign_weighted_by`] per query term, in
+    /// order. A card's stem penalty reads these instead of scoring the
+    /// paragraph once per stemmed word.
+    pub(crate) fn foreign_parts(
+        &self,
+        scorer: Scorer,
+        query: &[(String, f64)],
+        document: &[String],
+    ) -> Vec<f64> {
         if document.is_empty() || self.is_empty() {
-            return 0.0;
+            return Vec::new();
         }
         let average = self.average_length();
         let length = document.len() as f64;
@@ -989,24 +1060,37 @@ impl Index {
             .iter()
             .map(|(term, weight)| {
                 let count = f64::from(counts.get(term.as_str()).copied().unwrap_or(0));
-                if count == 0.0 || *weight <= 0.0 {
+                if count == 0.0 || !weight.is_finite() || *weight <= 0.0 {
                     return 0.0;
                 }
                 let saturated = (count * (K1 + 1.0)) / (K1 * norm).mul_add(1.0, count);
-                weight
-                    * match scorer {
-                        Scorer::Bm25 => self.idf(term) * saturated,
-                        Scorer::Bm25Plus => self.idf(term) * (saturated + DELTA),
-                        Scorer::Dirichlet => {
-                            let background = self.background(term);
-                            if background <= 0.0 {
-                                return 0.0;
-                            }
-                            (count / (MU * background)).ln_1p() + (MU / (length + MU)).ln()
+                let raw = match scorer {
+                    Scorer::Bm25 => self.idf(term) * saturated,
+                    Scorer::Bm25Plus => self.idf(term) * (saturated + DELTA),
+                    Scorer::Dirichlet => {
+                        let background = self.background(term);
+                        if background <= 0.0 {
+                            return 0.0;
                         }
+                        (count / (MU * background)).ln_1p() + (MU / (length + MU)).ln()
                     }
+                };
+                let share = weight * raw;
+                if share.is_finite() {
+                    share
+                } else {
+                    0.0
+                }
             })
-            .sum()
+            .collect()
+    }
+
+    /// Shorten the length table without touching postings. Tests use this to
+    /// prove a truncated index does not panic or spin.
+    #[cfg(test)]
+    fn truncate_lengths_for_test(&mut self, n: usize) {
+        self.lengths.truncate(n.min(self.lengths.len()));
+        self.total_length = self.lengths.iter().map(|len| u64::from(*len)).sum();
     }
 }
 
@@ -1381,5 +1465,75 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// A length table shorter than the postings used to panic on the single
+    /// term path and spin on the multi-term path. Both must finish, and every
+    /// ordinal they yield has to still be in the table.
+    #[test]
+    fn a_truncated_length_table_does_not_panic_or_spin() {
+        let docs = [
+            doc("lease token holder"),
+            doc("lease holder"),
+            doc("token holder lease lease"),
+        ];
+        let mut index = Index::build(docs.iter().map(Vec::as_slice));
+        index.truncate_lengths_for_test(1);
+        let queries = [
+            vec![("lease".to_string(), 1.0)],
+            vec![("lease".to_string(), 1.0), ("token".to_string(), 1.0)],
+            vec![("lease".to_string(), f64::NAN), ("token".to_string(), 1.0)],
+        ];
+        for scorer in [Scorer::Bm25, Scorer::Bm25Plus, Scorer::Dirichlet] {
+            for query in &queries {
+                let scored = index.score_weighted_by(scorer, query);
+                assert!(
+                    scored
+                        .iter()
+                        .all(|(ord, score)| *ord < 1 && score.is_finite()),
+                    "{scorer:?} {scored:?}"
+                );
+                let mut top = Vec::new();
+                index.score_top_k_weighted_by(scorer, query, 0.0, |ord, rel| {
+                    top.push((ord, rel));
+                    0.0
+                });
+                assert!(
+                    top.iter().all(|(ord, score)| *ord < 1 && score.is_finite()),
+                    "{scorer:?} {top:?}"
+                );
+            }
+        }
+    }
+
+    /// The feedback model only keeps its top terms. Partitioning must name
+    /// the same terms a full sort would.
+    #[test]
+    fn expansion_keeps_the_heaviest_terms() {
+        let mut tokens = Vec::new();
+        for n in 0..40 {
+            tokens.push(format!("term{n:02}"));
+        }
+        let docs: Vec<Vec<String>> = (0..8)
+            .map(|row| {
+                tokens[row..row + 12]
+                    .iter()
+                    .map(|term| term.repeat(1 + (row % 3)))
+                    .collect()
+            })
+            .collect();
+        let index = Index::build(docs.iter().map(Vec::as_slice));
+        let query = vec!["term00".to_string()];
+        let feedback: Vec<(&[String], f64)> = docs
+            .iter()
+            .enumerate()
+            .map(|(i, doc)| (doc.as_slice(), 1.0 / (i as f64 + 1.0)))
+            .collect();
+        let expanded = index.expand(&query, &feedback, 5, 0.5);
+        assert!(expanded.len() <= 6, "{expanded:?}");
+        assert_eq!(expanded[0].0, "term00");
+        let weights: Vec<f64> = expanded.iter().map(|(_, w)| *w).collect();
+        assert!(weights.windows(2).all(|pair| pair[0] >= pair[1]));
+        assert!(weights.iter().all(|w| w.is_finite() && *w > 0.0));
     }
 }

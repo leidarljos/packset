@@ -7,9 +7,11 @@
 //! again. Reads run before writes. A full queue, or memory pressure, is
 //! answered 503 before the request runs.
 
-use std::io::{self, BufRead, BufReader, Read, Write};
+use std::io::{self, Read, Write};
 use std::net::{TcpListener, TcpStream};
-use std::sync::mpsc::{sync_channel, Receiver, TrySendError};
+use std::os::fd::AsRawFd;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::mpsc::{sync_channel, Receiver, SyncSender, TrySendError};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -28,11 +30,22 @@ pub const ACCEPT_BACKOFF: Duration = Duration::from_millis(50);
 /// How long a connection the queue has no room for may take to send its
 /// request line before it is answered anyway.
 pub const SHED_WAIT: Duration = Duration::from_millis(10);
-/// How long a worker waits for a follow-up request on a keep-alive socket
-/// before closing it and returning to the accept queue.
-const KEEP_ALIVE_IDLE: Duration = Duration::from_millis(50);
-/// Maximum requests served sequentially on one keep-alive connection.
+/// How long an idle keep-alive socket may sit before it is closed.
+///
+/// The wait is on the linger thread, not a worker. A worker that blocked
+/// here would be unavailable for the next query, and a pool that outlives
+/// a few dozen milliseconds would reuse a socket this process had already
+/// closed.
+const DEFAULT_KEEP_ALIVE_IDLE_MS: u64 = 5_000;
+static KEEP_ALIVE_IDLE_MS: AtomicU64 = AtomicU64::new(DEFAULT_KEEP_ALIVE_IDLE_MS);
+/// Idle keep-alive sockets at once. Past this the oldest is closed.
+const LINGER_CAP: usize = 64;
+/// Maximum requests served on one keep-alive connection.
 const MAX_KEEP_ALIVE_REQS: usize = 32;
+
+fn keep_alive_idle() -> Duration {
+    Duration::from_millis(KEEP_ALIVE_IDLE_MS.load(Ordering::Relaxed).max(1))
+}
 
 /// A request method. The surface routes these three; anything else is a
 /// 404.
@@ -155,6 +168,10 @@ impl From<io::Error> for ReadError {
 struct Waiting {
     stream: TcpStream,
     accepted: Instant,
+    /// Bytes already read past the previous request on this socket.
+    pending: Vec<u8>,
+    /// Requests already answered on this socket.
+    served: usize,
 }
 
 /// A request already read, waiting for a dear slot or holding one.
@@ -162,6 +179,27 @@ struct Held {
     stream: TcpStream,
     accepted: Instant,
     request: Request,
+    pending: Vec<u8>,
+}
+
+/// The same connection, after its answer, when the client asked to keep it.
+struct Reused {
+    stream: TcpStream,
+    pending: Vec<u8>,
+}
+
+/// An idle keep-alive socket. It does not occupy a worker.
+struct Parked {
+    stream: TcpStream,
+    pending: Vec<u8>,
+    served: usize,
+    since: Instant,
+}
+
+enum Peek {
+    Ready,
+    Idle,
+    Closed,
 }
 
 /// How many searches or writes may run at once, together.
@@ -302,14 +340,16 @@ where
     let handle = Arc::new(handle);
     let (tx, rx) = sync_channel::<Waiting>(gate.queue.max(1));
     let rx = Arc::new(Mutex::new(rx));
+    let linger = spawn_linger(tx.clone());
     let slots = gate.workers.max(1);
     for n in 0..slots {
         let rx = Arc::clone(&rx);
         let handle = Arc::clone(&handle);
         let gate = gate.clone();
+        let linger = linger.clone();
         let spawned = std::thread::Builder::new()
             .name(format!("packsetd-worker-{n}"))
-            .spawn(move || work(&rx, &gate, handle.as_ref()));
+            .spawn(move || work(&rx, &gate, handle.as_ref(), &linger));
         if let Err(e) = spawned {
             eprintln!("packsetd: cannot start worker {n}: {e}");
         }
@@ -327,6 +367,8 @@ where
                 let waiting = Waiting {
                     stream,
                     accepted: Instant::now(),
+                    pending: Vec::new(),
+                    served: 0,
                 };
                 match tx.try_send(waiting) {
                     Ok(()) => {}
@@ -389,8 +431,10 @@ mod libc_errno {
 /// A cheap request runs on the worker that read it. Anything else runs
 /// only while its class has a slot; otherwise it waits in that class's
 /// queue and this worker goes back for the next connection, so health is
-/// not stuck behind a search. A full queue answers busy.
-fn work<H>(rx: &Mutex<Receiver<Waiting>>, gate: &Gate, handle: &H)
+/// not stuck behind a search. A full queue answers busy. An idle
+/// keep-alive socket is parked on the linger thread, so this worker is
+/// free for the next query.
+fn work<H>(rx: &Mutex<Receiver<Waiting>>, gate: &Gate, handle: &H, linger: &SyncSender<Parked>)
 where
     H: Fn(&Request) -> Response,
 {
@@ -404,77 +448,99 @@ where
         let Ok(waiting) = next else {
             return;
         };
-        let mut stream = waiting.stream;
-        let mut accepted = waiting.accepted;
-        let mut served = 0usize;
-        let mut first = true;
-        loop {
-            if !first {
-                let _ = stream.set_read_timeout(Some(KEEP_ALIVE_IDLE));
-                let mut probe = [0u8; 1];
-                match stream.peek(&mut probe) {
-                    Ok(0) | Err(_) => break,
-                    Ok(_) => {}
+        serve_connection(waiting, gate, handle, linger);
+    }
+}
+
+/// Answer one connection until it closes, is queued, or is parked idle.
+fn serve_connection<H>(waiting: Waiting, gate: &Gate, handle: &H, linger: &SyncSender<Parked>)
+where
+    H: Fn(&Request) -> Response,
+{
+    let mut stream = waiting.stream;
+    let mut pending = waiting.pending;
+    let mut accepted = waiting.accepted;
+    let mut served = waiting.served;
+    loop {
+        if served > 0 && pending.is_empty() {
+            match peek_now(&stream) {
+                Peek::Closed => return,
+                Peek::Ready => {}
+                Peek::Idle => {
+                    let _ = linger.try_send(Parked {
+                        stream,
+                        pending,
+                        served,
+                        since: Instant::now(),
+                    });
+                    return;
                 }
             }
-            first = false;
-            let request = match read_request_with_timeout(&stream, IO_TIMEOUT) {
-                Err(ReadError::Gone) => break,
-                Err(ReadError::Refuse(code, why)) => {
-                    reply(
-                        &stream,
-                        &mut Response::json(code, serde_json::json!({ "error": why }).to_string()),
-                        false,
-                    );
-                    break;
-                }
-                Ok(request) => request,
-            };
-            served += 1;
-            let allow_keep_alive = request.keep_alive
-                && matches!(request.method, Method::Get)
-                && served < MAX_KEEP_ALIVE_REQS;
-            if is_cheap(&request.method, &request.target) {
-                let (_, kept) = reply_ran(&stream, accepted, &request, handle, allow_keep_alive);
-                if kept {
-                    accepted = Instant::now();
-                    continue;
-                }
-                break;
+        }
+        let request = match read_request_with_timeout(&stream, &mut pending, IO_TIMEOUT) {
+            Err(ReadError::Gone) => return,
+            Err(ReadError::Refuse(code, why)) => {
+                reply(
+                    &stream,
+                    &mut Response::json(code, serde_json::json!({ "error": why }).to_string()),
+                    false,
+                );
+                return;
             }
-            let held = Held {
-                stream,
+            Ok(request) => request,
+        };
+        served = served.saturating_add(1);
+        let allow_keep_alive = request.keep_alive
+            && matches!(request.method, Method::Get)
+            && served < MAX_KEEP_ALIVE_REQS;
+        if is_cheap(&request.method, &request.target) {
+            let (_, kept) = reply_ran(
+                &stream,
                 accepted,
-                request,
-            };
-            match gate.arrive(held) {
-                Decision::Run {
-                    class,
-                    body,
-                    pressure_append,
-                } => {
-                    if let Some(reusable) =
-                        run_admitted(class, body, pressure_append, gate, handle, allow_keep_alive)
-                    {
-                        stream = reusable;
-                        accepted = Instant::now();
-                        continue;
-                    }
-                    break;
-                }
-                Decision::Queued => break,
-                Decision::Shed {
-                    body,
-                    retry_after,
-                    reason,
-                } => {
-                    refuse(&body.stream, retry_after, reason);
-                    break;
-                }
-                Decision::Expired(body) => {
-                    reply_expired(&body.stream);
-                    break;
-                }
+                &request,
+                handle,
+                allow_keep_alive,
+                !pending.is_empty(),
+            );
+            if kept {
+                accepted = Instant::now();
+                continue;
+            }
+            return;
+        }
+        let held = Held {
+            stream,
+            accepted,
+            request,
+            pending,
+        };
+        match gate.arrive(held) {
+            Decision::Run {
+                class,
+                body,
+                pressure_append,
+            } => {
+                let Some(reused) =
+                    run_admitted(class, body, pressure_append, gate, handle, allow_keep_alive)
+                else {
+                    return;
+                };
+                stream = reused.stream;
+                pending = reused.pending;
+                accepted = Instant::now();
+            }
+            Decision::Queued => return,
+            Decision::Shed {
+                body,
+                retry_after,
+                reason,
+            } => {
+                refuse(&body.stream, retry_after, reason);
+                return;
+            }
+            Decision::Expired(body) => {
+                reply_expired(&body.stream);
+                return;
             }
         }
     }
@@ -490,7 +556,7 @@ fn run_admitted<H>(
     gate: &Gate,
     handle: &H,
     mut allow_keep_alive: bool,
-) -> Option<TcpStream>
+) -> Option<Reused>
 where
     H: Fn(&Request) -> Response,
 {
@@ -499,7 +565,10 @@ where
         let (sample, kept) = dispatch(&held, handle, allow_keep_alive);
         drop(_pressure);
         gate.finish(class, sample);
-        let stream_back = kept.then_some(held.stream);
+        let reused = kept.then(|| Reused {
+            stream: held.stream,
+            pending: held.pending,
+        });
         loop {
             match gate.take() {
                 Next::Run {
@@ -507,8 +576,8 @@ where
                     body,
                     pressure_append: append,
                 } => {
-                    if let Some(s) = stream_back {
-                        let _ = s.shutdown(std::net::Shutdown::Write);
+                    if let Some(reused) = reused {
+                        let _ = reused.stream.shutdown(std::net::Shutdown::Write);
                     }
                     class = next;
                     held = body;
@@ -517,7 +586,7 @@ where
                     break;
                 }
                 Next::Expired(body) => reply_expired(&body.stream),
-                Next::Idle => return stream_back,
+                Next::Idle => return reused,
             }
         }
     }
@@ -540,6 +609,7 @@ where
         &held.request,
         handle,
         allow_keep_alive,
+        !held.pending.is_empty(),
     );
     if ran {
         (Some(started.elapsed()), kept)
@@ -556,6 +626,7 @@ fn reply_ran<H>(
     request: &Request,
     handle: &H,
     allow_keep_alive: bool,
+    buffered: bool,
 ) -> (bool, bool)
 where
     H: Fn(&Request) -> Response,
@@ -564,8 +635,8 @@ where
     let _ = stream.set_nodelay(true);
     // A client that timed out and closed while its request waited already
     // has its error, so the request is not run: a write it gave up on is
-    // not applied.
-    if abandoned(stream) {
+    // not applied. Bytes already buffered are the next request, not a close.
+    if !buffered && abandoned(stream) {
         return (false, false);
     }
     let mut response = run(request, accepted, handle);
@@ -621,20 +692,121 @@ where
     }
 }
 
-/// Whether the client closed its end after sending: a read that finds the
-/// end of the stream rather than nothing yet.
+/// Whether the client closed its end after sending. A peek, so a byte of
+/// the next request is left for the reader.
 fn abandoned(stream: &TcpStream) -> bool {
+    matches!(peek_now(stream), Peek::Closed)
+}
+
+/// One byte of what's next, without taking it.
+fn peek_now(stream: &TcpStream) -> Peek {
     if stream.set_nonblocking(true).is_err() {
-        return false;
+        return Peek::Idle;
     }
     let mut byte = [0u8; 1];
-    let gone = match (&*stream).read(&mut byte) {
-        Ok(0) => true,
-        Ok(_) => false,
-        Err(e) => e.kind() != io::ErrorKind::WouldBlock && e.kind() != io::ErrorKind::Interrupted,
-    };
+    let result = stream.peek(&mut byte);
     let _ = stream.set_nonblocking(false);
-    gone
+    match result {
+        Ok(0) => Peek::Closed,
+        Ok(_) => Peek::Ready,
+        Err(err)
+            if err.kind() == io::ErrorKind::WouldBlock
+                || err.kind() == io::ErrorKind::TimedOut
+                || err.kind() == io::ErrorKind::Interrupted =>
+        {
+            Peek::Idle
+        }
+        Err(_) => Peek::Closed,
+    }
+}
+
+/// Park idle keep-alive sockets until they are readable or the idle time
+/// passes, then hand a readable one back to a worker.
+fn spawn_linger(tx: SyncSender<Waiting>) -> SyncSender<Parked> {
+    let (park_tx, park_rx) = sync_channel(LINGER_CAP);
+    if std::thread::Builder::new()
+        .name("packsetd-linger".to_string())
+        .spawn(move || linger_loop(park_rx, tx))
+        .is_err()
+    {
+        eprintln!("packsetd: cannot start the keep-alive thread");
+    }
+    park_tx
+}
+
+fn linger_loop(rx: Receiver<Parked>, tx: SyncSender<Waiting>) {
+    let mut slots: Vec<Parked> = Vec::new();
+    loop {
+        if !recv_parked(&rx, &mut slots) {
+            return;
+        }
+        while slots.len() > LINGER_CAP {
+            slots.remove(0);
+        }
+        let ready = poll_ready(&slots);
+        let now = Instant::now();
+        let idle = keep_alive_idle();
+        let mut index = 0;
+        while index < slots.len() {
+            let expired = now.saturating_duration_since(slots[index].since) >= idle;
+            if ready[index] {
+                enqueue_or_shed(slots.swap_remove(index), &tx);
+            } else if expired {
+                slots.swap_remove(index);
+            } else {
+                index += 1;
+            }
+        }
+    }
+}
+
+/// `false` when the park channel has closed and nothing is left to watch.
+fn recv_parked(rx: &Receiver<Parked>, slots: &mut Vec<Parked>) -> bool {
+    if slots.is_empty() {
+        match rx.recv() {
+            Ok(parked) => slots.push(parked),
+            Err(_) => return false,
+        }
+    }
+    while let Ok(parked) = rx.try_recv() {
+        slots.push(parked);
+    }
+    true
+}
+
+fn poll_ready(slots: &[Parked]) -> Vec<bool> {
+    if slots.is_empty() {
+        return Vec::new();
+    }
+    let mut fds: Vec<libc::pollfd> = slots
+        .iter()
+        .map(|slot| libc::pollfd {
+            fd: slot.stream.as_raw_fd(),
+            events: libc::POLLIN,
+            revents: 0,
+        })
+        .collect();
+    let rc = unsafe { libc::poll(fds.as_mut_ptr(), fds.len() as libc::nfds_t, 200) };
+    if rc <= 0 {
+        return vec![false; slots.len()];
+    }
+    fds.iter()
+        .map(|fd| fd.revents & (libc::POLLIN | libc::POLLHUP | libc::POLLERR | libc::POLLNVAL) != 0)
+        .collect()
+}
+
+fn enqueue_or_shed(parked: Parked, tx: &SyncSender<Waiting>) {
+    let waiting = Waiting {
+        stream: parked.stream,
+        accepted: Instant::now(),
+        pending: parked.pending,
+        served: parked.served,
+    };
+    if let Err(TrySendError::Full(waiting) | TrySendError::Disconnected(waiting)) =
+        tx.try_send(waiting)
+    {
+        shed(&waiting.stream);
+    }
 }
 
 /// Answer a connection the queue has no room for, from the accept loop: a
@@ -895,21 +1067,24 @@ fn query_deadline(target: &str) -> Option<u64> {
 }
 
 /// The request line, the headers this server reads, and the body, all
-/// within `wait`.
-fn read_request_with_timeout(stream: &TcpStream, wait: Duration) -> Result<Request, ReadError> {
-    let mut reader = BufReader::new(Deadline::after(stream, wait));
+/// within `wait`. Bytes past this request stay in `pending` for the next
+/// one, so a pipelined request is not discarded with the reader.
+fn read_request_with_timeout(
+    stream: &TcpStream,
+    pending: &mut Vec<u8>,
+    wait: Duration,
+) -> Result<Request, ReadError> {
+    let until = Instant::now() + wait;
     let mut head_len = 0usize;
-    let mut line = String::new();
     // A blank line before the request line is allowed, and skipped.
     let request_line = loop {
-        line.clear();
-        let n = read_line(&mut reader, &mut line, &mut head_len)?;
-        if n == 0 {
+        let raw = read_line_bytes(stream, pending, &mut head_len, until)?;
+        if raw.is_empty() {
             return Err(ReadError::Gone);
         }
-        let trimmed = line.trim_end_matches(['\r', '\n']);
+        let trimmed = line_text(&raw);
         if !trimmed.is_empty() {
-            break trimmed.to_string();
+            break trimmed;
         }
     };
     let mut parts = request_line.split(' ');
@@ -926,149 +1101,215 @@ fn read_request_with_timeout(stream: &TcpStream, wait: Duration) -> Result<Reque
             "a request line is METHOD TARGET HTTP/1.1",
         ));
     }
-    let mut length: Option<usize> = None;
-    let mut chunked = false;
-    let mut expect_continue = false;
-    let mut authorization = None;
-    let mut content_type = None;
-    let mut accept = None;
-    let mut deadline_ms = None;
-    let mut keep_alive = false;
+    let mut headers = HeaderState::default();
     loop {
-        line.clear();
-        let n = read_line(&mut reader, &mut line, &mut head_len)?;
-        if n == 0 {
+        let raw = read_line_bytes(stream, pending, &mut head_len, until)?;
+        if raw.is_empty() {
             return Err(ReadError::Gone);
         }
-        let header = line.trim_end_matches(['\r', '\n']);
+        let header = line_text(&raw);
         if header.is_empty() {
             break;
         }
-        let Some((name, value)) = header.split_once(':') else {
-            return Err(ReadError::Refuse(400, "a header line is NAME: VALUE"));
-        };
-        let value = value.trim();
-        if name.eq_ignore_ascii_case("content-length") {
-            let parsed: usize = value
-                .parse()
-                .map_err(|_| ReadError::Refuse(400, "Content-Length is not a number"))?;
-            if length.is_some_and(|seen| seen != parsed) {
-                return Err(ReadError::Refuse(
-                    400,
-                    "two Content-Length headers disagree",
-                ));
-            }
-            length = Some(parsed);
-        } else if name.eq_ignore_ascii_case("transfer-encoding") {
-            chunked = value
-                .split(',')
-                .any(|coding| coding.trim().eq_ignore_ascii_case("chunked"));
-            if !chunked {
-                return Err(ReadError::Refuse(
-                    501,
-                    "only the chunked transfer coding is read",
-                ));
-            }
-        } else if name.eq_ignore_ascii_case("expect") && value.eq_ignore_ascii_case("100-continue")
-        {
-            expect_continue = true;
-        } else if name.eq_ignore_ascii_case("authorization") {
-            authorization = Some(value.to_string());
-        } else if name.eq_ignore_ascii_case("content-type") {
-            content_type = Some(value.to_string());
-        } else if name.eq_ignore_ascii_case("accept") {
-            accept = Some(value.to_string());
-        } else if name.eq_ignore_ascii_case("x-packset-deadline") && deadline_ms.is_none() {
-            deadline_ms = value.parse().ok();
-        } else if name.eq_ignore_ascii_case("connection") {
-            let mut wants_keep = false;
-            let mut wants_close = false;
-            for token in value.split(',') {
-                let t = token.trim();
-                if t.eq_ignore_ascii_case("keep-alive") {
-                    wants_keep = true;
-                } else if t.eq_ignore_ascii_case("close") {
-                    wants_close = true;
-                }
-            }
-            keep_alive = wants_keep && !wants_close;
-        }
+        note_header(&header, &mut headers)?;
     }
-    if deadline_ms.is_none() {
-        deadline_ms = query_deadline(target);
+    if headers.deadline_ms.is_none() {
+        headers.deadline_ms = query_deadline(target);
     }
-    let wants_body = chunked || length.is_some_and(|n| n > 0);
-    if length.is_some_and(|n| n > MAX_BODY) {
+    if headers.chunked && headers.length.is_some() {
+        return Err(ReadError::Refuse(
+            400,
+            "Content-Length and Transfer-Encoding together are refused",
+        ));
+    }
+    let wants_body = headers.chunked || headers.length.is_some_and(|n| n > 0);
+    if headers.length.is_some_and(|n| n > MAX_BODY) {
         return Err(ReadError::Refuse(
             413,
             "the body is larger than packsetd reads",
         ));
     }
-    if expect_continue && wants_body {
+    if headers.expect_continue && wants_body {
         let mut out = stream;
         out.write_all(b"HTTP/1.1 100 Continue\r\n\r\n")?;
         out.flush()?;
     }
-    let body = if chunked {
-        read_chunked(&mut reader)?
+    let body = if headers.chunked {
+        read_chunked(stream, pending, until)?
     } else {
-        let n = length.unwrap_or(0);
-        let mut body = vec![0u8; n];
-        reader.read_exact(&mut body)?;
-        body
+        read_exact_pending(stream, pending, headers.length.unwrap_or(0), until)?
     };
     Ok(Request {
         method: Method::parse(method),
         target: target.to_string(),
-        authorization,
-        content_type,
-        accept,
-        deadline_ms,
-        keep_alive,
+        authorization: headers.authorization,
+        content_type: headers.content_type,
+        accept: headers.accept,
+        deadline_ms: headers.deadline_ms,
+        keep_alive: headers.keep_alive,
         body,
     })
 }
 
-/// One line of the head, refused once the head passes [`MAX_HEAD`].
-fn read_line(
-    reader: &mut BufReader<Deadline<'_>>,
-    line: &mut String,
-    head_len: &mut usize,
-) -> Result<usize, ReadError> {
-    let mut raw = Vec::new();
-    let n = reader
-        .by_ref()
-        .take((MAX_HEAD - *head_len + 1) as u64)
-        .read_until(b'\n', &mut raw)?;
-    *head_len += n;
-    if *head_len > MAX_HEAD {
-        return Err(ReadError::Refuse(
-            431,
-            "the request head is larger than packsetd reads",
-        ));
+#[derive(Default)]
+struct HeaderState {
+    length: Option<usize>,
+    chunked: bool,
+    expect_continue: bool,
+    authorization: Option<String>,
+    content_type: Option<String>,
+    accept: Option<String>,
+    deadline_ms: Option<u64>,
+    keep_alive: bool,
+}
+
+fn note_header(header: &str, state: &mut HeaderState) -> Result<(), ReadError> {
+    let Some((name, value)) = header.split_once(':') else {
+        return Err(ReadError::Refuse(400, "a header line is NAME: VALUE"));
+    };
+    let value = value.trim();
+    if name.eq_ignore_ascii_case("content-length") {
+        let parsed: usize = value
+            .parse()
+            .map_err(|_| ReadError::Refuse(400, "Content-Length is not a number"))?;
+        if state.length.is_some_and(|seen| seen != parsed) {
+            return Err(ReadError::Refuse(
+                400,
+                "two Content-Length headers disagree",
+            ));
+        }
+        state.length = Some(parsed);
+    } else if name.eq_ignore_ascii_case("transfer-encoding") {
+        state.chunked = value
+            .split(',')
+            .any(|coding| coding.trim().eq_ignore_ascii_case("chunked"));
+        if !state.chunked {
+            return Err(ReadError::Refuse(
+                501,
+                "only the chunked transfer coding is read",
+            ));
+        }
+    } else if name.eq_ignore_ascii_case("expect") && value.eq_ignore_ascii_case("100-continue") {
+        state.expect_continue = true;
+    } else if name.eq_ignore_ascii_case("authorization") {
+        state.authorization = Some(value.to_string());
+    } else if name.eq_ignore_ascii_case("content-type") {
+        state.content_type = Some(value.to_string());
+    } else if name.eq_ignore_ascii_case("accept") {
+        state.accept = Some(value.to_string());
+    } else if name.eq_ignore_ascii_case("x-packset-deadline") && state.deadline_ms.is_none() {
+        state.deadline_ms = value.parse().ok();
+    } else if name.eq_ignore_ascii_case("connection") {
+        state.keep_alive = connection_keep_alive(value);
     }
-    line.push_str(&String::from_utf8_lossy(&raw));
-    Ok(n)
+    Ok(())
+}
+
+fn connection_keep_alive(value: &str) -> bool {
+    let mut wants_keep = false;
+    let mut wants_close = false;
+    for token in value.split(',') {
+        let token = token.trim();
+        if token.eq_ignore_ascii_case("keep-alive") {
+            wants_keep = true;
+        } else if token.eq_ignore_ascii_case("close") {
+            wants_close = true;
+        }
+    }
+    wants_keep && !wants_close
+}
+
+fn line_text(raw: &[u8]) -> String {
+    String::from_utf8_lossy(raw)
+        .trim_end_matches(['\r', '\n'])
+        .to_string()
+}
+
+/// One line, refused once the head passes [`MAX_HEAD`]. Empty is EOF.
+fn read_line_bytes(
+    stream: &TcpStream,
+    pending: &mut Vec<u8>,
+    head_len: &mut usize,
+    until: Instant,
+) -> Result<Vec<u8>, ReadError> {
+    loop {
+        if let Some(pos) = pending.iter().position(|byte| *byte == b'\n') {
+            let line: Vec<u8> = pending.drain(..=pos).collect();
+            *head_len = head_len.saturating_add(line.len());
+            if *head_len > MAX_HEAD {
+                return Err(ReadError::Refuse(
+                    431,
+                    "the request head is larger than packsetd reads",
+                ));
+            }
+            return Ok(line);
+        }
+        if head_len.saturating_add(pending.len()) > MAX_HEAD {
+            return Err(ReadError::Refuse(
+                431,
+                "the request head is larger than packsetd reads",
+            ));
+        }
+        let mut buf = [0u8; 1024];
+        match read_deadline(stream, &mut buf, until) {
+            Ok(0) => return Ok(Vec::new()),
+            Ok(n) => pending.extend_from_slice(&buf[..n]),
+            Err(_) => return Err(ReadError::Gone),
+        }
+    }
+}
+
+fn read_exact_pending(
+    stream: &TcpStream,
+    pending: &mut Vec<u8>,
+    n: usize,
+    until: Instant,
+) -> Result<Vec<u8>, ReadError> {
+    while pending.len() < n {
+        let mut buf = [0u8; 8192];
+        let want = (n - pending.len()).min(buf.len());
+        match read_deadline(stream, &mut buf[..want], until) {
+            Ok(0) => return Err(ReadError::Gone),
+            Ok(got) => pending.extend_from_slice(&buf[..got]),
+            Err(_) => return Err(ReadError::Gone),
+        }
+    }
+    Ok(pending.drain(..n).collect())
+}
+
+fn read_deadline(stream: &TcpStream, buf: &mut [u8], until: Instant) -> io::Result<usize> {
+    let left = until.saturating_duration_since(Instant::now());
+    if left.is_zero() {
+        return Err(io::ErrorKind::TimedOut.into());
+    }
+    stream.set_read_timeout(Some(left))?;
+    loop {
+        match (&*stream).read(buf) {
+            Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
+            other => return other,
+        }
+    }
 }
 
 /// A chunked body: hex sizes, each chunk, a zero size, then trailers.
-fn read_chunked(reader: &mut BufReader<Deadline<'_>>) -> Result<Vec<u8>, ReadError> {
+fn read_chunked(
+    stream: &TcpStream,
+    pending: &mut Vec<u8>,
+    until: Instant,
+) -> Result<Vec<u8>, ReadError> {
     let mut body = Vec::new();
-    let mut head_len = 0usize;
     loop {
-        let mut size_line = String::new();
-        if read_line(reader, &mut size_line, &mut head_len)? == 0 {
+        let mut head_len = 0usize;
+        let raw = read_line_bytes(stream, pending, &mut head_len, until)?;
+        if raw.is_empty() {
             return Err(ReadError::Gone);
         }
-        let size_hex = size_line
-            .trim_end_matches(['\r', '\n'])
-            .split(';')
-            .next()
-            .unwrap_or("")
-            .trim();
+        let size_hex = line_text(&raw);
+        let size_hex = size_hex.split(';').next().unwrap_or("").trim();
         let size = usize::from_str_radix(size_hex, 16)
             .map_err(|_| ReadError::Refuse(400, "a chunk size is not hex"))?;
         if size == 0 {
+            drain_trailers(stream, pending, until)?;
             break;
         }
         if body.len().saturating_add(size) > MAX_BODY {
@@ -1077,22 +1318,24 @@ fn read_chunked(reader: &mut BufReader<Deadline<'_>>) -> Result<Vec<u8>, ReadErr
                 "the body is larger than packsetd reads",
             ));
         }
-        let start = body.len();
-        body.resize(start + size, 0);
-        reader.read_exact(&mut body[start..])?;
-        let mut crlf = [0u8; 2];
-        reader.read_exact(&mut crlf)?;
-        head_len = 0;
-    }
-    loop {
-        let mut trailer = String::new();
-        if read_line(reader, &mut trailer, &mut head_len)? == 0
-            || trailer.trim_end_matches(['\r', '\n']).is_empty()
-        {
-            break;
-        }
+        body.extend(read_exact_pending(stream, pending, size, until)?);
+        let _crlf = read_exact_pending(stream, pending, 2, until)?;
     }
     Ok(body)
+}
+
+fn drain_trailers(
+    stream: &TcpStream,
+    pending: &mut Vec<u8>,
+    until: Instant,
+) -> Result<(), ReadError> {
+    let mut head_len = 0usize;
+    loop {
+        let raw = read_line_bytes(stream, pending, &mut head_len, until)?;
+        if raw.is_empty() || line_text(&raw).is_empty() {
+            return Ok(());
+        }
+    }
 }
 
 #[cfg(test)]
@@ -1119,6 +1362,140 @@ mod tests {
         let mut out = String::new();
         let _ = s.read_to_string(&mut out);
         out
+    }
+
+    /// Read one answer, leaving a keep-alive socket open.
+    fn read_one(stream: &mut TcpStream) -> String {
+        stream
+            .set_read_timeout(Some(Duration::from_secs(2)))
+            .unwrap();
+        let mut buf = Vec::new();
+        let mut tmp = [0u8; 1024];
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while Instant::now() < deadline {
+            match stream.read(&mut tmp) {
+                Ok(0) => break,
+                Ok(n) => {
+                    buf.extend_from_slice(&tmp[..n]);
+                    if http_messages(&buf) >= 1 {
+                        break;
+                    }
+                }
+                Err(err)
+                    if err.kind() == io::ErrorKind::WouldBlock
+                        || err.kind() == io::ErrorKind::TimedOut =>
+                {
+                    if http_messages(&buf) >= 1 {
+                        break;
+                    }
+                }
+                Err(_) => break,
+            }
+        }
+        String::from_utf8_lossy(&buf).into_owned()
+    }
+
+    fn http_messages(buf: &[u8]) -> usize {
+        let mut rest = buf;
+        let mut count = 0usize;
+        while let Some(split) = rest.windows(4).position(|w| w == b"\r\n\r\n") {
+            let head = String::from_utf8_lossy(&rest[..split]).to_ascii_lowercase();
+            let Some(len) = head
+                .lines()
+                .find_map(|line| line.trim().strip_prefix("content-length:"))
+                .and_then(|value| value.trim().parse::<usize>().ok())
+            else {
+                break;
+            };
+            let body = &rest[split + 4..];
+            if body.len() < len {
+                break;
+            }
+            rest = &body[len..];
+            count += 1;
+        }
+        count
+    }
+
+    struct Idle(u64);
+
+    impl Drop for Idle {
+        fn drop(&mut self) {
+            KEEP_ALIVE_IDLE_MS.store(self.0, Ordering::Relaxed);
+        }
+    }
+
+    #[test]
+    fn a_kept_socket_does_not_pin_the_only_worker() {
+        let _idle = Idle(KEEP_ALIVE_IDLE_MS.swap(5_000, Ordering::Relaxed));
+        let (tx, rx) = std::sync::mpsc::channel();
+        let port = start(1, 8, move |request: &Request| {
+            if request.target.contains("second") {
+                let _ = tx.send(());
+            }
+            Response::text(200, "ok")
+        });
+        let mut first = TcpStream::connect(("127.0.0.1", port)).unwrap();
+        first
+            .write_all(b"GET /health HTTP/1.1\r\nConnection: keep-alive\r\n\r\n")
+            .unwrap();
+        let head = read_one(&mut first);
+        assert!(head.contains("200"), "{head}");
+        let second = std::thread::spawn(move || {
+            exchange(port, b"GET /second HTTP/1.1\r\nConnection: close\r\n\r\n")
+        });
+        rx.recv_timeout(Duration::from_millis(500))
+            .expect("the only worker stayed on the idle keep-alive");
+        let out = second.join().unwrap();
+        assert!(out.starts_with("HTTP/1.1 200"), "{out}");
+    }
+
+    #[test]
+    fn a_pipelined_pair_is_both_answered() {
+        let port = start(1, 8, |request: &Request| {
+            Response::text(200, &request.target)
+        });
+        let mut stream = TcpStream::connect(("127.0.0.1", port)).unwrap();
+        stream
+            .write_all(
+                b"GET /one HTTP/1.1\r\nConnection: keep-alive\r\n\r\n\
+                  GET /two HTTP/1.1\r\nConnection: close\r\n\r\n",
+            )
+            .unwrap();
+        stream
+            .set_read_timeout(Some(Duration::from_secs(2)))
+            .unwrap();
+        let mut buf = Vec::new();
+        let mut tmp = [0u8; 1024];
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while Instant::now() < deadline && http_messages(&buf) < 2 {
+            match stream.read(&mut tmp) {
+                Ok(0) => break,
+                Ok(n) => buf.extend_from_slice(&tmp[..n]),
+                Err(err)
+                    if err.kind() == io::ErrorKind::WouldBlock
+                        || err.kind() == io::ErrorKind::TimedOut => {}
+                Err(_) => break,
+            }
+        }
+        let text = String::from_utf8_lossy(&buf);
+        assert!(
+            http_messages(&buf) >= 2,
+            "the second request was dropped: {text}"
+        );
+        assert!(text.contains("/one"), "{text}");
+        assert!(text.contains("/two"), "{text}");
+    }
+
+    #[test]
+    fn content_length_and_chunked_together_are_refused() {
+        let port = start(1, 4, echo);
+        let out = exchange(
+            port,
+            b"POST / HTTP/1.1\r\nContent-Length: 1\r\nTransfer-Encoding: chunked\r\n\r\n1\r\nZ\r\n0\r\n\r\n",
+        );
+        assert!(out.starts_with("HTTP/1.1 400 "), "{out}");
+        assert!(out.contains("Transfer-Encoding"), "{out}");
     }
 
     fn echo(request: &Request) -> Response {

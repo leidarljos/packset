@@ -151,33 +151,16 @@ enum Refused {
 }
 
 /// Send `req`, with `body` when there is one, inside `budget`. A 429 or a
-/// 503 is asked again for every wait that fits in the budget. A refused
-/// loopback connection is asked again only when this call started the local
-/// writer. Any other refusal is one sentence at once, and a refusal from a
-/// host other than loopback is asked again for every wait that fits. A 503
-/// or 429 that carries `Retry-After` waits at least that long. The waits
-/// that are charged are what the budget spends. A slow round trip does not
-/// drop an ask. The writer answers 503 before any of the request runs, so a
-/// write sent again is not stored twice. Each ask carries
-/// `X-Packset-Deadline` at the end of this budget.
-fn send(
-    req: ureq::Request,
-    body: Option<&serde_json::Value>,
-    budget: Duration,
-) -> Result<ureq::Response, Attempt> {
-    dispatch_with_accept(req, body, budget, Refused::Retry, false)
-}
-
-/// Send an API request negotiating Cap'n Proto on both request and response,
-/// transparently falling back to JSON request bodies against older writers.
-fn send_api(
-    req: ureq::Request,
-    body: Option<&serde_json::Value>,
-    budget: Duration,
-) -> Result<ureq::Response, Attempt> {
-    dispatch_with_accept(req, body, budget, Refused::Retry, true)
-}
-
+/// 503 is asked again for every wait that fits in the budget. When `refused`
+/// is [`Refused::Retry`], a refused loopback connection is asked again only
+/// when this call started the local writer, and a refusal from any other
+/// host is asked again for every wait that fits. [`Refused::Once`] answers
+/// a refusal at once and does not start a writer. A 503 or 429 that carries
+/// `Retry-After` waits at least that long. The waits that are charged are
+/// what the budget spends. A slow round trip does not drop an ask. The
+/// writer answers 503 before any of the request runs, so a write sent again
+/// is not stored twice. Each ask carries `X-Packset-Deadline` at the end of
+/// this budget.
 fn dispatch(
     req: ureq::Request,
     body: Option<&serde_json::Value>,
@@ -288,6 +271,18 @@ fn dispatch_with_accept(
                     && waited < budget =>
             {
                 use_capnp_body = false;
+            }
+            // A keep-alive socket the writer already closed, or a reset
+            // before any status line, fails the first read. The pool drops
+            // that socket. One more ask opens a new one. A second death is
+            // the answer. Writes are not asked again: the first may have
+            // been stored.
+            Err(err)
+                if pooled_socket_died(&err)
+                    && asked == 1
+                    && base_req.method().eq_ignore_ascii_case("GET") =>
+            {
+                continue;
             }
             Err(err) if connect_refused(&err) => {
                 if matches!(refused, Refused::Once) {
@@ -401,6 +396,52 @@ fn not_running(url: &str) -> String {
         }
         None => format!("writer at {url} is not running; packset ensure starts it"),
     }
+}
+
+/// Whether `err` is a dead socket rather than a refusal or a timeout.
+///
+/// A pooled keep-alive connection is this error the first time it is used
+/// after the writer closed it. A timeout still means the writer is slow,
+/// and a refusal means nothing is listening. Those two are not asked again
+/// here.
+fn pooled_socket_died(err: &ureq::Error) -> bool {
+    if connect_refused(err) {
+        return false;
+    }
+    match io_kind(err) {
+        Some(std::io::ErrorKind::TimedOut | std::io::ErrorKind::WouldBlock) => return false,
+        Some(
+            std::io::ErrorKind::ConnectionReset
+            | std::io::ErrorKind::ConnectionAborted
+            | std::io::ErrorKind::BrokenPipe
+            | std::io::ErrorKind::UnexpectedEof,
+        ) => return true,
+        _ => {}
+    }
+    let lower = err.to_string().to_ascii_lowercase();
+    if lower.contains("timed out") || lower.contains("timeout") {
+        return false;
+    }
+    lower.contains("connection reset")
+        || lower.contains("broken pipe")
+        || lower.contains("unexpected eof")
+        || lower.contains("connection closed")
+        || lower.contains("early eof")
+        || lower.contains("connection aborted")
+}
+
+fn io_kind(err: &ureq::Error) -> Option<std::io::ErrorKind> {
+    let ureq::Error::Transport(transport) = err else {
+        return None;
+    };
+    let mut source = StdError::source(transport);
+    while let Some(err) = source {
+        if let Some(io) = err.downcast_ref::<std::io::Error>() {
+            return Some(io.kind());
+        }
+        source = StdError::source(err);
+    }
+    None
 }
 
 /// Whether `err` is a TCP refusal. A reset or a timeout is a different failure.
@@ -787,6 +828,10 @@ pub struct PacksetClient {
     /// A workspace pinned by the caller; `None` reads the environment and
     /// the working directory.
     workspace: Option<String>,
+    /// When set, a refused loopback connection may start the local writer
+    /// and is retried inside the budget. A read-only caller turns it off:
+    /// a down writer is the answer, not a process to spawn.
+    autostart: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -883,7 +928,45 @@ impl PacksetClient {
         Self {
             base,
             workspace: None,
+            autostart: true,
         }
+    }
+
+    /// Do not start a local writer, and do not retry a refused connection.
+    ///
+    /// The default client may spawn `packsetd` when `PACKSET_HOME` names a
+    /// home. A surface that only reads must not: two tools calling at once
+    /// would each try, and a down writer would look like a slow one.
+    #[must_use]
+    pub fn without_autostart(mut self) -> Self {
+        self.autostart = false;
+        self
+    }
+
+    fn refusal(&self) -> Refused {
+        if self.autostart {
+            Refused::Retry
+        } else {
+            Refused::Once
+        }
+    }
+
+    fn exchange(
+        &self,
+        req: ureq::Request,
+        body: Option<&serde_json::Value>,
+        budget: Duration,
+    ) -> Result<ureq::Response, Attempt> {
+        dispatch(req, body, budget, self.refusal())
+    }
+
+    fn exchange_api(
+        &self,
+        req: ureq::Request,
+        body: Option<&serde_json::Value>,
+        budget: Duration,
+    ) -> Result<ureq::Response, Attempt> {
+        dispatch_api(req, body, budget, self.refusal())
     }
 
     /// Pin the workspace this client speaks for, ahead of `PACKSET_WORKSPACE`
@@ -940,13 +1023,14 @@ impl PacksetClient {
     pub fn workspace_for_cwd(&self, cwd: &std::path::Path) -> String {
         let abs = cwd.canonicalize().unwrap_or_else(|_| cwd.to_path_buf());
         let url = format!("{}/v1/identity", self.base);
-        let val = send_api(
-            authorize(http_agent().get(&url)).query("cwd", abs.to_string_lossy().as_ref()),
-            None,
-            timeout(),
-        )
-        .ok()
-        .and_then(|r| decode_response_value(r).ok());
+        let val = self
+            .exchange_api(
+                authorize(http_agent().get(&url)).query("cwd", abs.to_string_lossy().as_ref()),
+                None,
+                timeout(),
+            )
+            .ok()
+            .and_then(|r| decode_response_value(r).ok());
         if let Some(val) = val {
             if let Some(ws) = val.get("workspace").and_then(|v| v.as_str()) {
                 if !ws.is_empty() {
@@ -959,7 +1043,8 @@ impl PacksetClient {
 
     pub fn health(&self) -> Result<String, Error> {
         let url = format!("{}/health", self.base);
-        let body = send(authorize(http_agent().get(&url)), None, timeout())
+        let body = self
+            .exchange(authorize(http_agent().get(&url)), None, timeout())
             .map_err(|e| into_error(&url, e))?
             .into_string()?;
         Ok(body)
@@ -972,11 +1057,26 @@ impl PacksetClient {
     ///
     /// The request's, including a writer that is not listening.
     pub fn health_once(&self) -> Result<String, Error> {
+        self.health_once_within(timeout())
+    }
+
+    /// [`Self::health_once`] with the caller's budget.
+    ///
+    /// `packset ensure` waits a few seconds for a writer that has bound its
+    /// port and not yet answered. The process-wide timeout is thirty
+    /// seconds, and a probe that uses it holds the startup past its budget
+    /// whenever the accept succeeds and the response does not come.
+    ///
+    /// # Errors
+    ///
+    /// The request's, including a writer that is not listening and one that
+    /// does not answer inside `budget`.
+    pub fn health_once_within(&self, budget: Duration) -> Result<String, Error> {
         let url = format!("{}/health", self.base);
         let body = dispatch(
             authorize(http_agent().get(&url)),
             None,
-            timeout(),
+            budget.max(Duration::from_millis(1)),
             Refused::Once,
         )
         .map_err(|e| into_error(&url, e))?
@@ -992,7 +1092,8 @@ impl PacksetClient {
     /// The request's, or a body that is not JSON.
     pub fn stats(&self) -> Result<serde_json::Value, Error> {
         let url = format!("{}/stats", self.base);
-        let body: serde_json::Value = send(authorize(http_agent().get(&url)), None, timeout())
+        let body: serde_json::Value = self
+            .exchange(authorize(http_agent().get(&url)), None, timeout())
             .map_err(|e| into_error(&url, e))?
             .into_json()?;
         Ok(body)
@@ -1001,7 +1102,7 @@ impl PacksetClient {
     pub fn get_atom(&self, workspace: &str, id: &str) -> Result<serde_json::Value, Error> {
         let encoded = path_seg(id);
         let url = format!("{}/v1/atoms/{encoded}", self.base);
-        let resp = match send_api(
+        let resp = match self.exchange_api(
             authorize(http_agent().get(&url)).query("workspace", workspace),
             None,
             timeout(),
@@ -1034,7 +1135,9 @@ impl PacksetClient {
         if let Some(at) = as_of {
             req = req.query("as_of", at);
         }
-        let resp = send_api(req, None, timeout()).map_err(|e| into_error(&url, e))?;
+        let resp = self
+            .exchange_api(req, None, timeout())
+            .map_err(|e| into_error(&url, e))?;
         let mut body = decode_response_value(resp)?;
         let atoms = body
             .get_mut("atoms")
@@ -1062,7 +1165,9 @@ impl PacksetClient {
         if let Some(at) = as_of {
             req = req.query("as_of", at);
         }
-        let resp = send_api(req, None, timeout()).map_err(|e| into_error(&url, e))?;
+        let resp = self
+            .exchange_api(req, None, timeout())
+            .map_err(|e| into_error(&url, e))?;
         let mut body = decode_response_value(resp)?;
         let atoms = body
             .get_mut("atoms")
@@ -1185,7 +1290,9 @@ impl PacksetClient {
         if let Some(workspace) = workspace {
             req = req.query("workspace", workspace);
         }
-        let resp = send_api(req, None, timeout()).map_err(|e| into_error(&url, e))?;
+        let resp = self
+            .exchange_api(req, None, timeout())
+            .map_err(|e| into_error(&url, e))?;
         decode_response_value(resp)
     }
 
@@ -1196,12 +1303,13 @@ impl PacksetClient {
     /// The request's, or a body that is not JSON or Cap'n Proto.
     pub fn pin(&self, workspace: &str) -> Result<serde_json::Value, Error> {
         let url = format!("{}/v1/pin", self.base);
-        let resp = send_api(
-            authorize(http_agent().get(&url)).query("workspace", workspace),
-            None,
-            timeout(),
-        )
-        .map_err(|e| into_error(&url, e))?;
+        let resp = self
+            .exchange_api(
+                authorize(http_agent().get(&url)).query("workspace", workspace),
+                None,
+                timeout(),
+            )
+            .map_err(|e| into_error(&url, e))?;
         decode_response_value(resp)
     }
 
@@ -1212,12 +1320,13 @@ impl PacksetClient {
     /// The request's, or a body that is not JSON or Cap'n Proto.
     pub fn set_pin(&self, workspace: &str, name: &str) -> Result<serde_json::Value, Error> {
         let url = format!("{}/v1/pin", self.base);
-        let resp = send_api(
-            authorize(http_write_agent().put(&url)),
-            Some(&serde_json::json!({ "workspace": workspace, "set": name, "name": name })),
-            timeout(),
-        )
-        .map_err(|e| into_error(&url, e))?;
+        let resp = self
+            .exchange_api(
+                authorize(http_write_agent().put(&url)),
+                Some(&serde_json::json!({ "workspace": workspace, "set": name, "name": name })),
+                timeout(),
+            )
+            .map_err(|e| into_error(&url, e))?;
         decode_response_value(resp)
     }
 
@@ -1231,12 +1340,13 @@ impl PacksetClient {
     /// The request's, or a body that is not JSON or Cap'n Proto.
     pub fn accessions(&self, workspace: &str) -> Result<Vec<String>, Error> {
         let url = format!("{}/v1/accessions", self.base);
-        let resp = send_api(
-            authorize(http_agent().get(&url)).query("workspace", workspace),
-            None,
-            timeout(),
-        )
-        .map_err(|e| into_error(&url, e))?;
+        let resp = self
+            .exchange_api(
+                authorize(http_agent().get(&url)).query("workspace", workspace),
+                None,
+                timeout(),
+            )
+            .map_err(|e| into_error(&url, e))?;
         let body = decode_response_value(resp)?;
         let found = body
             .get("accessions")
@@ -1268,14 +1378,15 @@ impl PacksetClient {
         kind: &str,
     ) -> Result<Vec<serde_json::Value>, Error> {
         let url = format!("{}/v1/atoms", self.base);
-        let resp = send_api(
-            authorize(http_agent().get(&url))
-                .query("workspace", workspace)
-                .query("kind", kind),
-            None,
-            timeout(),
-        )
-        .map_err(|e| into_error(&url, e))?;
+        let resp = self
+            .exchange_api(
+                authorize(http_agent().get(&url))
+                    .query("workspace", workspace)
+                    .query("kind", kind),
+                None,
+                timeout(),
+            )
+            .map_err(|e| into_error(&url, e))?;
         let body = decode_response_value(resp)?;
         Ok(body
             .get("atoms")
@@ -1295,14 +1406,15 @@ impl PacksetClient {
         accession: &str,
     ) -> Result<Vec<serde_json::Value>, Error> {
         let url = format!("{}/v1/citers", self.base);
-        let resp = send_api(
-            authorize(http_agent().get(&url))
-                .query("workspace", workspace)
-                .query("accession", accession),
-            None,
-            timeout(),
-        )
-        .map_err(|e| into_error(&url, e))?;
+        let resp = self
+            .exchange_api(
+                authorize(http_agent().get(&url))
+                    .query("workspace", workspace)
+                    .query("accession", accession),
+                None,
+                timeout(),
+            )
+            .map_err(|e| into_error(&url, e))?;
         let body = decode_response_value(resp)?;
         let found = body
             .get("atoms")
@@ -1339,7 +1451,7 @@ impl PacksetClient {
         if let Some(accession) = why {
             body["why"] = serde_json::Value::String(accession.to_string());
         }
-        let resp = match send_api(
+        let resp = match self.exchange_api(
             authorize(http_write_agent().post(&url)),
             Some(&body),
             timeout(),
@@ -1361,16 +1473,17 @@ impl PacksetClient {
         recalled: bool,
     ) -> Result<serde_json::Value, Error> {
         let url = format!("{}/v1/grade", self.base);
-        let resp = send_api(
-            authorize(http_write_agent().post(&url)),
-            Some(&serde_json::json!({
-                "workspace": workspace,
-                "id": id,
-                "recalled": recalled,
-            })),
-            timeout(),
-        )
-        .map_err(|e| into_error(&url, e))?;
+        let resp = self
+            .exchange_api(
+                authorize(http_write_agent().post(&url)),
+                Some(&serde_json::json!({
+                    "workspace": workspace,
+                    "id": id,
+                    "recalled": recalled,
+                })),
+                timeout(),
+            )
+            .map_err(|e| into_error(&url, e))?;
         decode_response_value(resp)
     }
 
@@ -1378,25 +1491,27 @@ impl PacksetClient {
     /// The claims the link graph turns on, highest first.
     pub fn hubs(&self, workspace: &str, limit: usize) -> Result<serde_json::Value, Error> {
         let url = format!("{}/v1/hubs", self.base);
-        let resp = send_api(
-            authorize(http_agent().get(&url))
-                .query("workspace", workspace)
-                .query("limit", &limit.to_string()),
-            None,
-            timeout(),
-        )
-        .map_err(|e| into_error(&url, e))?;
+        let resp = self
+            .exchange_api(
+                authorize(http_agent().get(&url))
+                    .query("workspace", workspace)
+                    .query("limit", &limit.to_string()),
+                None,
+                timeout(),
+            )
+            .map_err(|e| into_error(&url, e))?;
         decode_response_value(resp)
     }
 
     pub fn islands(&self, workspace: &str) -> Result<serde_json::Value, Error> {
         let url = format!("{}/v1/islands", self.base);
-        let resp = send_api(
-            authorize(http_agent().get(&url)).query("workspace", workspace),
-            None,
-            timeout(),
-        )
-        .map_err(|e| into_error(&url, e))?;
+        let resp = self
+            .exchange_api(
+                authorize(http_agent().get(&url)).query("workspace", workspace),
+                None,
+                timeout(),
+            )
+            .map_err(|e| into_error(&url, e))?;
         decode_response_value(resp)
     }
 
@@ -1418,7 +1533,7 @@ impl PacksetClient {
         lens: Option<&str>,
     ) -> Result<serde_json::Value, Error> {
         let url = format!("{}/v1/fire", self.base);
-        let resp = send_api(
+        let resp = self.exchange_api(
             authorize(http_write_agent().post(&url)),
             Some(
                 &serde_json::json!({"workspace": workspace, "ids": ids, "as": lens.unwrap_or("")}),
@@ -1434,12 +1549,13 @@ impl PacksetClient {
     /// false reports the pairs and writes nothing.
     pub fn consolidate(&self, workspace: &str, apply: bool) -> Result<serde_json::Value, Error> {
         let url = format!("{}/v1/consolidate", self.base);
-        let resp = send_api(
-            authorize(http_write_agent().post(&url)),
-            Some(&serde_json::json!({"workspace": workspace, "apply": apply})),
-            timeout(),
-        )
-        .map_err(|e| into_error(&url, e))?;
+        let resp = self
+            .exchange_api(
+                authorize(http_write_agent().post(&url)),
+                Some(&serde_json::json!({"workspace": workspace, "apply": apply})),
+                timeout(),
+            )
+            .map_err(|e| into_error(&url, e))?;
         decode_response_value(resp)
     }
 
@@ -1451,12 +1567,13 @@ impl PacksetClient {
     /// The request's, or a body that is not JSON or Cap'n Proto.
     pub fn sweep(&self, workspace: &str) -> Result<serde_json::Value, Error> {
         let url = format!("{}/v1/sweep", self.base);
-        let resp = send_api(
-            authorize(http_write_agent().post(&url)),
-            Some(&serde_json::json!({"workspace": workspace})),
-            timeout(),
-        )
-        .map_err(|e| into_error(&url, e))?;
+        let resp = self
+            .exchange_api(
+                authorize(http_write_agent().post(&url)),
+                Some(&serde_json::json!({"workspace": workspace})),
+                timeout(),
+            )
+            .map_err(|e| into_error(&url, e))?;
         decode_response_value(resp)
     }
 
@@ -1469,12 +1586,13 @@ impl PacksetClient {
     /// The request's, or a body that is not JSON or Cap'n Proto.
     pub fn forget_workspace(&self, workspace: &str) -> Result<serde_json::Value, Error> {
         let url = format!("{}/v1/forget", self.base);
-        let resp = send_api(
-            authorize(http_write_agent().post(&url)),
-            Some(&serde_json::json!({"workspace": workspace})),
-            timeout(),
-        )
-        .map_err(|e| into_error(&url, e))?;
+        let resp = self
+            .exchange_api(
+                authorize(http_write_agent().post(&url)),
+                Some(&serde_json::json!({"workspace": workspace})),
+                timeout(),
+            )
+            .map_err(|e| into_error(&url, e))?;
         decode_response_value(resp)
     }
 
@@ -1534,7 +1652,9 @@ impl PacksetClient {
         if let Some(mode) = mode.filter(|m| !m.trim().is_empty()) {
             req = req.query("mode", mode);
         }
-        let resp = send_api(req, None, timeout()).map_err(|e| into_error(&url, e))?;
+        let resp = self
+            .exchange_api(req, None, timeout())
+            .map_err(|e| into_error(&url, e))?;
         decode_response_value(resp)
     }
 
@@ -1550,14 +1670,15 @@ impl PacksetClient {
         set: &str,
     ) -> Result<Vec<serde_json::Value>, Error> {
         let url = format!("{}/v1/pack", self.base);
-        let resp = send_api(
-            authorize(http_agent().get(&url))
-                .query("workspace", workspace)
-                .query("set", set),
-            None,
-            timeout(),
-        )
-        .map_err(|e| into_error(&url, e))?;
+        let resp = self
+            .exchange_api(
+                authorize(http_agent().get(&url))
+                    .query("workspace", workspace)
+                    .query("set", set),
+                None,
+                timeout(),
+            )
+            .map_err(|e| into_error(&url, e))?;
         let body = decode_response_value(resp)?;
         Ok(body
             .get("atoms")
@@ -1568,12 +1689,13 @@ impl PacksetClient {
 
     pub fn post_atom(&self, atom: &serde_json::Value) -> Result<serde_json::Value, Error> {
         let url = format!("{}/v1/atoms", self.base);
-        let resp = send_api(
-            authorize(http_write_agent().post(&url)),
-            Some(atom),
-            timeout(),
-        )
-        .map_err(|e| into_error(&url, e))?;
+        let resp = self
+            .exchange_api(
+                authorize(http_write_agent().post(&url)),
+                Some(atom),
+                timeout(),
+            )
+            .map_err(|e| into_error(&url, e))?;
         decode_response_value(resp)
     }
 }
@@ -1953,6 +2075,155 @@ mod tests {
         );
     }
 
+    /// A read-only client must not spawn a writer when the home is set.
+    /// The default client does, and two callers would each try.
+    #[test]
+    fn a_read_only_client_does_not_start_a_writer() {
+        use std::time::Instant;
+        let _env = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let dir = std::env::temp_dir().join(format!(
+            "packset-no-start-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let home = dir.join("home");
+        std::fs::create_dir_all(&home).unwrap();
+        let log = dir.join("starts");
+        let stub = dir.join("packsetd-stub");
+        support::write_executable(
+            &stub,
+            format!("#!/bin/sh\necho start >> \"{}\"\n", log.display()),
+        );
+        let saved = save_env(&[
+            "HOME",
+            "PACKSET_HOME",
+            "LJOS_HOME",
+            "LJOS_INSIDE_MEMORY_HOME",
+            "PACKSET_BIN",
+            "PACKSET_TIMEOUT_MS",
+            "PACKSET_TOKEN",
+        ]);
+        unsafe {
+            env::set_var("HOME", &dir);
+            env::set_var("PACKSET_HOME", &home);
+            env::remove_var("LJOS_HOME");
+            env::remove_var("LJOS_INSIDE_MEMORY_HOME");
+            env::remove_var("PACKSET_TOKEN");
+            env::set_var("PACKSET_BIN", &stub);
+            env::set_var("PACKSET_TIMEOUT_MS", "30000");
+        }
+        let port = support::free_port();
+        let client = PacksetClient::new(format!("http://127.0.0.1:{port}")).without_autostart();
+        let started = Instant::now();
+        let err = client.status(None).unwrap_err().to_string();
+        let took = started.elapsed();
+        restore_env(saved);
+        let wrote = std::fs::read_to_string(&log).unwrap_or_default();
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(
+            err,
+            format!("writer is not running on 127.0.0.1:{port}; packset ensure starts it"),
+            "{err}"
+        );
+        assert!(
+            wrote.is_empty(),
+            "a read-only client started a writer: {wrote}"
+        );
+        assert!(
+            took < Duration::from_secs(2),
+            "a read-only refusal waited: {took:?}"
+        );
+    }
+
+    /// The first read dies because the socket closes with no status line.
+    /// A GET is asked once more. The second answer is the one returned.
+    #[test]
+    fn a_reset_get_is_asked_once_more() {
+        use std::io::{BufRead, BufReader, Write};
+        use std::net::Shutdown;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let _env = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let saved = save_env(&["PACKSET_TIMEOUT_MS", "PACKSET_HOME", "PACKSET_BIN"]);
+        unsafe {
+            env::set_var("PACKSET_TIMEOUT_MS", "2000");
+            env::remove_var("PACKSET_HOME");
+            env::remove_var("PACKSET_BIN");
+        }
+        let listener = support::bind();
+        let client = PacksetClient::new(format!("http://{}", listener.local_addr().unwrap()));
+        let seen = std::sync::Arc::new(AtomicUsize::new(0));
+        let counted = std::sync::Arc::clone(&seen);
+        listener.set_nonblocking(true).unwrap();
+        std::thread::spawn(move || {
+            let deadline = std::time::Instant::now() + Duration::from_secs(2);
+            while std::time::Instant::now() < deadline && counted.load(Ordering::SeqCst) < 2 {
+                let stream = match listener.accept() {
+                    Ok((stream, _)) => stream,
+                    Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
+                        std::thread::sleep(Duration::from_millis(5));
+                        continue;
+                    }
+                    Err(_) => break,
+                };
+                let n = counted.fetch_add(1, Ordering::SeqCst);
+                let _ = stream.set_nonblocking(false);
+                let _ = stream.set_read_timeout(Some(Duration::from_secs(1)));
+                let mut reader = BufReader::new(&stream);
+                let mut line = String::new();
+                while reader.read_line(&mut line).is_ok_and(|n| n > 2) {
+                    line.clear();
+                }
+                if n == 0 {
+                    let _ = stream.shutdown(Shutdown::Both);
+                    continue;
+                }
+                let text = r#"{"ok":true}"#;
+                let _ = (&stream).write_all(
+                    format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{text}",
+                        text.len()
+                    )
+                    .as_bytes(),
+                );
+            }
+        });
+        let body = client.status(None).expect("the second ask should answer");
+        restore_env(saved);
+        assert_eq!(body["ok"], true, "{body}");
+        assert_eq!(
+            seen.load(Ordering::SeqCst),
+            2,
+            "the reset was not asked again"
+        );
+    }
+
+    /// A listener that accepts and never answers must not spend the
+    /// process-wide timeout. The caller passes the budget.
+    #[test]
+    fn a_silent_accept_stops_at_the_probe_budget() {
+        use std::time::Instant;
+        let _env = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let saved = save_env(&["PACKSET_TIMEOUT_MS"]);
+        unsafe { env::set_var("PACKSET_TIMEOUT_MS", "30000") };
+        let listener = support::bind();
+        let client = PacksetClient::new(format!("http://{}", listener.local_addr().unwrap()));
+        let started = Instant::now();
+        let err = client
+            .health_once_within(Duration::from_millis(200))
+            .unwrap_err();
+        let took = started.elapsed();
+        restore_env(saved);
+        drop(listener);
+        assert!(
+            took < Duration::from_secs(2),
+            "probe used the long budget: {took:?} {err}"
+        );
+        assert!(!err.to_string().contains("not running"), "{err}");
+    }
+
     #[test]
     fn a_down_local_writer_is_started_once() {
         let _env = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
@@ -2144,6 +2415,51 @@ mod tests {
             "Retry-After was not waited: {took:?}"
         );
         assert!(took < Duration::from_secs(3), "{took:?}");
+    }
+
+    #[test]
+    fn a_reset_keep_alive_is_asked_again_for_a_get() {
+        use std::io::{BufRead, BufReader, Write};
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let _env = ENV_LOCK.lock().unwrap_or_else(|err| err.into_inner());
+        let listener = support::bind();
+        let client = PacksetClient::new(format!("http://{}", listener.local_addr().unwrap()));
+        let seen = std::sync::Arc::new(AtomicUsize::new(0));
+        let count = std::sync::Arc::clone(&seen);
+        std::thread::spawn(move || {
+            for _ in 0..2 {
+                let Ok((stream, _)) = listener.accept() else {
+                    return;
+                };
+                let n = count.fetch_add(1, Ordering::SeqCst);
+                let mut reader = BufReader::new(&stream);
+                let mut line = String::new();
+                while reader.read_line(&mut line).is_ok_and(|got| got > 2) {
+                    line.clear();
+                }
+                if n == 0 {
+                    drop(reader);
+                    drop(stream);
+                    continue;
+                }
+                let text = r#"{"live":1}"#;
+                let _ = (&stream).write_all(
+                    format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{text}",
+                        text.len()
+                    )
+                    .as_bytes(),
+                );
+            }
+        });
+        let body = client
+            .status(None)
+            .expect("a reset GET was not asked again");
+        assert_eq!(body["live"], 1);
+        assert!(
+            seen.load(Ordering::SeqCst) >= 2,
+            "the reset socket was reused instead of opened again"
+        );
     }
 
     #[test]

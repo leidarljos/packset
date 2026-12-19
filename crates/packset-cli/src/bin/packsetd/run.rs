@@ -321,6 +321,9 @@ fn leave(service: Arc<Service>, once: &AtomicBool, reason: &str) -> ! {
         eprintln!("packsetd: flush: {err}");
     }
     service.flush_projection();
+    // The listener dies with this process. Drop the port file first so a
+    // restart does not follow a port nothing is bound to.
+    crate::http::remove_listening_port();
     eprintln!("packsetd: {reason}; flushed and exiting");
     let _ = std::io::stdout().flush();
     let _ = std::io::stderr().flush();

@@ -15,7 +15,7 @@ pub struct SearchArgs {
     /// Which workspace. The seat's own when omitted.
     #[serde(default)]
     pub workspace: Option<String>,
-    /// How many hits. Ten when omitted.
+    /// How many hits. Ten when omitted, and never more than 32.
     #[serde(default)]
     pub limit: Option<u32>,
     /// Retrieve the atoms that were live at this timestamp instead of now.
@@ -39,6 +39,9 @@ pub struct AtomsArgs {
     /// Retrieve the atoms that were live at this timestamp instead of now.
     #[serde(default)]
     pub as_of: Option<String>,
+    /// How many atoms. 32 when omitted, and never more than 32.
+    #[serde(default)]
+    pub limit: Option<u32>,
 }
 
 /// A workspace, or the seat's own.
@@ -57,4 +60,7 @@ pub struct CitersArgs {
     /// Which workspace. The seat's own when omitted.
     #[serde(default)]
     pub workspace: Option<String>,
+    /// How many claims. 32 when omitted, and never more than 32.
+    #[serde(default)]
+    pub limit: Option<u32>,
 }

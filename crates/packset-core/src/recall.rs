@@ -60,6 +60,29 @@ fn ts_of(atom: &Record) -> &str {
     atom.get("ts").and_then(Value::as_str).unwrap_or("")
 }
 
+fn finite_desc(higher_better: f64, other: f64) -> std::cmp::Ordering {
+    let left = if higher_better.is_finite() {
+        higher_better
+    } else {
+        f64::NEG_INFINITY
+    };
+    let right = if other.is_finite() {
+        other
+    } else {
+        f64::NEG_INFINITY
+    };
+    left.total_cmp(&right)
+}
+
+/// Due queue first, then trust descending, then newest, then id.
+fn order_atoms(a: &Record, b: &Record, now: &str) -> std::cmp::Ordering {
+    let due = record::is_due(b, now).cmp(&record::is_due(a, now));
+    due.then_with(|| finite_desc(trust_of(b), trust_of(a)))
+        .then_with(|| finite_desc(retrievability_of(b, now), retrievability_of(a, now)))
+        .then_with(|| ts_of(b).cmp(ts_of(a)))
+        .then_with(|| id_of(a).cmp(id_of(b)))
+}
+
 /// Due queue first, then trust descending, then newest, then id.
 ///
 /// Due comes first because a review that is late is the one piece of the pack
@@ -67,43 +90,7 @@ fn ts_of(atom: &Record) -> &str {
 #[must_use]
 pub fn sort_atoms(atoms: &[Record], now: &str) -> Vec<Record> {
     let mut out = atoms.to_vec();
-    out.sort_by(|a, b| {
-        let due = record::is_due(b, now).cmp(&record::is_due(a, now));
-        let ta = trust_of(a);
-        let tb = trust_of(b);
-        let ra = retrievability_of(a, now);
-        let rb = retrievability_of(b, now);
-        due.then_with(|| {
-            (if tb.is_finite() {
-                tb
-            } else {
-                f64::NEG_INFINITY
-            })
-            .total_cmp(
-                &(if ta.is_finite() {
-                    ta
-                } else {
-                    f64::NEG_INFINITY
-                }),
-            )
-        })
-        .then_with(|| {
-            (if rb.is_finite() {
-                rb
-            } else {
-                f64::NEG_INFINITY
-            })
-            .total_cmp(
-                &(if ra.is_finite() {
-                    ra
-                } else {
-                    f64::NEG_INFINITY
-                }),
-            )
-        })
-        .then_with(|| ts_of(b).cmp(ts_of(a)))
-        .then_with(|| id_of(a).cmp(id_of(b)))
-    });
+    out.sort_by(|a, b| order_atoms(a, b, now));
     out
 }
 
@@ -183,6 +170,11 @@ pub fn tokens(text: &str) -> Vec<String> {
 /// Whether an atom answers to the hints.
 #[must_use]
 pub fn matches_hints(atom: &Record, hints: &Hints) -> bool {
+    let want = tokens(&hints.text);
+    matches_hints_with(atom, hints, &want)
+}
+
+fn matches_hints_with(atom: &Record, hints: &Hints, want: &[String]) -> bool {
     let entities = record::entities_of(atom);
     if !hints.entities.is_empty()
         && hints
@@ -192,25 +184,35 @@ pub fn matches_hints(atom: &Record, hints: &Hints) -> bool {
     {
         return true;
     }
-    let want = tokens(&hints.text);
     if want.is_empty() {
         return false;
     }
     // At least half the cue's tokens, in the text or the entities. One
     // shared word seeded the whole pack when the cue held a common one.
+    // The cue is tokenised once by the caller. Entities compare without a
+    // second lowercased copy; ASCII case is the only fold `tokens` applies.
     let hay = text_of(atom).to_ascii_lowercase();
-    let lowered: Vec<String> = entities.iter().map(|e| e.to_ascii_lowercase()).collect();
     let matched = want
         .iter()
-        .filter(|tok| hay.contains(tok.as_str()) || lowered.iter().any(|e| e == *tok))
+        .filter(|tok| {
+            hay.contains(tok.as_str()) || entities.iter().any(|e| e.eq_ignore_ascii_case(tok))
+        })
         .count();
     matched * 2 >= want.len()
 }
 
-fn resolve_seeds(live: &[Record], seeds: &[String], hints: &Hints) -> Vec<String> {
+fn resolve_seeds<R: std::borrow::Borrow<Record>>(
+    live: &[R],
+    seeds: &[String],
+    hints: &Hints,
+    want: &[String],
+) -> Vec<String> {
     if !seeds.is_empty() {
-        let live_ids: std::collections::HashSet<&str> =
-            live.iter().map(id_of).filter(|i| !i.is_empty()).collect();
+        let live_ids: std::collections::HashSet<&str> = live
+            .iter()
+            .map(|a| id_of(a.borrow()))
+            .filter(|i| !i.is_empty())
+            .collect();
         let mut out = Vec::new();
         let mut seen = std::collections::HashSet::new();
         for seed in seeds {
@@ -224,16 +226,23 @@ fn resolve_seeds(live: &[Record], seeds: &[String], hints: &Hints) -> Vec<String
         return Vec::new();
     }
     live.iter()
-        .filter(|a| !id_of(a).is_empty() && matches_hints(a, hints))
-        .map(|a| id_of(a).to_string())
+        .filter(|a| {
+            let a = a.borrow();
+            !id_of(a).is_empty() && matches_hints_with(a, hints, want)
+        })
+        .map(|a| id_of(a.borrow()).to_string())
         .collect()
 }
 
 /// The seeds themselves and everything one link away from them.
 #[must_use]
-fn one_hop(live: &[Record], seed_ids: &[String]) -> (Vec<Record>, Vec<Record>) {
+fn one_hop<R: std::borrow::Borrow<Record>>(
+    live: &[R],
+    seed_ids: &[String],
+) -> (Vec<Record>, Vec<Record>) {
     let by_id: std::collections::HashMap<&str, &Record> = live
         .iter()
+        .map(|a| a.borrow())
         .map(|a| (id_of(a), a))
         .filter(|(id, _)| !id.is_empty())
         .collect();
@@ -268,6 +277,36 @@ fn one_hop(live: &[Record], seed_ids: &[String]) -> (Vec<Record>, Vec<Record>) {
     (seeds, neighbours)
 }
 
+/// Drop links whose target is outside `live`, and write the array back even
+/// when the claim had none. That is what [`record::filter_live_links`] does
+/// to a slice of the same claims.
+fn retain_live_links(atoms: &mut [Record], live: &std::collections::HashSet<String>) {
+    for atom in atoms {
+        let kept: Vec<Value> = atom
+            .get("links")
+            .and_then(Value::as_array)
+            .map(|items| {
+                items
+                    .iter()
+                    .filter(|item| live.contains(&record::value_text(item)))
+                    .cloned()
+                    .collect()
+            })
+            .unwrap_or_default();
+        atom.insert("links".into(), Value::Array(kept));
+    }
+}
+
+fn owned_with_links<R: std::borrow::Borrow<Record>>(
+    atoms: &[R],
+    idxs: &[usize],
+    live: &std::collections::HashSet<String>,
+) -> Vec<Record> {
+    let mut out: Vec<Record> = idxs.iter().map(|&i| atoms[i].borrow().clone()).collect();
+    retain_live_links(&mut out, live);
+    out
+}
+
 /// The live atoms worth handing to the next action.
 ///
 /// `atoms` is the caller's live set, which is what the store already computed;
@@ -285,21 +324,33 @@ pub fn recall<R: std::borrow::Borrow<Record>>(
     if cap == 0 {
         return Vec::new();
     }
-    let mut live: Vec<Record> = atoms
+    // Index the live set. Records are cloned only for the claims that are
+    // actually returned, not for every live atom in a pack past the cap.
+    let mut live_at: Vec<usize> = Vec::new();
+    for (i, atom) in atoms.iter().enumerate() {
+        let atom = atom.borrow();
+        if record::in_memory(atom.get("kind").and_then(Value::as_str).unwrap_or(""), kind)
+            && (record::is_live(atom, now) || record::is_due(atom, now))
+        {
+            live_at.push(i);
+        }
+    }
+    let live_ids: std::collections::HashSet<String> = live_at
         .iter()
-        .map(|a| -> &Record { a.borrow() })
-        .filter(|a| {
-            record::in_memory(a.get("kind").and_then(Value::as_str).unwrap_or(""), kind)
-                && (record::is_live(a, now) || record::is_due(a, now))
+        .filter_map(|&i| {
+            atoms[i]
+                .borrow()
+                .get("id")
+                .and_then(Value::as_str)
+                .map(str::to_string)
         })
-        .cloned()
         .collect();
-    record::filter_live_links(&mut live);
 
     // While the pack is small the whole thing is the answer, so nothing is
     // ranked away from a reader who was going to see all of it.
-    if live.len() <= cap {
-        let sorted = sort_atoms(&live, now);
+    if live_at.len() <= cap {
+        live_at.sort_by(|&i, &j| order_atoms(atoms[i].borrow(), atoms[j].borrow(), now));
+        let sorted = owned_with_links(atoms, &live_at, &live_ids);
         return expose(apply_budget(
             sorted.into_iter().take(cap).collect(),
             TEXT_BUDGET,
@@ -308,33 +359,50 @@ pub fn recall<R: std::borrow::Borrow<Record>>(
 
     // With a cue in hand the due queue is narrowed to what touches it and
     // bounded to a share of the budget; a bare recall is the review path
-    // and takes the whole queue.
+    // and takes the whole queue. The cue is tokenised once.
     let asked = !seeds.is_empty() || !hints.is_empty();
-    let mut due: Vec<Record> = live
+    let want = tokens(&hints.text);
+    let mut due_at: Vec<usize> = live_at
         .iter()
-        .filter(|a| record::is_due(a, now))
-        .filter(|a| !asked || hints.is_empty() || matches_hints(a, hints))
-        .cloned()
+        .copied()
+        .filter(|&i| {
+            let atom = atoms[i].borrow();
+            record::is_due(atom, now)
+                && (!asked || hints.is_empty() || matches_hints_with(atom, hints, &want))
+        })
         .collect();
-    let seed_ids = resolve_seeds(&live, seeds, hints);
+    let live_refs: Vec<&Record> = live_at.iter().map(|&i| atoms[i].borrow()).collect();
+    let seed_ids = resolve_seeds(&live_refs, seeds, hints, &want);
     if asked {
-        due = sort_atoms(&due, now);
-        due.truncate(due_share(cap));
+        due_at.sort_by(|&i, &j| order_atoms(atoms[i].borrow(), atoms[j].borrow(), now));
+        due_at.truncate(due_share(cap));
+    } else {
+        due_at.sort_by(|&i, &j| order_atoms(atoms[i].borrow(), atoms[j].borrow(), now));
     }
-    if seed_ids.is_empty() && due.is_empty() {
+    let mut seen_due = std::collections::HashSet::new();
+    due_at.retain(|&i| {
+        let id = id_of(atoms[i].borrow());
+        !id.is_empty() && seen_due.insert(id)
+    });
+    if seed_ids.is_empty() && due_at.is_empty() {
         return Vec::new();
     }
-    let (seed_atoms, neighbours) = if seed_ids.is_empty() {
-        (Vec::new(), Vec::new())
-    } else {
-        one_hop(&live, &seed_ids)
-    };
-
-    // Due, then the neighbourhood, then the seeds themselves: the caller
-    // already has the seeds in hand, so they are the least worth the budget.
-    let mut ranked = sort_atoms(&due, now);
-    ranked.extend(sort_atoms(&neighbours, now));
-    ranked.extend(sort_atoms(&seed_atoms, now));
+    // Due leads. Once it fills the window the neighbourhood is not returned,
+    // so those records are not cloned.
+    let due_fills = due_at.len() >= cap;
+    if due_fills {
+        due_at.truncate(cap);
+    }
+    let mut ranked = owned_with_links(atoms, &due_at, &live_ids);
+    if !due_fills && !seed_ids.is_empty() {
+        let (mut seed_atoms, mut neighbours) = one_hop(&live_refs, &seed_ids);
+        retain_live_links(&mut neighbours, &live_ids);
+        retain_live_links(&mut seed_atoms, &live_ids);
+        neighbours.sort_by(|a, b| order_atoms(a, b, now));
+        seed_atoms.sort_by(|a, b| order_atoms(a, b, now));
+        ranked.extend(neighbours);
+        ranked.extend(seed_atoms);
+    }
 
     let mut seen = std::collections::HashSet::new();
     let mut picked = Vec::new();
@@ -648,5 +716,30 @@ mod tests {
     fn a_zero_limit_answers_nothing() {
         let live = vec![atom(json!({"id": "a", "text": "x"}))];
         assert!(recall(&live, &[], &Hints::default(), Some(0), NOW, None).is_empty());
+    }
+
+    /// Links that name a claim outside the live set are dropped, including
+    /// on a pack small enough to be returned whole.
+    #[test]
+    fn links_outside_the_live_set_are_dropped() {
+        let live = vec![
+            atom(json!({"id": "a", "text": "x", "links": ["b", "gone"]})),
+            atom(json!({"id": "b", "text": "y", "links": ["a"]})),
+        ];
+        let got = recall(&live, &[], &Hints::default(), None, NOW, None);
+        let links = |id: &str| -> Vec<String> {
+            got.iter()
+                .find(|atom| atom["id"] == id)
+                .and_then(|atom| atom["links"].as_array())
+                .map(|items| {
+                    items
+                        .iter()
+                        .filter_map(|item| item.as_str().map(str::to_string))
+                        .collect()
+                })
+                .unwrap_or_default()
+        };
+        assert_eq!(links("a"), vec!["b".to_string()]);
+        assert_eq!(links("b"), vec!["a".to_string()]);
     }
 }

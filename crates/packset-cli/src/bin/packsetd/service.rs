@@ -302,7 +302,10 @@ fn in_named_set(atom: &Record, named: Option<&str>) -> bool {
 
 /// Whether a stored claim says what the new one says: same text, kind and
 /// set, and for a rule the same pattern and verdict. Two rules that share a
-/// reason and differ in glob or verdict are two laws.
+/// reason and differ in glob or verdict are two laws. A lesson or a note
+/// with a different named seat, home, horizon, persona, project or validity
+/// window is another atom. A retry that names none of those is the lesson
+/// already stored, and spacing alone is not a second atom.
 fn same_claim(existing: &Record, atom: &Record) -> bool {
     // A repeated letter is a second atom. The text is the record.
     if existing
@@ -315,7 +318,15 @@ fn same_claim(existing: &Record, atom: &Record) -> bool {
     // The same words about another issue, agent or subject are another
     // claim: four notes that read alike on four tickets stay four records,
     // as `record::replaces_shaped` already keeps them apart.
-    existing.get("text") == atom.get("text")
+    let kind = atom.get("kind").and_then(Value::as_str).unwrap_or("");
+    let text_same = if kind == "lesson" || kind == record::NOTE_KIND {
+        let have = existing.get("text").and_then(Value::as_str).unwrap_or("");
+        let want = atom.get("text").and_then(Value::as_str).unwrap_or("");
+        record::canonical_claim_text(have) == record::canonical_claim_text(want)
+    } else {
+        existing.get("text") == atom.get("text")
+    };
+    text_same
         && existing.get("kind") == atom.get("kind")
         && existing.get("set") == atom.get("set")
         && existing.get("pattern") == atom.get("pattern")
@@ -323,6 +334,7 @@ fn same_claim(existing: &Record, atom: &Record) -> bool {
         && record::IDENTITY_KEYS
             .iter()
             .all(|key| existing.get(*key) == atom.get(*key))
+        && record::lesson_axes_match(existing, atom)
 }
 
 /// One change the search index has yet to see.
@@ -6574,6 +6586,76 @@ mod tests {
         let again = svc.add(again).unwrap();
         assert!(ids.contains(&again["id"]), "{again:?}");
         assert_eq!(svc.store().current("w", None).unwrap().len(), 4);
+    }
+
+    fn lesson_text(text: &str, seat: &str) -> Record {
+        let mut row = atom(text);
+        row.insert("kind".into(), json!("lesson"));
+        row.insert(
+            "entities".into(),
+            json!([format!("seat:{seat}"), "horizon:standing"]),
+        );
+        row.insert("source".into(), json!({ "seat": seat, "via": "ljos" }));
+        row
+    }
+
+    /// Two lessons with the same words and different seats are two atoms.
+    /// A retry of one seat is the atom that seat already holds.
+    #[test]
+    fn a_lesson_for_another_seat_is_another_atom() {
+        let _embed = crate::embed::EMBED
+            .lock()
+            .unwrap_or_else(|err| err.into_inner());
+        let (_dir, svc) = service();
+        let ada = svc
+            .add(lesson_text("The shelf cools before the door opens.", "ada"))
+            .unwrap();
+        let bea = svc
+            .add(lesson_text("The shelf cools before the door opens.", "bea"))
+            .unwrap();
+        assert_ne!(
+            ada["id"], bea["id"],
+            "bea was given ada's atom: {ada:?} {bea:?}"
+        );
+        assert_eq!(svc.store().live("w").unwrap().len(), 2);
+        let again = svc
+            .add(lesson_text("The shelf cools before the door opens.", "ada"))
+            .unwrap();
+        assert_eq!(again["id"], ada["id"], "{again:?}");
+        assert_eq!(svc.store().live("w").unwrap().len(), 2);
+        // Spacing on another seat must not close the first seat's lesson.
+        let spaced = svc
+            .add(lesson_text(
+                "The shelf  cools before the door opens.",
+                "bea",
+            ))
+            .unwrap();
+        assert_eq!(spaced["id"], bea["id"], "{spaced:?}");
+        let live = svc.store().live("w").unwrap();
+        assert!(
+            live.iter().any(|row| row.get("id") == Some(&ada["id"])),
+            "ada's lesson was closed: {live:?}"
+        );
+    }
+
+    /// Spacing is not a second lesson. The reply is the atom already stored.
+    #[test]
+    fn spaced_lesson_text_is_the_stored_atom() {
+        let _embed = crate::embed::EMBED
+            .lock()
+            .unwrap_or_else(|err| err.into_inner());
+        let (_dir, svc) = service();
+        let first = svc
+            .add(lesson_text("The shelf cools before the door opens.", "ada"))
+            .unwrap();
+        let again = svc
+            .add(lesson_text(
+                "The shelf  cools before the door opens.",
+                "ada",
+            ))
+            .unwrap();
+        assert_eq!(first["id"], again["id"], "{first:?} {again:?}");
+        assert_eq!(svc.store().live("w").unwrap().len(), 1);
     }
 
     #[test]

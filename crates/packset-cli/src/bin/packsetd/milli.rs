@@ -10,6 +10,7 @@ use std::borrow::Borrow;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::time::Duration;
 
 use packset_core::record;
 use serde_json::{json, Value};
@@ -222,75 +223,54 @@ fn milli_record_fail() {
     }
 }
 
+/// The most stdout kept from one search child. Past this the child is
+/// killed: a reader that waits for EOF would grow without a bound, and a
+/// full pipe would stall the child while this process stalled with it.
+const MILLI_STDOUT_CAP: usize = 8 * 1024 * 1024;
+const MILLI_STDERR_CAP: usize = 64 * 1024;
+
 /// Run the binary with a bounded deadline, or nothing when it is absent or unhappy.
 fn run(argv: &[String], stdin: Option<&str>) -> Option<Value> {
+    run_for(argv, stdin, milli_timeout(argv))
+}
+
+/// [`run`] with the deadline the caller names. The clock covers the stdin
+/// write, not only the wait after it: a child that never reads would
+/// otherwise block this thread, and the breaker would never open.
+fn run_for(argv: &[String], stdin: Option<&str>, timeout: Duration) -> Option<Value> {
     if milli_breaker_open() {
         return None;
     }
     let binary = binary()?;
-    let mut child = Command::new(binary)
+    let mut child = grouped(binary)
         .args(argv)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()
         .ok()?;
-    let stdout_pipe = child.stdout.take()?;
-    let stderr_pipe = child.stderr.take()?;
-    let out_reader = std::thread::spawn(move || {
-        let mut buf = Vec::new();
-        let mut r = stdout_pipe;
-        let _ = std::io::Read::read_to_end(&mut r, &mut buf);
-        buf
-    });
-    let err_reader = std::thread::spawn(move || {
-        let mut buf = Vec::new();
-        let mut r = stderr_pipe;
-        let _ = std::io::Read::read_to_end(&mut r, &mut buf);
-        buf
-    });
-    if let Some(text) = stdin {
-        if let Some(mut sin) = child.stdin.take() {
-            if sin.write_all(text.as_bytes()).is_err() {
-                let _ = child.kill();
-                let _ = child.wait();
-                let _ = out_reader.join();
-                let _ = err_reader.join();
-                milli_record_fail();
-                return None;
-            }
+    let mut stdout_pipe = child.stdout.take()?;
+    let mut stderr_pipe = child.stderr.take()?;
+    let stdin_pipe = child.stdin.take();
+    let capped = std::sync::atomic::AtomicBool::new(false);
+    let (stdout, status) = std::thread::scope(|scope| {
+        let out_reader = scope.spawn(|| read_capped(&mut stdout_pipe, MILLI_STDOUT_CAP, &capped));
+        let err_reader = scope.spawn(|| read_capped(&mut stderr_pipe, MILLI_STDERR_CAP, &capped));
+        if let (Some(text), Some(mut sin)) = (stdin, stdin_pipe) {
+            scope.spawn(move || {
+                let _ = sin.write_all(text.as_bytes());
+            });
         }
-    } else {
-        drop(child.stdin.take());
-    }
-    let deadline = std::time::Instant::now() + milli_timeout(argv);
-    let mut sleep_us = 250u64;
-    let status = loop {
-        match child.try_wait() {
-            Ok(Some(status)) => break Some(status),
-            Ok(None) => {
-                if std::time::Instant::now() >= deadline {
-                    let _ = child.kill();
-                    let _ = child.wait();
-                    break None;
-                }
-                std::thread::sleep(std::time::Duration::from_micros(sleep_us));
-                sleep_us = (sleep_us * 2).min(10_000);
-            }
-            Err(_) => {
-                let _ = child.kill();
-                let _ = child.wait();
-                break None;
-            }
-        }
-    };
-    let stdout = out_reader.join().unwrap_or_default();
-    let _ = err_reader.join();
+        let status = wait_child(&mut child, timeout, &capped);
+        let stdout = out_reader.join().unwrap_or_default();
+        let _ = err_reader.join();
+        (stdout, status)
+    });
     let Some(status) = status else {
         milli_record_fail();
         return None;
     };
-    if !status.success() {
+    if !status.success() || capped.load(std::sync::atomic::Ordering::Relaxed) {
         milli_record_fail();
         return None;
     }
@@ -306,6 +286,89 @@ fn run(argv: &[String], stdin: Option<&str>) -> Option<Value> {
         milli_record_fail();
         None
     }
+}
+
+/// Read until EOF or `cap`. `capped` is set when the cap stopped the read
+/// before EOF, which is the signal to kill the child.
+fn read_capped(
+    reader: &mut impl std::io::Read,
+    cap: usize,
+    capped: &std::sync::atomic::AtomicBool,
+) -> Vec<u8> {
+    let mut buf = Vec::new();
+    let mut tmp = [0u8; 8192];
+    while buf.len() < cap {
+        let room = (cap - buf.len()).min(tmp.len());
+        match reader.read(&mut tmp[..room]) {
+            Ok(0) => return buf,
+            Ok(n) => buf.extend_from_slice(&tmp[..n]),
+            Err(err) if err.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(_) => return buf,
+        }
+    }
+    let mut extra = [0u8; 1];
+    loop {
+        match reader.read(&mut extra) {
+            Ok(0) => return buf,
+            Ok(_) => {
+                capped.store(true, std::sync::atomic::Ordering::Relaxed);
+                return buf;
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(_) => return buf,
+        }
+    }
+}
+
+fn wait_child(
+    child: &mut std::process::Child,
+    timeout: Duration,
+    capped: &std::sync::atomic::AtomicBool,
+) -> Option<std::process::ExitStatus> {
+    let deadline = std::time::Instant::now() + timeout;
+    let mut sleep_us = 250u64;
+    loop {
+        if capped.load(std::sync::atomic::Ordering::Relaxed)
+            || std::time::Instant::now() >= deadline
+        {
+            stop_child(child);
+            return None;
+        }
+        match child.try_wait() {
+            Ok(Some(status)) => return Some(status),
+            Ok(None) => {
+                std::thread::sleep(Duration::from_micros(sleep_us));
+                sleep_us = (sleep_us * 2).min(10_000);
+            }
+            Err(_) => {
+                stop_child(child);
+                return None;
+            }
+        }
+    }
+}
+
+/// A new process group, so a wrapper's children die with it.
+fn grouped(program: impl AsRef<std::ffi::OsStr>) -> Command {
+    let mut cmd = Command::new(program);
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        cmd.process_group(0);
+    }
+    cmd
+}
+
+fn stop_child(child: &mut std::process::Child) {
+    #[cfg(unix)]
+    {
+        let pid = child.id() as i32;
+        unsafe {
+            libc::kill(-pid, libc::SIGKILL);
+        }
+    }
+    let _ = child.kill();
+    let _ = child.wait();
 }
 
 /// The primary key for one document.
@@ -1255,5 +1318,65 @@ mod tests {
         assert!(!index_ready(&dir.path().join("nothing")));
         std::fs::write(dir.path().join("data.mdb"), b"x").unwrap();
         assert!(index_ready(dir.path()));
+    }
+
+    /// A child that never reads stdin used to block the caller before the
+    /// deadline. A child that never stops writing used to be read without a
+    /// cap. Both are killed, and the flood does not finish.
+    #[test]
+    fn a_child_that_never_reads_or_stops_writing_is_killed() {
+        let _held = crate::embed::EMBED
+            .lock()
+            .unwrap_or_else(|err| err.into_inner());
+        MILLI_FAILS.store(0, std::sync::atomic::Ordering::Relaxed);
+        MILLI_OPEN_UNTIL.store(0, std::sync::atomic::Ordering::Relaxed);
+        let dir = tempfile::tempdir().unwrap();
+        let pid_sleep = dir.path().join("sleep.pid");
+        let sleep_script = dir.path().join("sleep-milli");
+        crate::test_support::write_executable(
+            &sleep_script,
+            format!("#!/bin/sh\necho $$ > '{}'\nsleep 30\n", pid_sleep.display()),
+        );
+        let old = std::env::var_os("PACKSET_MILLI");
+        // SAFETY: EMBED is held, and every test that reads this variable holds it.
+        unsafe { std::env::set_var("PACKSET_MILLI", &sleep_script) };
+        let started = std::time::Instant::now();
+        let stalled = run_for(
+            &["search".into()],
+            Some("{\"x\":1}"),
+            Duration::from_millis(300),
+        );
+        let stalled_for = started.elapsed();
+
+        let done = dir.path().join("done");
+        let flood = dir.path().join("flood-milli");
+        crate::test_support::write_executable(
+            &flood,
+            format!(
+                "#!/bin/sh\ndd if=/dev/zero bs=1048576 count=64 >/dev/stdout 2>/dev/null\necho done > '{}'\n",
+                done.display()
+            ),
+        );
+        unsafe { std::env::set_var("PACKSET_MILLI", &flood) };
+        let flooded = run_for(&["search".into()], None, Duration::from_secs(3));
+        unsafe {
+            match old {
+                Some(value) => std::env::set_var("PACKSET_MILLI", value),
+                None => std::env::remove_var("PACKSET_MILLI"),
+            }
+        }
+        MILLI_FAILS.store(0, std::sync::atomic::Ordering::Relaxed);
+        MILLI_OPEN_UNTIL.store(0, std::sync::atomic::Ordering::Relaxed);
+        drop(_held);
+        assert!(stalled.is_none());
+        assert!(
+            stalled_for < Duration::from_secs(2),
+            "the stdin write was not on the deadline: {stalled_for:?}"
+        );
+        assert!(flooded.is_none());
+        assert!(
+            !done.exists(),
+            "the child finished writing past the stdout cap"
+        );
     }
 }

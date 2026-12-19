@@ -1736,6 +1736,150 @@ pub fn shape_jaccard(a: &BTreeSet<String>, b: &BTreeSet<String>) -> f64 {
 /// claims.
 pub const IDENTITY_KEYS: &[&str] = &["from", "to", "about", "agent", "issue", "name"];
 
+/// Spacing collapsed and ends trimmed.
+///
+/// A lesson posted again with a double space is the lesson already stored.
+/// The words stay in order, so `shelf cools` and `shelf warms` stay apart.
+#[must_use]
+pub fn canonical_claim_text(text: &str) -> String {
+    text.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+fn tag_value(atom: &Map<String, Value>, prefix: &str) -> String {
+    atom.get("entities")
+        .and_then(Value::as_array)
+        .and_then(|entities| {
+            entities.iter().find_map(|tag| {
+                let text = tag.as_str()?.trim();
+                text.strip_prefix(prefix)
+                    .map(str::trim)
+                    .filter(|value| !value.is_empty())
+                    .map(str::to_string)
+            })
+        })
+        .unwrap_or_default()
+}
+
+fn claim_seat(atom: &Map<String, Value>) -> String {
+    atom.get("source")
+        .and_then(|source| source.get("seat"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|seat| !seat.is_empty())
+        .map(str::to_string)
+        .unwrap_or_else(|| tag_value(atom, PROVENANCE_PREFIX))
+}
+
+fn claim_home(atom: &Map<String, Value>) -> String {
+    atom.get("source")
+        .and_then(|source| source.get("home"))
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .trim()
+        .to_string()
+}
+
+fn claim_horizon(atom: &Map<String, Value>) -> Option<&'static str> {
+    let tags = atom.get("entities").and_then(Value::as_array)?;
+    let transient = tags
+        .iter()
+        .any(|tag| tag.as_str().map(str::trim) == Some("horizon:transient"));
+    let standing = tags
+        .iter()
+        .any(|tag| tag.as_str().map(str::trim) == Some("horizon:standing"));
+    match (transient, standing) {
+        (true, _) => Some("transient"),
+        (false, true) => Some("standing"),
+        (false, false) => None,
+    }
+}
+
+/// A named axis on the new claim must be the one already stored.
+///
+/// An axis the new claim leaves off does not split the lesson: a bare
+/// retry of the same words is the atom already held. An axis both name
+/// and that differs is another lesson, so two seats keep two atoms.
+fn axis_compatible(stored: &str, incoming: &str) -> bool {
+    incoming.is_empty() || (!stored.is_empty() && stored == incoming)
+}
+
+/// Both claims name this axis and they disagree. An omitted axis does not
+/// block a rewrite: a restatement may add a seat or a horizon.
+fn axis_disagrees(stored: &str, incoming: &str) -> bool {
+    !stored.is_empty() && !incoming.is_empty() && stored != incoming
+}
+
+fn axis_disagrees_ignore_case(stored: &str, incoming: &str) -> bool {
+    !stored.is_empty() && !incoming.is_empty() && !stored.eq_ignore_ascii_case(incoming)
+}
+
+fn rewrite_crosses_lesson_axis(old: &Map<String, Value>, new: &Map<String, Value>) -> bool {
+    let kind = new.get("kind").and_then(Value::as_str).unwrap_or("");
+    if kind != "lesson" && kind != NOTE_KIND {
+        return false;
+    }
+    axis_disagrees(&claim_seat(old), &claim_seat(new))
+        || axis_disagrees(&claim_home(old), &claim_home(new))
+        || axis_disagrees(
+            claim_horizon(old).unwrap_or(""),
+            claim_horizon(new).unwrap_or(""),
+        )
+        || axis_disagrees_ignore_case(&tag_value(old, "persona:"), &tag_value(new, "persona:"))
+        || axis_disagrees_ignore_case(&tag_value(old, "project:"), &tag_value(new, "project:"))
+        || axis_disagrees(
+            &tag_value(old, "valid_from:"),
+            &tag_value(new, "valid_from:"),
+        )
+        || axis_disagrees(&tag_value(old, "valid_to:"), &tag_value(new, "valid_to:"))
+}
+
+fn axis_compatible_ignore_case(stored: &str, incoming: &str) -> bool {
+    incoming.is_empty() || (!stored.is_empty() && stored.eq_ignore_ascii_case(incoming))
+}
+
+/// Seat, home, horizon, persona, project and validity window.
+///
+/// A lesson or a note uses these axes. Two seats that remember the same
+/// sentence keep two atoms. A post that names none of them is the lesson
+/// already stored. A voice, a rule or a trust row does not use the axes.
+#[must_use]
+pub fn lesson_axes_match(existing: &Map<String, Value>, atom: &Map<String, Value>) -> bool {
+    let kind = atom.get("kind").and_then(Value::as_str).unwrap_or("");
+    if kind != "lesson" && kind != NOTE_KIND {
+        return true;
+    }
+    if !axis_compatible(&claim_seat(existing), &claim_seat(atom))
+        || !axis_compatible(&claim_home(existing), &claim_home(atom))
+    {
+        return false;
+    }
+    if !axis_compatible(
+        claim_horizon(existing).unwrap_or(""),
+        claim_horizon(atom).unwrap_or(""),
+    ) {
+        return false;
+    }
+    if !axis_compatible_ignore_case(
+        &tag_value(existing, "persona:"),
+        &tag_value(atom, "persona:"),
+    ) {
+        return false;
+    }
+    if !axis_compatible_ignore_case(
+        &tag_value(existing, "project:"),
+        &tag_value(atom, "project:"),
+    ) {
+        return false;
+    }
+    axis_compatible(
+        &tag_value(existing, "valid_from:"),
+        &tag_value(atom, "valid_from:"),
+    ) && axis_compatible(
+        &tag_value(existing, "valid_to:"),
+        &tag_value(atom, "valid_to:"),
+    )
+}
+
 /// [`replaces`] with the shapes already in hand.
 pub fn replaces_shaped(
     new: &Map<String, Value>,
@@ -1773,6 +1917,12 @@ pub fn replaces_shaped(
         return false;
     }
     if IDENTITY_KEYS.iter().any(|k| new.get(*k) != old.get(*k)) {
+        return false;
+    }
+    // A fuzzy rewrite must not close another seat's lesson. An explicit
+    // `supersedes` above already closed the id the writer named, and a
+    // restatement may still add a seat or a horizon the older row omitted.
+    if rewrite_crosses_lesson_axis(old, new) {
         return false;
     }
     // A trust row's domain is its declared entities. An empty list and a
@@ -3067,5 +3217,48 @@ The build failed. Look at the log. It is the writer.";
         );
         let edges: usize = store.iter().map(|a| links_of(a).len()).sum();
         assert!(edges > store.len() * 4, "only {edges} edges");
+    }
+
+    #[test]
+    fn canonical_claim_text_collapses_spacing_and_keeps_words() {
+        assert_eq!(
+            canonical_claim_text("  The shelf  cools. "),
+            "The shelf cools."
+        );
+        assert_ne!(
+            canonical_claim_text("The shelf cools."),
+            canonical_claim_text("The shelf warms.")
+        );
+    }
+
+    #[test]
+    fn a_lesson_for_another_seat_does_not_share_axes() {
+        let ada = json!({
+            "kind": "lesson",
+            "text": "The shelf cools.",
+            "source": {"seat": "ada"},
+            "entities": ["seat:ada", "horizon:standing"]
+        });
+        let bea = json!({
+            "kind": "lesson",
+            "text": "The shelf cools.",
+            "source": {"seat": "bea"},
+            "entities": ["seat:bea", "horizon:standing"]
+        });
+        let ada = ada.as_object().unwrap();
+        let bea = bea.as_object().unwrap();
+        assert!(lesson_axes_match(ada, ada));
+        assert!(!lesson_axes_match(ada, bea));
+        let bare = json!({"kind": "lesson", "text": "The shelf cools."});
+        assert!(
+            lesson_axes_match(ada, bare.as_object().unwrap()),
+            "a retry that names no seat is the lesson already stored"
+        );
+        let voice = json!({"kind": "voice", "source": {"seat": "ada"}});
+        let other = json!({"kind": "voice", "source": {"seat": "bea"}});
+        assert!(lesson_axes_match(
+            voice.as_object().unwrap(),
+            other.as_object().unwrap()
+        ));
     }
 }

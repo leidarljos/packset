@@ -174,18 +174,25 @@ fn mask_inner_dots(text: &str) -> String {
         out.push(if inner { INNER_DOT } else { c });
     }
     let mut masked: String = out.into_iter().collect();
+    // One lowercase of the note, rebuilt only after a stop is rewritten.
+    // The needles are the abbreviation and the same abbreviation with every
+    // stop but the last already masked, which is what the scan used to build
+    // on each call.
+    let mut lower = masked.to_lowercase();
+    let mut lower_stale = false;
     for abbr in DOTTED_ABBREVIATIONS {
-        let lower = masked.to_lowercase();
+        if lower_stale {
+            lower = masked.to_lowercase();
+            lower_stale = false;
+        }
         let probe = abbr.replace('.', &INNER_DOT.to_string());
+        let mut second = probe;
+        second.pop();
+        second.push('.');
         let mut from = 0;
         let mut spans = Vec::new();
         // Match after the inner stops were masked, on either spelling.
-        for needle in [abbr.to_string(), {
-            let mut p = probe.clone();
-            p.pop();
-            p.push('.');
-            p
-        }] {
+        for needle in [abbr.to_string(), second] {
             while let Some(pos) = byte_slice(&lower, from, lower.len()).find(&needle) {
                 let at = floor_char(&lower, from) + pos;
                 let starts_word = at == 0
@@ -218,6 +225,7 @@ fn mask_inner_dots(text: &str) -> String {
                 .map(|c| if c == '.' { INNER_DOT } else { c })
                 .collect();
             masked.replace_range(start..end, &piece);
+            lower_stale = true;
         }
     }
     masked
@@ -271,25 +279,40 @@ pub fn sentences(text: &str) -> Vec<String> {
         .collect()
 }
 
-fn syllables(word: &str) -> usize {
-    let token: String = word
-        .chars()
-        .filter(|c| c.is_ascii_alphabetic())
-        .map(|c| c.to_ascii_lowercase())
-        .collect();
-    if token.is_empty() {
-        return 1;
+fn ends_with_ignore_ascii(word: &str, suffix: &str) -> bool {
+    let wb = word.as_bytes();
+    let sb = suffix.as_bytes();
+    if wb.len() < sb.len() {
+        return false;
     }
+    wb[wb.len() - sb.len()..]
+        .iter()
+        .zip(sb)
+        .all(|(a, b)| a.to_ascii_lowercase() == *b)
+}
+
+fn syllables(word: &str) -> usize {
     let mut count = 0usize;
+    let mut letters = 0usize;
     let mut prev_vowel = false;
-    for ch in token.chars() {
-        let is_vowel = matches!(ch, 'a' | 'e' | 'i' | 'o' | 'u' | 'y');
+    let mut last_was_e = false;
+    for ch in word.chars() {
+        if !ch.is_ascii_alphabetic() {
+            continue;
+        }
+        letters += 1;
+        let lower = ch.to_ascii_lowercase();
+        let is_vowel = matches!(lower, 'a' | 'e' | 'i' | 'o' | 'u' | 'y');
         if is_vowel && !prev_vowel {
             count += 1;
         }
         prev_vowel = is_vowel;
+        last_was_e = lower == 'e';
     }
-    if token.ends_with('e') && count > 1 {
+    if letters == 0 {
+        return 1;
+    }
+    if last_was_e && count > 1 {
         count -= 1;
     }
     count.max(1)
@@ -329,23 +352,24 @@ fn scored_len(text: &str, word: &str) -> usize {
 }
 
 fn is_adverb(word: &str) -> bool {
-    let lower = word.to_ascii_lowercase();
-    if FALSE_LY.contains(&lower.as_str()) {
+    if FALSE_LY.iter().any(|held| word.eq_ignore_ascii_case(held)) {
         return false;
     }
-    PLAIN_ADVERBS.contains(&lower.as_str()) || (lower.len() > 2 && lower.ends_with("ly"))
-}
-
-fn has_be_verb(sentence: &str) -> bool {
-    words_of(sentence)
+    PLAIN_ADVERBS
         .iter()
-        .any(|w| BE_VERBS.contains(&w.to_ascii_lowercase().as_str()))
+        .any(|held| word.eq_ignore_ascii_case(held))
+        || (word.len() > 2 && ends_with_ignore_ascii(word, "ly"))
 }
 
-fn has_participle(sentence: &str) -> bool {
-    words_of(sentence).iter().any(|w| {
-        let lower = w.to_ascii_lowercase();
-        lower.len() > 2 && (lower.ends_with("ed") || lower.ends_with("en"))
+fn has_be_verb(words: &[&str]) -> bool {
+    words
+        .iter()
+        .any(|w| BE_VERBS.iter().any(|verb| w.eq_ignore_ascii_case(verb)))
+}
+
+fn has_participle(words: &[&str]) -> bool {
+    words.iter().any(|w| {
+        w.len() > 2 && (ends_with_ignore_ascii(w, "ed") || ends_with_ignore_ascii(w, "en"))
     })
 }
 
@@ -367,13 +391,14 @@ pub fn assess(text: &str) -> Report {
     let mut hard = 0usize;
     let mut very_hard = 0usize;
     for sentence in &pieces {
-        let n = words_of(sentence).len();
+        let sent_words = words_of(sentence);
+        let n = sent_words.len();
         if n >= VERY_HARD_WORDS {
             very_hard += 1;
         } else if n >= HARD_WORDS {
             hard += 1;
         }
-        if has_be_verb(sentence) && has_participle(sentence) {
+        if has_be_verb(&sent_words) && has_participle(&sent_words) {
             passives += 1;
         }
     }

@@ -83,13 +83,13 @@ impl Graph {
     }
 
     /// The weight of the edge between two positions, if there is one.
+    ///
+    /// Edges are stored in peer order, so the lookup is a binary search.
     #[must_use]
     pub fn weight(&self, from: usize, to: usize) -> Option<f64> {
-        self.adjacency
-            .get(from)?
-            .iter()
-            .find(|(peer, _)| *peer == to)
-            .map(|(_, w)| *w)
+        let edges = self.adjacency.get(from)?;
+        let at = edges.binary_search_by_key(&to, |(peer, _)| *peer).ok()?;
+        Some(edges[at].1)
     }
 
     #[must_use]
@@ -104,7 +104,7 @@ impl Graph {
 
     #[must_use]
     pub fn id(&self, at: usize) -> &str {
-        &self.ids[at]
+        self.ids.get(at).map(String::as_str).unwrap_or("")
     }
 
     #[must_use]
@@ -114,10 +114,19 @@ impl Graph {
 }
 
 /// The weight an atom records for one of its links; absent means the default.
+fn finite_weight(weight: f64) -> f64 {
+    if weight.is_finite() {
+        weight
+    } else {
+        WEIGHT_DEFAULT
+    }
+}
+
 fn weight_of(atom: &Record, peer: &str) -> f64 {
     atom.get("link_weights")
         .and_then(|w| w.get(peer))
-        .and_then(|w| w.as_f64())
+        .and_then(serde_json::Value::as_f64)
+        .map(finite_weight)
         .unwrap_or(WEIGHT_DEFAULT)
 }
 
@@ -128,12 +137,15 @@ fn weight_of_as(atom: &Record, peer: &str, lens: Option<&str>) -> f64 {
         atom.get("link_weights_by")
             .and_then(|by| by.get(name))
             .and_then(|w| w.get(peer))
-            .and_then(|w| w.as_f64())
+            .and_then(serde_json::Value::as_f64)
+            .map(finite_weight)
     })
     .unwrap_or_else(|| weight_of(atom, peer))
 }
 
 fn set_weight(atom: &mut Record, peer: &str, weight: f64) {
+    // JSON has no NaN or Inf. A decay of a corrupt weight used to panic here.
+    let weight = finite_weight(weight);
     let entry = atom
         .entry("link_weights")
         .or_insert_with(|| serde_json::Value::Object(serde_json::Map::new()));
@@ -156,7 +168,7 @@ fn set_weight_as(atom: &mut Record, peer: &str, weight: f64, lens: Option<&str>)
             .entry(name.to_string())
             .or_insert_with(|| serde_json::Value::Object(serde_json::Map::new()));
         if let Some(map) = own.as_object_mut() {
-            map.insert(peer.to_string(), serde_json::json!(weight));
+            map.insert(peer.to_string(), serde_json::json!(finite_weight(weight)));
         }
     }
 }
@@ -201,53 +213,75 @@ pub fn fire_as(atoms: &mut [Record], fired: &[usize], lens: Option<&str>) -> Vec
     if fired.len() < 2 {
         return Vec::new();
     }
-    let ids: Vec<String> = atoms
-        .iter()
-        .map(|a| {
-            a.get("id")
-                .and_then(|v| v.as_str())
-                .unwrap_or("")
-                .to_string()
-        })
-        .collect();
-    let position: HashMap<&str, usize> = ids
+    // Resolve peers before any write. The id strings of atoms that did not
+    // fire are never copied: only the fired claims and the links they decay
+    // need an owned name, and the position map borrows the pack until the
+    // plan is done.
+    let position: HashMap<&str, usize> = atoms
         .iter()
         .enumerate()
-        .map(|(i, id)| (id.as_str(), i))
+        .filter_map(|(i, atom)| atom.get("id").and_then(|v| v.as_str()).map(|id| (id, i)))
         .collect();
-    let mut changed = std::collections::BTreeSet::new();
+    let fired_ids: std::collections::HashSet<&str> = fired
+        .iter()
+        .map(|&i| atoms[i].get("id").and_then(|v| v.as_str()).unwrap_or(""))
+        .collect();
+    struct Decay {
+        from: usize,
+        peer: String,
+        back: Option<usize>,
+        from_id: String,
+    }
+    let mut decays: Vec<Decay> = Vec::new();
     for &i in &fired {
-        let peers: Vec<String> = atoms[i]
-            .get("links")
-            .and_then(|l| l.as_array())
-            .map(|links| {
-                links
-                    .iter()
-                    .filter_map(|l| l.as_str().map(str::to_string))
-                    .collect()
-            })
-            .unwrap_or_default();
-        for peer in peers {
-            let together = fired.iter().any(|&j| ids[j] == peer);
-            if together {
+        let Some(links) = atoms[i].get("links").and_then(|l| l.as_array()) else {
+            continue;
+        };
+        let from_id = atoms[i]
+            .get("id")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .to_string();
+        for peer in links.iter().filter_map(|l| l.as_str()) {
+            if fired_ids.contains(peer) {
                 continue;
             }
-            // Both ends carry the edge's weight, so the decay is written on
-            // the peer as well when it is in the set.
-            let w = weight_of_as(&atoms[i], &peer, lens) * (1.0 - LAMBDA);
-            set_weight_as(&mut atoms[i], &peer, w, lens);
-            changed.insert(i);
-            if let Some(&j) = position.get(peer.as_str()) {
-                if j != i && !ids[i].is_empty() {
-                    set_weight_as(&mut atoms[j], &ids[i], w, lens);
-                    changed.insert(j);
-                }
+            decays.push(Decay {
+                from: i,
+                peer: peer.to_string(),
+                back: position.get(peer).copied(),
+                from_id: from_id.clone(),
+            });
+        }
+    }
+    drop(position);
+    drop(fired_ids);
+    let mut changed = std::collections::BTreeSet::new();
+    for decay in decays {
+        // Both ends carry the edge's weight, so the decay is written on
+        // the peer as well when it is in the set.
+        let w = weight_of_as(&atoms[decay.from], &decay.peer, lens) * (1.0 - LAMBDA);
+        set_weight_as(&mut atoms[decay.from], &decay.peer, w, lens);
+        changed.insert(decay.from);
+        if let Some(j) = decay.back {
+            if j != decay.from && !decay.from_id.is_empty() {
+                set_weight_as(&mut atoms[j], &decay.from_id, w, lens);
+                changed.insert(j);
             }
         }
     }
     for (a, &i) in fired.iter().enumerate() {
         for &j in &fired[a + 1..] {
-            let (id_i, id_j) = (ids[i].clone(), ids[j].clone());
+            let id_i = atoms[i]
+                .get("id")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .to_string();
+            let id_j = atoms[j]
+                .get("id")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .to_string();
             if id_i.is_empty() || id_j.is_empty() {
                 continue;
             }
@@ -300,38 +334,77 @@ pub fn hubs(graph: &Graph) -> Vec<(usize, f64)> {
     }
     let uniform = 1.0 / n as f64;
     let mut score = vec![uniform; n];
+    let mut next = vec![0.0; n];
+    // A non-finite weight is not a link. Leaving it in the sum turns the
+    // whole walk into NaN and the sort into a panic.
     let totals: Vec<f64> = graph
         .adjacency
         .iter()
-        .map(|edges| edges.iter().map(|(_, w)| *w).sum::<f64>())
+        .map(|edges| edges.iter().map(|(_, w)| finite_edge(*w)).sum::<f64>())
         .collect();
+    let jump = (1.0 - HUB_DAMPING) * uniform;
     for _ in 0..100 {
-        let mut next = vec![(1.0 - HUB_DAMPING) * uniform; n];
-        for (i, edges) in graph.adjacency.iter().enumerate() {
-            if totals[i] <= 0.0 {
-                // A claim with no links spreads its score everywhere.
-                for x in next.iter_mut() {
-                    *x += HUB_DAMPING * score[i] * uniform;
-                }
+        // Dangling mass is one number, then one add per node. Spreading each
+        // isolated claim across every node is the same distribution and used
+        // to be quadratic in the number of isolates.
+        let mut dangling = 0.0;
+        for (i, &tot) in totals.iter().enumerate() {
+            if tot > 0.0 {
                 continue;
             }
-            for (j, w) in edges {
-                next[*j] += HUB_DAMPING * score[i] * (w / totals[i]);
+            let si = score[i];
+            if si.is_finite() {
+                dangling += si;
+            }
+        }
+        let teleport = jump + HUB_DAMPING * dangling * uniform;
+        next.fill(teleport);
+        for (i, edges) in graph.adjacency.iter().enumerate() {
+            let tot = totals[i];
+            if tot <= 0.0 {
+                continue;
+            }
+            let si = score[i];
+            if !si.is_finite() || si == 0.0 {
+                continue;
+            }
+            let scale = HUB_DAMPING * si / tot;
+            for &(j, w) in edges {
+                let w = finite_edge(w);
+                if w != 0.0 {
+                    next[j] += scale * w;
+                }
             }
         }
         let diff: f64 = next.iter().zip(&score).map(|(a, b)| (a - b).abs()).sum();
-        score = next;
+        std::mem::swap(&mut score, &mut next);
         if diff < 1e-9 {
             break;
         }
     }
     let mut ranked: Vec<(usize, f64)> = score.into_iter().enumerate().collect();
-    ranked.sort_by(|a, b| {
-        b.1.partial_cmp(&a.1)
-            .unwrap_or(std::cmp::Ordering::Equal)
-            .then_with(|| a.0.cmp(&b.0))
-    });
+    ranked.sort_by(|a, b| cmp_desc(a.1, b.1).then_with(|| a.0.cmp(&b.0)));
     ranked
+}
+
+/// A link weight the walk can multiply. Non-finite input contributes nothing.
+fn finite_edge(weight: f64) -> f64 {
+    if weight.is_finite() {
+        weight
+    } else {
+        0.0
+    }
+}
+
+/// Higher finite score first. Non-finite scores sort last and compare equal
+/// to each other, so the order stays total when a walk overflows.
+fn cmp_desc(a: f64, b: f64) -> std::cmp::Ordering {
+    match (a.is_finite(), b.is_finite()) {
+        (true, true) => b.partial_cmp(&a).unwrap_or(std::cmp::Ordering::Equal),
+        (true, false) => std::cmp::Ordering::Less,
+        (false, true) => std::cmp::Ordering::Greater,
+        (false, false) => std::cmp::Ordering::Equal,
+    }
 }
 
 /// The islands: communities by label propagation (Raghavan, Albert and
@@ -351,18 +424,28 @@ pub fn islands(graph: &Graph) -> Vec<Vec<usize>> {
                 if peers.is_empty() {
                     return label[node];
                 }
-                let mut counts: HashMap<usize, f64> = HashMap::new();
+                // Degree is tiny (a claim keeps at most FIRE_LINK_MAX links),
+                // so a linear pile beats a fresh hash map per node per round.
+                let mut counts: Vec<(usize, f64)> = Vec::with_capacity(peers.len());
                 for &(peer, weight) in peers {
-                    *counts.entry(label[peer]).or_insert(0.0) += weight;
+                    if !weight.is_finite() {
+                        continue;
+                    }
+                    let lab = label[peer];
+                    if let Some(slot) = counts.iter_mut().find(|(held, _)| *held == lab) {
+                        slot.1 += weight;
+                    } else {
+                        counts.push((lab, weight));
+                    }
                 }
                 counts
                     .iter()
                     .max_by(|a, b| {
-                        a.1.partial_cmp(b.1)
+                        a.1.partial_cmp(&b.1)
                             .unwrap_or(std::cmp::Ordering::Equal)
-                            .then_with(|| b.0.cmp(a.0))
+                            .then_with(|| b.0.cmp(&a.0))
                     })
-                    .map_or(label[node], |(&l, _)| l)
+                    .map_or(label[node], |&(l, _)| l)
             })
             .collect();
         if next == label {
@@ -394,7 +477,7 @@ pub fn modularity(graph: &Graph, communities: &[Vec<usize>]) -> f64 {
         .map(|peers| peers.iter().map(|(_, w)| w).sum())
         .collect();
     let m2: f64 = degree.iter().sum();
-    if m2 <= 0.0 {
+    if !m2.is_finite() || m2 <= 0.0 {
         return 0.0;
     }
     let mut of = vec![usize::MAX; graph.len()];
@@ -452,7 +535,7 @@ pub fn communities(graph: &Graph) -> Vec<Vec<usize>> {
             .map(|peers| peers.iter().map(|(_, w)| w).sum())
             .collect();
         let m2: f64 = degree.iter().sum();
-        if m2 <= 0.0 {
+        if !m2.is_finite() || m2 <= 0.0 {
             break;
         }
         let mut community: Vec<usize> = (0..size).collect();
@@ -463,18 +546,27 @@ pub fn communities(graph: &Graph) -> Vec<Vec<usize>> {
             for i in 0..size {
                 let own = community[i];
                 // Weight from i into each neighbouring community.
-                let mut into: HashMap<usize, f64> = HashMap::new();
+                let mut into: Vec<(usize, f64)> = Vec::new();
                 for &(j, w) in &adjacency[i] {
-                    if j != i {
-                        *into.entry(community[j]).or_insert(0.0) += w;
+                    if j == i || !w.is_finite() {
+                        continue;
+                    }
+                    let comm = community[j];
+                    if let Some(slot) = into.iter_mut().find(|(c, _)| *c == comm) {
+                        slot.1 += w;
+                    } else {
+                        into.push((comm, w));
                     }
                 }
                 total[own] -= degree[i];
-                let stay = into.get(&own).copied().unwrap_or(0.0) - total[own] * degree[i] / m2;
+                let stay = into
+                    .iter()
+                    .find(|(c, _)| *c == own)
+                    .map_or(0.0, |(_, w)| *w)
+                    - total[own] * degree[i] / m2;
                 let mut best = (own, stay);
-                let mut candidates: Vec<(&usize, &f64)> = into.iter().collect();
-                candidates.sort_by_key(|(c, _)| **c);
-                for (&c, &w_in) in candidates {
+                into.sort_by_key(|(c, _)| *c);
+                for &(c, w_in) in &into {
                     let gain = w_in - total[c] * degree[i] / m2;
                     if gain > best.1 + 1e-12 {
                         best = (c, gain);
@@ -552,17 +644,19 @@ pub fn signature(graph: &Graph, members: &[usize]) -> u64 {
     let mut colour: Vec<u64> = (0..n)
         .map(|i| fnv(&[graph.adjacency[i].len() as u64]))
         .collect();
+    let mut around: Vec<u64> = Vec::new();
+    let mut words: Vec<u64> = Vec::new();
     for _ in 0..WL_ROUNDS {
-        let next: Vec<u64> = (0..n)
-            .map(|i| {
-                let mut around: Vec<u64> =
-                    graph.adjacency[i].iter().map(|(j, _)| colour[*j]).collect();
-                around.sort_unstable();
-                let mut words = vec![colour[i]];
-                words.extend(around);
-                fnv(&words)
-            })
-            .collect();
+        let mut next = Vec::with_capacity(n);
+        for i in 0..n {
+            around.clear();
+            around.extend(graph.adjacency[i].iter().map(|(j, _)| colour[*j]));
+            around.sort_unstable();
+            words.clear();
+            words.push(colour[i]);
+            words.extend_from_slice(&around);
+            next.push(fnv(&words));
+        }
         colour = next;
     }
     let mut own: Vec<u64> = members
@@ -601,7 +695,7 @@ pub fn activate(graph: &Graph, seeds: &[(usize, f64)], hops: usize) -> Vec<(usiz
     let mut activation = vec![0.0f64; n];
     let mut frontier = vec![0.0f64; n];
     for &(node, weight) in seeds {
-        if node < n && weight > 0.0 {
+        if node < n && weight.is_finite() && weight > 0.0 {
             activation[node] += weight;
             frontier[node] += weight;
         }
@@ -609,15 +703,18 @@ pub fn activate(graph: &Graph, seeds: &[(usize, f64)], hops: usize) -> Vec<(usiz
     for _ in 0..hops {
         let mut next = vec![0.0f64; n];
         for (energy, peers) in frontier.iter().zip(&graph.adjacency) {
-            if *energy <= 0.0 || peers.is_empty() {
+            if !energy.is_finite() || *energy <= 0.0 || peers.is_empty() {
                 continue;
             }
-            let total: f64 = peers.iter().map(|(_, w)| w).sum();
-            if total <= 0.0 {
+            let total: f64 = peers.iter().map(|(_, w)| finite_edge(*w)).sum();
+            if !total.is_finite() || total <= 0.0 {
                 continue;
             }
             for &(peer, weight) in peers {
-                next[peer] += HOP_DECAY * energy * weight / total;
+                let weight = finite_edge(weight);
+                if weight != 0.0 {
+                    next[peer] += HOP_DECAY * energy * weight / total;
+                }
             }
         }
         for (held, gained) in activation.iter_mut().zip(&next) {
@@ -630,11 +727,7 @@ pub fn activate(graph: &Graph, seeds: &[(usize, f64)], hops: usize) -> Vec<(usiz
         .enumerate()
         .filter(|(_, a)| *a > 0.0)
         .collect();
-    out.sort_by(|a, b| {
-        b.1.partial_cmp(&a.1)
-            .unwrap_or(std::cmp::Ordering::Equal)
-            .then_with(|| a.0.cmp(&b.0))
-    });
+    out.sort_by(|a, b| cmp_desc(a.1, b.1).then_with(|| a.0.cmp(&b.0)));
     out
 }
 
@@ -744,11 +837,7 @@ pub fn ppr_activate(
         .enumerate()
         .filter(|(_, s)| *s > 0.0)
         .collect();
-    out.sort_by(|a, b| {
-        b.1.partial_cmp(&a.1)
-            .unwrap_or(std::cmp::Ordering::Equal)
-            .then_with(|| a.0.cmp(&b.0))
-    });
+    out.sort_by(|a, b| cmp_desc(a.1, b.1).then_with(|| a.0.cmp(&b.0)));
     out
 }
 
@@ -984,5 +1073,66 @@ mod tests {
         assert!(score("n1") > score("n2"));
         assert!(score("n2") > score("n3"));
         assert!(score("n3") > score("target"));
+    }
+
+    /// Isolates used to fan their mass out one node at a time. The hub is
+    /// still first, every score is finite, and the mass still sums to one.
+    #[test]
+    fn hubs_keep_a_hub_above_a_crowd_of_isolates() {
+        let n = 240;
+        let mut atoms = Vec::with_capacity(n);
+        for i in 0..n {
+            let links: Vec<String> = if (1..24).contains(&i) {
+                vec!["n0".to_string()]
+            } else {
+                Vec::new()
+            };
+            atoms.push(
+                json!({"id": format!("n{i}"), "links": links})
+                    .as_object()
+                    .cloned()
+                    .unwrap(),
+            );
+        }
+        let graph = Graph::from_atoms(&atoms);
+        let ranked = hubs(&graph);
+        assert_eq!(ranked.len(), n);
+        assert_eq!(graph.id(ranked[0].0), "n0");
+        let total: f64 = ranked.iter().map(|(_, s)| s).sum();
+        assert!((total - 1.0).abs() < 1e-6, "{total}");
+        assert!(ranked.iter().all(|(_, s)| s.is_finite() && *s > 0.0));
+        assert!(graph.id(999_999).is_empty());
+    }
+
+    /// Decaying a weight that overflows f64 must not panic, and the walk
+    /// that reads the stored weight must stay finite.
+    #[test]
+    fn an_overflowing_link_weight_stays_finite() {
+        let mut atoms = vec![
+            json!({"id": "a", "links": ["b"], "link_weights": {"b": f64::MAX}})
+                .as_object()
+                .cloned()
+                .unwrap(),
+            json!({"id": "b", "links": ["a"]})
+                .as_object()
+                .cloned()
+                .unwrap(),
+            json!({"id": "c", "links": []})
+                .as_object()
+                .cloned()
+                .unwrap(),
+        ];
+        let changed = fire(&mut atoms, &[0, 2]);
+        assert!(changed.contains(&0));
+        let w = weight_of(&atoms[0], "b");
+        assert!(w.is_finite(), "{w}");
+        let graph = Graph::from_atoms(&atoms);
+        let ranked = hubs(&graph);
+        assert!(ranked.iter().all(|(_, s)| s.is_finite()));
+        let total: f64 = ranked.iter().map(|(_, s)| *s).sum();
+        assert!((total - 1.0).abs() < 1e-6, "{total}");
+        let lit = activate(&graph, &[(0, f64::NAN), (1, f64::INFINITY), (0, 1.0)], 1);
+        assert!(lit.iter().all(|(_, s)| s.is_finite() && *s > 0.0));
+        assert_eq!(lit[0].0, 0);
     }
 }

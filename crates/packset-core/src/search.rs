@@ -90,14 +90,19 @@ pub type Record = Map<String, Value>;
 /// `PACKSET_STEM=off` turns it off. Measured in the README's retrieval table.
 #[must_use]
 fn stemming() -> bool {
-    let Ok(val) = std::env::var("PACKSET_STEM") else {
-        return true;
-    };
-    let trimmed = val.trim();
-    !(trimmed.eq_ignore_ascii_case("off")
-        || trimmed == "0"
-        || trimmed.eq_ignore_ascii_case("no")
-        || trimmed.eq_ignore_ascii_case("false"))
+    // Read once. A search tokenises every surviving atom, and `env::var`
+    // takes the environment lock on each call.
+    static CACHED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *CACHED.get_or_init(|| {
+        let Ok(val) = std::env::var("PACKSET_STEM") else {
+            return true;
+        };
+        let trimmed = val.trim();
+        !(trimmed.eq_ignore_ascii_case("off")
+            || trimmed == "0"
+            || trimmed.eq_ignore_ascii_case("no")
+            || trimmed.eq_ignore_ascii_case("false"))
+    })
 }
 
 /// The stemmer, built once. Snowball's English, which is Porter's suffix
@@ -571,19 +576,28 @@ fn lexical_upper_bound(asked: &[Piece], hay: &[String], min_rel: f64) -> f64 {
 }
 
 /// [`tokens_score`] with a stem-only hit at [`STEM_MATCH`].
+fn best_against(folded: &str, hay: &[String]) -> f64 {
+    let mut best = 0.0;
+    for term in hay {
+        let score = token_score(folded, term);
+        if score > best {
+            best = score;
+            // 4 is an exact token. Nothing later in the document can beat it.
+            if best >= 4.0 {
+                break;
+            }
+        }
+    }
+    best
+}
+
 fn lexical_term_score(asked: &[Piece], hay: &[String], have: &[Piece]) -> f64 {
     if hay.is_empty() {
         return 0.0;
     }
     asked
         .iter()
-        .map(|piece| {
-            let best = hay
-                .iter()
-                .map(|term| token_score(&piece.folded, term))
-                .fold(0.0f64, f64::max);
-            scale_stem(best, piece, have)
-        })
+        .map(|piece| scale_stem(best_against(&piece.folded, hay), piece, have))
         .sum()
 }
 
@@ -751,6 +765,9 @@ impl<'a> TopK<'a> {
 
 /// The hit a caller reads.
 fn atom_hit(atom: &Record, score: f64) -> Value {
+    // `json!` cannot carry NaN or Inf. A corrupt score is stored as zero
+    // rather than aborting the query.
+    let score = if score.is_finite() { score } else { 0.0 };
     let mut hit = json!({
         "field": "atom",
         "id": atom.get("id").cloned().unwrap_or(Value::Null),
@@ -819,12 +836,22 @@ impl<'a> Tie<'a> {
     }
 }
 
+/// Finite scores sort as themselves. A missing score stays zero, which is
+/// what a card or a partial record has always sorted as. NaN and Inf sort
+/// last so they cannot outrank a real negative score.
+fn hit_score(hit: &Value) -> f64 {
+    match hit["score"].as_f64() {
+        Some(score) if score.is_finite() => score,
+        Some(_) => f64::NEG_INFINITY,
+        None => 0.0,
+    }
+}
+
 /// Score descending, then [`Tie`]: a total order.
 fn sort_hits(hits: &mut [Value]) {
     hits.sort_by(|a, b| {
-        let sa = a["score"].as_f64().filter(|v| v.is_finite()).unwrap_or(0.0);
-        let sb = b["score"].as_f64().filter(|v| v.is_finite()).unwrap_or(0.0);
-        sb.total_cmp(&sa)
+        hit_score(b)
+            .total_cmp(&hit_score(a))
             .then_with(|| Tie::of_hit(a).order(Tie::of_hit(b)))
     });
 }
@@ -970,11 +997,15 @@ pub fn search_linear_with_ranked<R: Borrow<Record>>(
         }
         let due = record::is_due(atom, now);
         let ts = atom.get("ts").and_then(Value::as_str);
+        let score = relevance
+            + 0.1 * trust_of(atom)
+            + age_weight_ms(ts, now_ms, rank)
+            + if due { 2.0 } else { 0.0 };
+        if !score.is_finite() {
+            continue;
+        }
         best.offer(Candidate {
-            score: relevance
-                + 0.1 * trust_of(atom)
-                + age_weight_ms(ts, now_ms, rank)
-                + if due { 2.0 } else { 0.0 },
+            score,
             tie: Tie::of_atom(atom),
             ordinal,
         });
@@ -1053,6 +1084,66 @@ pub fn search_lexical<R: Borrow<Record>>(
     lexical_hits(ask, index, scorer, Rank::Fused)
 }
 
+fn stem_penalty_shares(have: &[Piece], asked: &[Piece], shares: &[f64]) -> f64 {
+    let mut penalty = 0.0;
+    for (piece, share) in asked.iter().zip(shares) {
+        if !share.is_finite()
+            || *share == 0.0
+            || spelled_as_asked(piece, have)
+            || !shares_stem(piece, have)
+        {
+            continue;
+        }
+        penalty += (1.0 - STEM_MATCH) * share;
+    }
+    penalty
+}
+
+struct CardQuery<'a> {
+    index: &'a crate::bm25::Index,
+    scorer: crate::bm25::Scorer,
+    query: &'a [(String, f64)],
+    asked: &'a [Piece],
+    plain: bool,
+}
+
+/// Score each paragraph once. `tokens` and `pieces` used to each stem the
+/// same lines, and the stem penalty scored the paragraph again per word.
+fn push_card_hits(hits: &mut Vec<Value>, card: &CardQuery<'_>, field: &str, text: &str, bias: f64) {
+    if text.is_empty() {
+        return;
+    }
+    for para in paragraphs(text) {
+        let have = pieces(&para);
+        if have.is_empty() {
+            continue;
+        }
+        let doc: Vec<String> = have.iter().map(|piece| piece.folded.clone()).collect();
+        let shares = card.index.foreign_parts(card.scorer, card.query, &doc);
+        let mut relevance: f64 = shares.iter().copied().sum();
+        if !relevance.is_finite() || relevance == 0.0 {
+            continue;
+        }
+        if card.plain {
+            relevance = (relevance - stem_penalty_shares(&have, card.asked, &shares)).max(0.0);
+        }
+        if relevance == 0.0 || !relevance.is_finite() {
+            continue;
+        }
+        let score = relevance + bias;
+        if !score.is_finite() {
+            continue;
+        }
+        hits.push(json!({
+            "field": field,
+            "id": Value::Null,
+            "kind": field,
+            "text": para,
+            "score": score,
+        }));
+    }
+}
+
 fn lexical_hits<R: Borrow<Record>>(
     ask: &Ask<'_, R>,
     index: &crate::bm25::Index,
@@ -1062,11 +1153,12 @@ fn lexical_hits<R: Borrow<Record>>(
     // Each word asked for once, which is the unweighted query written as a
     // weighted one so both paths score through the same code. The folded
     // form is the posting; the spelling is read again when the hit is weighed.
-    let weighted: Vec<(String, f64)> = pieces(ask.query)
-        .into_iter()
-        .map(|piece| (piece.folded, 1.0))
+    let asked = pieces(ask.query);
+    let weighted: Vec<(String, f64)> = asked
+        .iter()
+        .map(|piece| (piece.folded.clone(), 1.0))
         .collect();
-    bm25_hits(ask, index, &weighted, scorer, rank)
+    bm25_hits(ask, index, &weighted, &asked, scorer, rank)
 }
 
 /// How many of the first pass's hits the relevance model is estimated from.
@@ -1087,24 +1179,33 @@ pub fn search_bm25_expanded<R: Borrow<Record>>(
     index: &crate::bm25::Index,
     documents: &[Vec<String>],
 ) -> Vec<Value> {
-    let qtoks = tokens(ask.query);
-    if qtoks.is_empty() || index.is_empty() {
+    let asked = pieces(ask.query);
+    if asked.is_empty() || index.is_empty() {
         return Vec::new();
     }
+    let qtoks: Vec<String> = asked.iter().map(|piece| piece.folded.clone()).collect();
     let mut first = index.score(&qtoks);
     let tie = |ordinal: usize| {
         ask.atoms
             .get(ordinal)
             .map(|atom| Tie::of_atom(atom.borrow()))
     };
-    first.sort_by(|a, b| {
-        b.1.total_cmp(&a.1).then_with(|| {
-            tie(a.0)
-                .zip(tie(b.0))
-                .map_or(std::cmp::Ordering::Equal, |(x, y)| x.order(y))
-        })
-    });
-    first.truncate(RM3_DOCS);
+    // The same total order a stable full sort uses, including the original
+    // ordinal, so selecting the top [`RM3_DOCS`] names the same documents.
+    let order = |a: &(usize, f64), b: &(usize, f64)| {
+        b.1.total_cmp(&a.1)
+            .then_with(|| {
+                tie(a.0)
+                    .zip(tie(b.0))
+                    .map_or(std::cmp::Ordering::Equal, |(x, y)| x.order(y))
+            })
+            .then_with(|| a.0.cmp(&b.0))
+    };
+    if first.len() > RM3_DOCS {
+        first.select_nth_unstable_by(RM3_DOCS - 1, |a, b| order(a, b));
+        first.truncate(RM3_DOCS);
+    }
+    first.sort_by(|a, b| order(a, b));
     let feedback: Vec<(&[String], f64)> = first
         .iter()
         .filter_map(|(ordinal, score)| {
@@ -1118,6 +1219,7 @@ pub fn search_bm25_expanded<R: Borrow<Record>>(
         ask,
         index,
         &expanded,
+        &asked,
         crate::bm25::Scorer::default(),
         Rank::Fused,
     )
@@ -1128,11 +1230,11 @@ fn bm25_hits<R: Borrow<Record>>(
     ask: &Ask<'_, R>,
     index: &crate::bm25::Index,
     query: &[(String, f64)],
+    asked: &[Piece],
     scorer: crate::bm25::Scorer,
     rank: Rank,
 ) -> Vec<Value> {
-    let asked = pieces(ask.query);
-    let plain = plain_word_query(&asked, query);
+    let plain = plain_word_query(asked, query);
     let Ask {
         user,
         memory,
@@ -1148,28 +1250,15 @@ fn bm25_hits<R: Borrow<Record>>(
     }
 
     let mut hits: Vec<Value> = Vec::new();
+    let card = CardQuery {
+        index,
+        scorer,
+        query,
+        asked,
+        plain,
+    };
     for (field, text, bias) in [("user", user, 0.5), ("memory", memory, 0.25)] {
-        for para in paragraphs(text) {
-            let doc = tokens(&para);
-            let mut relevance = index.score_foreign_weighted_by(scorer, query, &doc);
-            if plain && relevance > 0.0 {
-                let have = pieces(&para);
-                let penalty = stem_penalty(&have, &asked, query, |term, weight| {
-                    index.score_foreign_weighted_by(scorer, &[(term.to_string(), weight)], &doc)
-                });
-                relevance = (relevance - penalty).max(0.0);
-            }
-            if relevance == 0.0 {
-                continue;
-            }
-            hits.push(json!({
-                "field": field,
-                "id": Value::Null,
-                "kind": field,
-                "text": para,
-                "score": relevance + bias,
-            }));
-        }
+        push_card_hits(&mut hits, &card, field, text, bias);
     }
 
     // Only the best `limit` atoms are built; nothing below them can reach the
@@ -1194,19 +1283,23 @@ fn bm25_hits<R: Borrow<Record>>(
         if !serves(atom, set, kind, now) {
             return;
         }
-        if plain {
+        if plain && stemming() {
             let have = atom_pieces(atom);
-            let penalty = stem_penalty(&have, &asked, query, |term, weight| {
+            let penalty = stem_penalty(&have, asked, query, |term, weight| {
                 index.term_share(scorer, ordinal, term, weight)
             });
             relevance = (relevance - penalty).max(0.0);
         }
-        if relevance == 0.0 {
+        if !relevance.is_finite() || relevance == 0.0 {
             return;
         }
         let ts = atom.get("ts").and_then(Value::as_str);
+        let score = relevance + 0.1 * trust_of(atom) + age_weight_ms(ts, now_ms, rank);
+        if !score.is_finite() {
+            return;
+        }
         best.offer(Candidate {
-            score: relevance + 0.1 * trust_of(atom) + age_weight_ms(ts, now_ms, rank),
+            score,
             tie: Tie::of_atom(atom),
             ordinal,
         });
@@ -1250,28 +1343,15 @@ pub fn search_bm25_ranked_bounded<R: Borrow<Record>>(
     } = *ask;
     let scorer = crate::bm25::Scorer::default();
     let mut hits: Vec<Value> = Vec::new();
+    let card = CardQuery {
+        index,
+        scorer,
+        query: &query,
+        asked: &asked,
+        plain,
+    };
     for (field, text, bias) in [("user", user, 0.5), ("memory", memory, 0.25)] {
-        for para in paragraphs(text) {
-            let doc = tokens(&para);
-            let mut relevance = index.score_foreign_weighted_by(scorer, &query, &doc);
-            if plain && relevance > 0.0 {
-                let have = pieces(&para);
-                let penalty = stem_penalty(&have, &asked, &query, |term, weight| {
-                    index.score_foreign_weighted_by(scorer, &[(term.to_string(), weight)], &doc)
-                });
-                relevance = (relevance - penalty).max(0.0);
-            }
-            if relevance == 0.0 {
-                continue;
-            }
-            hits.push(json!({
-                "field": field,
-                "id": Value::Null,
-                "kind": field,
-                "text": para,
-                "score": relevance + bias,
-            }));
-        }
+        push_card_hits(&mut hits, &card, field, text, bias);
     }
     let now_ms = clock::parse_millis(now);
     let max_age = match rank {
@@ -1289,20 +1369,23 @@ pub fn search_bm25_ranked_bounded<R: Borrow<Record>>(
                 && atom.get("trust").is_none())
                 && serves(atom, set, kind, now)
             {
-                if plain {
+                if plain && stemming() {
                     let have = atom_pieces(atom);
                     let penalty = stem_penalty(&have, &asked, &query, |term, weight| {
                         index.term_share(scorer, ordinal, term, weight)
                     });
                     relevance = (relevance - penalty).max(0.0);
                 }
-                if relevance > 0.0 {
+                if relevance.is_finite() && relevance > 0.0 {
                     let ts = atom.get("ts").and_then(Value::as_str);
-                    best.offer(Candidate {
-                        score: relevance + 0.1 * trust_of(atom) + age_weight_ms(ts, now_ms, rank),
-                        tie: Tie::of_atom(atom),
-                        ordinal,
-                    });
+                    let score = relevance + 0.1 * trust_of(atom) + age_weight_ms(ts, now_ms, rank);
+                    if score.is_finite() {
+                        best.offer(Candidate {
+                            score,
+                            tie: Tie::of_atom(atom),
+                            ordinal,
+                        });
+                    }
                 }
             }
         }
@@ -1488,16 +1571,92 @@ pub fn max_sim(query: &[Vec<f32>], document: &[Vec<f32>]) -> f64 {
     if query.is_empty() || document.is_empty() {
         return 0.0;
     }
-    query
-        .iter()
-        .map(|term| {
-            document
-                .iter()
-                .map(|token| cosine(term, token))
-                .fold(f64::MIN, f64::max)
-        })
-        .filter(|best| *best > f64::MIN)
-        .sum()
+    // Norms are a property of each token, not of the pair. Recomputing them
+    // inside every cosine was the whole inner product.
+    let qn: Vec<f64> = query.iter().map(|term| l2_sq(term)).collect();
+    let dn: Vec<f64> = document.iter().map(|token| l2_sq(token)).collect();
+    let mut total = 0.0;
+    for (term, &left_sq) in query.iter().zip(&qn) {
+        let mut best = f64::MIN;
+        for (token, &right_sq) in document.iter().zip(&dn) {
+            let score = cosine_known_norms(term, left_sq, token, right_sq);
+            if score > best {
+                best = score;
+            }
+        }
+        if best > f64::MIN {
+            total += best;
+        }
+    }
+    total
+}
+
+fn l2_sq(v: &[f32]) -> f64 {
+    let mut n0 = 0.0f64;
+    let mut n1 = 0.0f64;
+    let mut n2 = 0.0f64;
+    let mut n3 = 0.0f64;
+    let chunks = v.chunks_exact(4);
+    let rem = chunks.remainder();
+    for a in chunks {
+        let (a0, a1, a2, a3) = (
+            f64::from(a[0]),
+            f64::from(a[1]),
+            f64::from(a[2]),
+            f64::from(a[3]),
+        );
+        n0 += a0 * a0;
+        n1 += a1 * a1;
+        n2 += a2 * a2;
+        n3 += a3 * a3;
+    }
+    let mut norm = (n0 + n1) + (n2 + n3);
+    for &a in rem {
+        let a = f64::from(a);
+        norm += a * a;
+    }
+    norm
+}
+
+fn dot_f64(left: &[f32], right: &[f32]) -> f64 {
+    let mut d0 = 0.0f64;
+    let mut d1 = 0.0f64;
+    let mut d2 = 0.0f64;
+    let mut d3 = 0.0f64;
+    let lc = left.chunks_exact(4);
+    let rc = right.chunks_exact(4);
+    let lrem = lc.remainder();
+    let rrem = rc.remainder();
+    for (a, b) in lc.zip(rc) {
+        d0 += f64::from(a[0]) * f64::from(b[0]);
+        d1 += f64::from(a[1]) * f64::from(b[1]);
+        d2 += f64::from(a[2]) * f64::from(b[2]);
+        d3 += f64::from(a[3]) * f64::from(b[3]);
+    }
+    let mut dot = (d0 + d1) + (d2 + d3);
+    for (&a, &b) in lrem.iter().zip(rrem) {
+        dot += f64::from(a) * f64::from(b);
+    }
+    dot
+}
+
+fn cosine_known_norms(left: &[f32], left_sq: f64, right: &[f32], right_sq: f64) -> f64 {
+    if left.len() != right.len() || left.is_empty() {
+        return 0.0;
+    }
+    if !left_sq.is_finite() || !right_sq.is_finite() || left_sq <= 0.0 || right_sq <= 0.0 {
+        return 0.0;
+    }
+    let dot = dot_f64(left, right);
+    if !dot.is_finite() {
+        return 0.0;
+    }
+    let out = dot / (left_sq.sqrt() * right_sq.sqrt());
+    if out.is_finite() {
+        out
+    } else {
+        0.0
+    }
 }
 
 /// The dense ballot. Atoms without a stored vector are skipped, not scored
@@ -1939,6 +2098,16 @@ mod tests {
         assert!(half < scored, "{half} vs {scored}");
         assert_eq!(max_sim(&[], std::slice::from_ref(&a)), 0.0);
         assert_eq!(max_sim(std::slice::from_ref(&a), &[]), 0.0);
+        let long_q = vec![0.2f32, -0.4, 0.6, 0.1, 0.3, -0.2, 0.8];
+        let long_d = vec![0.1f32, 0.2, -0.3, 0.7, 0.0, 0.4, -0.1];
+        let cached = max_sim(std::slice::from_ref(&long_q), std::slice::from_ref(&long_d));
+        let direct = cosine(&long_q, &long_d);
+        assert!(
+            (cached - direct).abs() <= 1e-12,
+            "cached norms {cached} vs cosine {direct}"
+        );
+        assert_eq!(cosine(&[f32::NAN, 1.0], &[1.0, 0.0]), 0.0);
+        assert!(search_dense(&ask("", "", &[], "q", 5, None), &[f32::NAN, 1.0]).is_empty());
     }
 
     /// A hit with a key and a score, for the fusion tests.
@@ -2737,25 +2906,24 @@ pub fn merge_ballots_ranked(
             }
         }
         let mut sorted = ranked.clone();
-        sorted.sort_by(|a, b| {
-            let wa = weights[a];
-            let wb = weights[b];
-            wb.partial_cmp(&wa)
-                .unwrap_or(std::cmp::Ordering::Equal)
-                .then_with(|| order[a].cmp(&order[b]))
-        });
+        sorted
+            .sort_by(|a, b| cmp_desc(weights[a], weights[b]).then_with(|| order[a].cmp(&order[b])));
         ranked = sorted;
     }
 
-    let items: Vec<crate::mmr::Ranked> = ranked
-        .iter()
-        .map(|key| crate::mmr::Ranked {
-            id: key.clone(),
-            rel: weights[key],
-            tokens: raw_tokens(by_key[key]["text"].as_str().unwrap_or("")),
-        })
-        .collect();
-    let order = panel.rerank(&items, 0.7);
+    let order = if panel.diversify == crate::panel::Diversify::None {
+        ranked.clone()
+    } else {
+        let items: Vec<crate::mmr::Ranked> = ranked
+            .iter()
+            .map(|key| crate::mmr::Ranked {
+                id: key.clone(),
+                rel: weights[key],
+                tokens: raw_tokens(by_key[key]["text"].as_str().unwrap_or("")),
+            })
+            .collect();
+        panel.rerank(&items, 0.7)
+    };
     // How many ballots named each hit, out of how many ran: two lists
     // agreeing is the panel's reason to exist, and a reader that wants
     // only what the ballots agree on can ask for `ballots >= 2`.
@@ -2792,6 +2960,17 @@ pub fn merge_ballots_ranked(
         })
         .take(limit)
         .collect()
+}
+
+/// Higher finite weight first. Non-finite weights compare equal and sort
+/// last, so a decay that overflows cannot panic the fuse.
+fn cmp_desc(a: f64, b: f64) -> std::cmp::Ordering {
+    match (a.is_finite(), b.is_finite()) {
+        (true, true) => b.partial_cmp(&a).unwrap_or(std::cmp::Ordering::Equal),
+        (true, false) => std::cmp::Ordering::Less,
+        (false, true) => std::cmp::Ordering::Greater,
+        (false, false) => std::cmp::Ordering::Equal,
+    }
 }
 
 /// Tokens with the stopwords kept, which is what a similarity wants.

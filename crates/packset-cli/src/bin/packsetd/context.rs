@@ -6,8 +6,10 @@
 //! directory right now, so neither can quietly become the other.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::io::Read;
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Command, Stdio};
+use std::time::{Duration, Instant};
 
 use serde_json::{json, Value};
 
@@ -67,18 +69,145 @@ fn read_text(path: &Path) -> String {
     std::fs::read_to_string(path).unwrap_or_default()
 }
 
+/// How long one git invocation may run. A credential prompt or an index
+/// lock would otherwise hold the worker until the seat kills it.
+const GIT_TIMEOUT: Duration = Duration::from_secs(5);
+
 fn git_line(cwd: &Path, args: &[&str]) -> Option<String> {
-    let out = Command::new("git")
-        .arg("-C")
-        .arg(cwd)
-        .args(args)
-        .output()
-        .ok()?;
+    let out = git_output(cwd, args).ok()?;
     if !out.status.success() {
         return None;
     }
     let text = String::from_utf8_lossy(&out.stdout).trim().to_string();
     (!text.is_empty()).then_some(text)
+}
+
+fn git_output(cwd: &Path, args: &[&str]) -> Result<std::process::Output, &'static str> {
+    let mut full = Vec::with_capacity(args.len() + 2);
+    full.push("-C");
+    let cwd_text = cwd.display().to_string();
+    full.push(cwd_text.as_str());
+    full.extend_from_slice(args);
+    bounded_output("git", &full, GIT_TIMEOUT)
+}
+
+/// Run `program` and collect its output, killing it when `timeout` passes
+/// or either stream passes its cap. `Err` is why it did not finish.
+fn bounded_output(
+    program: &str,
+    args: &[&str],
+    timeout: Duration,
+) -> Result<std::process::Output, &'static str> {
+    let mut child = command(program)
+        .args(args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(|_| "could not start")?;
+    let mut stdout_pipe = child.stdout.take().ok_or("could not start")?;
+    let mut stderr_pipe = child.stderr.take().ok_or("could not start")?;
+    let capped = std::sync::atomic::AtomicBool::new(false);
+    let (stdout, stderr, status) = std::thread::scope(|scope| {
+        let out_reader = scope.spawn(|| read_capped(&mut stdout_pipe, 8 * 1024 * 1024, &capped));
+        let err_reader = scope.spawn(|| read_capped(&mut stderr_pipe, 64 * 1024, &capped));
+        let status = wait_bounded(&mut child, timeout, &capped);
+        (
+            out_reader.join().unwrap_or_default(),
+            err_reader.join().unwrap_or_default(),
+            status,
+        )
+    });
+    if capped.load(std::sync::atomic::Ordering::Relaxed) {
+        return Err("output capped");
+    }
+    let status = status.ok_or("timed out")?;
+    Ok(std::process::Output {
+        status,
+        stdout,
+        stderr,
+    })
+}
+
+fn read_capped(
+    reader: &mut impl Read,
+    cap: usize,
+    capped: &std::sync::atomic::AtomicBool,
+) -> Vec<u8> {
+    let mut buf = Vec::new();
+    let mut tmp = [0u8; 8192];
+    while buf.len() < cap {
+        let room = (cap - buf.len()).min(tmp.len());
+        match reader.read(&mut tmp[..room]) {
+            Ok(0) => return buf,
+            Ok(n) => buf.extend_from_slice(&tmp[..n]),
+            Err(err) if err.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(_) => return buf,
+        }
+    }
+    let mut extra = [0u8; 1];
+    loop {
+        match reader.read(&mut extra) {
+            Ok(0) => return buf,
+            Ok(_) => {
+                capped.store(true, std::sync::atomic::Ordering::Relaxed);
+                return buf;
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(_) => return buf,
+        }
+    }
+}
+
+fn wait_bounded(
+    child: &mut std::process::Child,
+    timeout: Duration,
+    capped: &std::sync::atomic::AtomicBool,
+) -> Option<std::process::ExitStatus> {
+    let deadline = Instant::now() + timeout;
+    let mut sleep_us = 250u64;
+    loop {
+        if capped.load(std::sync::atomic::Ordering::Relaxed) || Instant::now() >= deadline {
+            stop_child(child);
+            return None;
+        }
+        match child.try_wait() {
+            Ok(Some(status)) => return Some(status),
+            Ok(None) => {
+                std::thread::sleep(Duration::from_micros(sleep_us));
+                sleep_us = (sleep_us * 2).min(10_000);
+            }
+            Err(_) => {
+                stop_child(child);
+                return None;
+            }
+        }
+    }
+}
+
+/// A new process group, so a shell's children are in the group we stop.
+fn command(program: &str) -> Command {
+    let mut cmd = Command::new(program);
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        cmd.process_group(0);
+    }
+    cmd
+}
+
+/// Kill `child` and every process in its group. A grandchild that inherited
+/// the pipes would otherwise keep the reader blocked after the parent was gone.
+fn stop_child(child: &mut std::process::Child) {
+    #[cfg(unix)]
+    {
+        let pid = child.id() as i32;
+        unsafe {
+            libc::kill(-pid, libc::SIGKILL);
+        }
+    }
+    let _ = child.kill();
+    let _ = child.wait();
 }
 
 /// The repository toplevel, or nothing when this is not a work tree.
@@ -425,12 +554,7 @@ pub fn is_ignored(rel: &str, patterns: &[String]) -> bool {
 }
 
 fn git_ls_files(root: &Path) -> Result<Vec<String>, String> {
-    let out = Command::new("git")
-        .arg("-C")
-        .arg(root)
-        .args(["ls-files", "-z"])
-        .output()
-        .map_err(|e| e.to_string())?;
+    let out = git_output(root, &["ls-files", "-z"]).map_err(str::to_string)?;
     if !out.status.success() {
         let err = String::from_utf8_lossy(&out.stderr).trim().to_string();
         return Err(if err.is_empty() {
@@ -496,7 +620,7 @@ pub fn repo_map(cwd: &Path) -> Value {
                 "count": 0,
                 "files": [],
                 "tree": [],
-            })
+            });
         }
     };
     let patterns = ignore_patterns(&root);
@@ -588,6 +712,31 @@ pub fn skills_payload(cwd: &Path, home: &Path, name: Option<&str>) -> Value {
 mod tests {
     use super::*;
     use std::fs;
+
+    #[test]
+    fn a_stuck_command_is_killed_at_the_deadline() {
+        let dir = tempfile::tempdir().unwrap();
+        let pidfile = dir.path().join("pid");
+        let script = dir.path().join("stuck");
+        crate::test_support::write_executable(
+            &script,
+            format!("#!/bin/sh\necho $$ > '{}'\nsleep 30\n", pidfile.display()),
+        );
+        let started = Instant::now();
+        let err = bounded_output(
+            &script.display().to_string(),
+            &[],
+            Duration::from_millis(300),
+        )
+        .expect_err("a sleep was treated as a finished command");
+        let elapsed = started.elapsed();
+        assert_eq!(err, "timed out");
+        assert!(
+            elapsed < Duration::from_secs(2),
+            "the deadline did not stop the command: {elapsed:?}"
+        );
+        assert!(pidfile.is_file(), "the command never started");
+    }
 
     #[test]
     fn frontmatter_is_one_level_and_quotes_come_off() {

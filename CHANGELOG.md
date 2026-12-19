@@ -4,6 +4,19 @@ Versions follow semver at 0.x: a minor bump is a feature, a patch is a fix.
 
 <!-- towncrier release notes start -->
 
+## 0.20.0 (2026-12-18)
+
+### Features
+
+- `search`, `due`, `accessions`, `islands`, `hubs`, and `status` accept `--json` for single-object JSON stdout (refusing `--json` with `--capnp`).
+
+### Fixes
+
+- Distinguish lessons across seat, home, horizon, persona, project, and validity axes in `packsetd` dedup (`same_claim` / `lesson_axes_match`) and canonicalize whitespace so spacing-only retries do not mint superseding duplicates (fixes `ljos-87uf`).
+- Harden `packsetd` concurrency, wire/HTTP framing, and milli index updates; retry dead pooled keep-alive GET sockets once in `packset-client`; and harden `packset-mcp` and CLI BrokenPipe handling.
+- Replace quadratic isolate PageRank updates in `island::hubs` with linear dangling-mass distribution, guard non-finite weights and out-of-bounds BM25 posting ordinals, and cache `PACKSET_STEM` lookup with single-pass card tokenization.
+
+
 ## 0.19.3 (2026-12-16)
 
 ### Fixes

@@ -61,16 +61,24 @@ pub fn dpp_rerank(items: &[Ranked], k: usize) -> Vec<String> {
         bounds.push((start, arena.len()));
     }
     let tokens = |i: usize| &arena[bounds[i].0..bounds[i].1];
+    let rel_of = |i: usize| {
+        let rel = items[i].rel;
+        if rel.is_finite() {
+            rel
+        } else {
+            0.0
+        }
+    };
 
     // Row-major symmetric PSD kernel L_ij = rel_i * rel_j * Jaccard(T_i, T_j).
     let mut kernel = vec![0.0_f64; n * n];
     for i in 0..n {
         let ti = tokens(i);
-        let ri = items[i].rel;
+        let ri = rel_of(i);
         let diag_sim = if ti.is_empty() { 0.0 } else { 1.0 };
         kernel[i * n + i] = ri * ri * diag_sim;
         for j in (i + 1)..n {
-            let v = ri * items[j].rel * sorted_jaccard(ti, tokens(j));
+            let v = ri * rel_of(j) * sorted_jaccard(ti, tokens(j));
             kernel[i * n + j] = v;
             kernel[j * n + i] = v;
         }
@@ -113,7 +121,7 @@ pub fn dpp_rerank(items: &[Ranked], k: usize) -> Vec<String> {
         chosen[best] = true;
         selected.push(best);
 
-        if best_gain <= 1e-15 {
+        if !best_gain.is_finite() || best_gain <= 1e-15 {
             singular = true;
             continue;
         }
@@ -354,5 +362,23 @@ mod tests {
         for keep in [1, 5, 12, 24] {
             assert_eq!(dpp_rerank(&items, keep), ref_dpp_rerank(&items, keep));
         }
+    }
+
+    #[test]
+    fn a_non_finite_relevance_does_not_panic_and_loses_to_a_real_one() {
+        let items = vec![
+            Ranked {
+                id: "nan".into(),
+                rel: f64::NAN,
+                tokens: ["review", "open"].into_iter().map(str::to_string).collect(),
+            },
+            Ranked {
+                id: "ok".into(),
+                rel: 1.0,
+                tokens: ["pin", "zircon"].into_iter().map(str::to_string).collect(),
+            },
+        ];
+        assert_eq!(dpp_rerank(&items, 2), vec!["ok", "nan"]);
+        assert!(dpp_rerank(&[], 3).is_empty());
     }
 }

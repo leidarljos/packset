@@ -114,6 +114,7 @@ impl AppendLog {
             good = pos + n;
         }
         self.file.set_len(good)?;
+        self.file.sync_all()?;
         self.len = good;
         self.file.seek(SeekFrom::Start(good))?;
         Ok(())

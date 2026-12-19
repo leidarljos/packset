@@ -47,10 +47,7 @@ const FIELD: &str = "  ";
 
 fn main() -> std::process::ExitCode {
     // A closed pipe ends the run quietly, so `packset status | head` is not a panic.
-    // SAFETY: resetting a signal disposition before any thread is spawned.
-    unsafe {
-        libc::signal(libc::SIGPIPE, libc::SIG_DFL);
-    }
+    ignore_broken_pipe();
     match run() {
         Ok(()) => std::process::ExitCode::SUCCESS,
         Err(err) => {
@@ -392,6 +389,18 @@ fn parse(verb: &str, takes: &Spec, args: &[String]) -> anyhow::Result<Parsed> {
             if value.trim().is_empty() {
                 anyhow::bail!("{verb}: {flag} needs a value\n\n{}", verb_usage(verb));
             }
+            // A timestamp or a rank the writer would refuse is refused here.
+            // The call is not made, so a typo does not wait out the timeout
+            // and does not look like a writer that is down.
+            if flag == "--as-of" && packset_core::clock::canonicalize(&value).is_none() {
+                anyhow::bail!("{verb}: as_of must be a timestamp\n\n{}", verb_usage(verb));
+            }
+            if flag == "--rank" && packset_core::search::Rank::parse(Some(&value)).is_err() {
+                anyhow::bail!(
+                    "{verb}: rank must be fused or relevance\n\n{}",
+                    verb_usage(verb)
+                );
+            }
             out.values.push((flag, value));
             continue;
         }
@@ -544,10 +553,15 @@ fn client() -> anyhow::Result<PacksetClient> {
 /// purpose: writer management answers about the port even when a named
 /// PACKSET_URL points the data commands elsewhere.
 fn is_ours(port: u16) -> bool {
-    // One probe. The retrying health call waits out the client budget on a
-    // refused connection and starts a writer when PACKSET_HOME is set.
+    // One probe, inside the startup budget. `health_once` would wait out
+    // the client timeout, thirty seconds unless the seat set a shorter one,
+    // on a port that accepts and then says nothing.
+    ours_within(port, STARTUP)
+}
+
+fn ours_within(port: u16, budget: Duration) -> bool {
     PacksetClient::new(format!("http://127.0.0.1:{port}"))
-        .health_once()
+        .health_once_within(budget)
         .is_ok_and(|body| OURS.iter().any(|name| body.trim_start().starts_with(name)))
 }
 
@@ -926,12 +940,28 @@ fn wait_for_owned(mut held: OwnedHold) -> anyhow::Result<()> {
 /// listener, so a seat that asks the moment `ensure` returns can still be
 /// refused. Wait for `/health` to say it is ours, within the startup budget.
 fn wait_healthy(port: u16) -> anyhow::Result<()> {
-    let deadline = Instant::now() + STARTUP;
+    wait_healthy_for(port, STARTUP)
+}
+
+/// Wait until `/health` names our writer, and no longer than `budget`.
+///
+/// A probe uses the time still left, not the client's thirty-second
+/// timeout. A port that accepts and stays silent spends the budget once.
+fn wait_healthy_for(port: u16, budget: Duration) -> anyhow::Result<()> {
+    let deadline = Instant::now() + budget;
     while Instant::now() < deadline {
-        if is_ours(port) {
+        let left = deadline.saturating_duration_since(Instant::now());
+        if left < Duration::from_millis(1) {
+            break;
+        }
+        if ours_within(port, left) {
             return Ok(());
         }
-        std::thread::sleep(Duration::from_millis(50));
+        let left = deadline.saturating_duration_since(Instant::now());
+        if left < Duration::from_millis(1) {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(50).min(left));
     }
     anyhow::bail!("127.0.0.1:{port} is bound but /health does not answer as packsetd")
 }
@@ -1055,24 +1085,83 @@ fn writer_down(port: u16) -> String {
     format!("writer is not running on 127.0.0.1:{port}; packset ensure starts it")
 }
 
+/// Whether `base` is this seat's loopback writer and that port is closed.
+fn local_writer_down(base: &str, port: u16, listening: bool) -> Option<String> {
+    if base == format!("http://127.0.0.1:{port}") && !listening {
+        Some(writer_down(port))
+    } else {
+        None
+    }
+}
+
+/// A read of the local writer fails at once when nothing is listening.
+///
+/// The client's read retries a refusal and, when `PACKSET_HOME` is set,
+/// starts a writer. Search already refused that wait. The other read verbs
+/// take the same path, so `packset due` on a stopped writer is one sentence
+/// and does not spawn `packsetd`.
+fn require_local_writer(held: &PacksetClient) -> anyhow::Result<()> {
+    if let Some(line) = local_writer_down(held.base(), port(), procfs::listening(port())) {
+        anyhow::bail!("{line}");
+    }
+    Ok(())
+}
+
+/// `true` when `text` is the panic from a closed stdout.
+fn broken_pipe_message(text: &str) -> bool {
+    text.contains("Broken pipe")
+}
+
+fn broken_pipe_io(err: &std::io::Error) -> bool {
+    err.kind() == std::io::ErrorKind::BrokenPipe
+}
+
+/// Restore the Unix default for `SIGPIPE`, and if a print still panics
+/// because something put the signal back to ignore, leave without a
+/// backtrace. `packset status | head` is a closed pipe, not a bug.
+fn ignore_broken_pipe() {
+    // SAFETY: the disposition is set before any other thread is spawned.
+    unsafe {
+        libc::signal(libc::SIGPIPE, libc::SIG_DFL);
+    }
+    let previous = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |info| {
+        if broken_pipe_message(&info.to_string()) {
+            std::process::exit(0);
+        }
+        previous(info);
+    }));
+}
+
 fn print_url(port: u16) {
     println!("PACKSET_URL=http://127.0.0.1:{port}");
     println!("INSIDE_MEMORY_URL=http://127.0.0.1:{port}");
 }
 
+fn write_stdout(bytes: &[u8]) -> anyhow::Result<()> {
+    let mut out = std::io::stdout().lock();
+    if let Err(err) = out.write_all(bytes).and_then(|()| out.flush()) {
+        // The signal handler usually ends the process inside the write.
+        // When it does not, a closed pipe is still a finished run.
+        if broken_pipe_io(&err) {
+            return Ok(());
+        }
+        return Err(err.into());
+    }
+    Ok(())
+}
+
 fn write_capnp_stdout(path: &str, value: &serde_json::Value) -> anyhow::Result<()> {
     let bytes = packset_core::wire::encode_http_envelope(200, path, value)
         .map_err(|e| anyhow::anyhow!(e))?;
-    let mut out = std::io::stdout().lock();
-    out.write_all(&bytes)?;
-    out.flush()?;
-    Ok(())
+    write_stdout(&bytes)
 }
 
 /// One JSON object and a newline. Stdout carries nothing else.
 fn write_json_stdout(value: &serde_json::Value) -> anyhow::Result<()> {
-    println!("{}", serde_json::to_string(value)?);
-    Ok(())
+    let mut line = serde_json::to_string(value)?;
+    line.push('\n');
+    write_stdout(line.as_bytes())
 }
 
 /// The directory this ensure will open. The same resolution the writer uses.
@@ -1210,6 +1299,11 @@ fn status(
 
 fn pin(name: Option<&str>) -> anyhow::Result<()> {
     let client = client()?;
+    // Setting a pin may start the writer the seat named. Reading one must
+    // not: a stopped writer is one sentence.
+    if name.is_none() {
+        require_local_writer(&client)?;
+    }
     let workspace = workspace(None)?;
     let answer = match name {
         Some(name) => client.set_pin(&workspace, name)?,
@@ -1232,8 +1326,9 @@ fn pin(name: Option<&str>) -> anyhow::Result<()> {
 fn citers(accession: Option<&str>, given: Option<&str>) -> anyhow::Result<()> {
     let accession =
         accession.ok_or_else(|| anyhow::anyhow!("name an accession: packset citers ACCESSION"))?;
-    let workspace = workspace(given)?;
     let held = client()?;
+    require_local_writer(&held)?;
+    let workspace = workspace(given)?;
     let found = held.citers(&workspace, accession)?;
     if found.is_empty() {
         let live = held
@@ -1280,8 +1375,9 @@ fn export(args: &Args) -> anyhow::Result<()> {
         .value("--into")
         .map(std::path::PathBuf::from)
         .ok_or_else(|| anyhow::anyhow!("export needs --into DIR"))?;
-    let workspace = workspace(args.first())?;
     let held = client()?;
+    require_local_writer(&held)?;
+    let workspace = workspace(args.first())?;
     let atoms = held.atoms(&workspace)?;
     // The accessions come from the endpoint that already answers this, rather
     // than from a copy of the rule for what an accession looks like. Two
@@ -1353,9 +1449,7 @@ fn search(args: &Args) -> anyhow::Result<()> {
     let held = client()?;
     // Before the workspace lookup. That lookup asks the writer, and a
     // refused connection there would wait out the budget.
-    if held.base() == format!("http://127.0.0.1:{}", port()) && !procfs::listening(port()) {
-        anyhow::bail!("{}", writer_down(port()));
-    }
+    require_local_writer(&held)?;
     let workspace = workspace(args.value("--workspace"))?;
     eprintln!("packset: workspace {workspace}");
     let found = held.search_ranked(
@@ -1388,7 +1482,7 @@ fn search(args: &Args) -> anyhow::Result<()> {
         eprintln!("packset: no claims matched {query:?} in {workspace}");
     }
     if args.switch("--json") {
-        return write_json_stdout(&serde_json::json!({ "hits": found.hits }));
+        return write_json_stdout(&search_object(&found));
     }
     for hit in found.hits {
         let id = hit.id.as_deref().unwrap_or("-");
@@ -1471,9 +1565,11 @@ fn retract(args: &Args) -> anyhow::Result<()> {
 }
 
 fn due(given: Option<&str>, json: bool) -> anyhow::Result<()> {
+    let client = client()?;
+    require_local_writer(&client)?;
     let workspace = workspace(given)?;
     let now = packset_core::clock::utcnow();
-    let held = client()?.atoms_without_vectors(&workspace, None)?;
+    let held = client.atoms_without_vectors(&workspace, None)?;
     let mut atoms: Vec<serde_json::Value> = held
         .iter()
         .filter(|a| {
@@ -1518,8 +1614,10 @@ fn due(given: Option<&str>, json: bool) -> anyhow::Result<()> {
 /// One line per island: size, then the first claim in it.
 /// One line per hub: score, links, id, text.
 fn hubs(given: Option<&str>, json: bool) -> anyhow::Result<()> {
+    let client = client()?;
+    require_local_writer(&client)?;
     let workspace = workspace(given)?;
-    let body = client()?.hubs(&workspace, 10)?;
+    let body = client.hubs(&workspace, 10)?;
     if json {
         return write_json_stdout(&hub_object(&body));
     }
@@ -1536,8 +1634,10 @@ fn hubs(given: Option<&str>, json: bool) -> anyhow::Result<()> {
 }
 
 fn islands(given: Option<&str>, json: bool) -> anyhow::Result<()> {
+    let client = client()?;
+    require_local_writer(&client)?;
     let workspace = workspace(given)?;
-    let body = client()?.islands(&workspace)?;
+    let body = client.islands(&workspace)?;
     let rows = body
         .get("islands")
         .and_then(serde_json::Value::as_array)
@@ -1636,9 +1736,11 @@ fn island(args: &Args) -> anyhow::Result<()> {
     if cue.is_empty() {
         anyhow::bail!("island: pass the cue, the task or question at hand");
     }
+    let client = client()?;
+    require_local_writer(&client)?;
     let workspace = workspace(args.value("--workspace"))?;
     let mode = ppr.then_some("ppr");
-    let body = client()?.activate_mode(&workspace, &cue, 24, firing, None, mode)?;
+    let body = client.activate_mode(&workspace, &cue, 24, firing, None, mode)?;
     let rows = body["island"].as_array().map(Vec::as_slice).unwrap_or(&[]);
     if rows.is_empty() {
         eprintln!("{}", island_empty_line(&workspace, &cue, &body));
@@ -1716,10 +1818,12 @@ fn nothing_live_line(ts: &str) -> String {
 
 /// Live-now atoms, or those live at `--as-of`, one JSON object a line (or Cap'n Proto with `--capnp`).
 fn atoms(args: &Args) -> anyhow::Result<()> {
+    let client = client()?;
+    require_local_writer(&client)?;
     let workspace = workspace(args.first())?;
     let as_of = args.value("--as-of");
     eprintln!("packset: workspace {workspace}");
-    let found = client()?.atoms_as_of(&workspace, as_of)?;
+    let found = client.atoms_as_of(&workspace, as_of)?;
     if args.switch("--capnp") {
         return write_capnp_stdout("/v1/atoms", &serde_json::json!({ "atoms": found }));
     }
@@ -1735,8 +1839,10 @@ fn atoms(args: &Args) -> anyhow::Result<()> {
 }
 
 fn accessions(given: Option<&str>, capnp: bool, json: bool) -> anyhow::Result<()> {
+    let client = client()?;
+    require_local_writer(&client)?;
     let workspace = workspace(given)?;
-    let list = client()?.accessions(&workspace)?;
+    let list = client.accessions(&workspace)?;
     if capnp || json {
         let body = serde_json::json!({ "workspace": workspace, "accessions": list });
         if capnp {
@@ -1748,6 +1854,21 @@ fn accessions(given: Option<&str>, capnp: bool, json: bool) -> anyhow::Result<()
         println!("{accession}");
     }
     Ok(())
+}
+
+/// `search --json`: the hits, plus the stage names when the writer sent them.
+///
+/// A text search prints `rerank` and `rank` on stderr. The object keeps
+/// them on stdout so a reader of the JSON sees the same stage.
+fn search_object(answer: &packset_client::SearchAnswer) -> serde_json::Value {
+    let mut body = serde_json::json!({ "hits": answer.hits });
+    if let Some(stage) = answer.rerank.as_deref().filter(|stage| !stage.is_empty()) {
+        body["rerank"] = serde_json::json!(stage);
+    }
+    if let Some(rank) = answer.rank.as_deref().filter(|rank| !rank.is_empty()) {
+        body["rank"] = serde_json::json!(rank);
+    }
+    body
 }
 
 /// `due`'s rows: `due_at`, id, text. The same three fields the text line prints.
@@ -1800,7 +1921,7 @@ fn hub_object(body: &serde_json::Value) -> serde_json::Value {
 
 #[cfg(test)]
 mod tests {
-    use super::{parse, spec, verb_usage, Args, Parsed};
+    use super::{parse, search_object, spec, verb_usage, Args, Parsed};
 
     #[allow(dead_code)]
     mod support {
@@ -1982,6 +2103,39 @@ mod tests {
         assert!(err.contains("--workspace needs a value"), "{err}");
         let err = refused("export", &["--into="]);
         assert!(err.contains("--into needs a value"), "{err}");
+    }
+
+    #[test]
+    fn search_json_keeps_the_stage_names() {
+        let answer = packset_client::SearchAnswer {
+            hits: vec![packset_client::Hit {
+                id: Some("a".into()),
+                text: "ballots".into(),
+                score: 1.0,
+                kind: "lesson".into(),
+                ts: None,
+                entities: vec![],
+                ballots: None,
+                of: None,
+                rerank_score: Some(0.5),
+                labels: vec![],
+            }],
+            rerank: Some("cross-encoder".into()),
+            rank: Some("relevance".into()),
+        };
+        let body = search_object(&answer);
+        assert_eq!(body["rerank"], "cross-encoder");
+        assert_eq!(body["rank"], "relevance");
+        assert_eq!(body["hits"][0]["rerank_score"], 0.5);
+        let plain = packset_client::SearchAnswer {
+            hits: vec![],
+            rerank: None,
+            rank: None,
+        };
+        let body = search_object(&plain);
+        assert!(body.get("rerank").is_none());
+        assert!(body.get("rank").is_none());
+        assert_eq!(body["hits"].as_array().map(Vec::len), Some(0));
     }
 
     #[test]
@@ -2387,5 +2541,115 @@ mod tests {
         assert!(err.contains("cargo build --release -p packset"), "{err}");
         assert!(!err.contains("packset-daemon"), "{err}");
         assert!(!err.contains("packset-cli"), "{err}");
+    }
+
+    #[test]
+    fn a_bad_rank_or_timestamp_is_refused_before_a_writer() {
+        let err = refused("search", &["--rank", "relevence", "fusion"]);
+        assert!(err.contains("rank must be fused or relevance"), "{err}");
+        assert!(!err.contains("writer is not running"), "{err}");
+        let err = refused("search", &["--as-of", "tomorrow", "fusion"]);
+        assert!(err.contains("as_of must be a timestamp"), "{err}");
+        let err = refused("atoms", &["--as-of", "tomorrow", "seat"]);
+        assert!(err.contains("as_of must be a timestamp"), "{err}");
+        let args = run_args(
+            "search",
+            &[
+                "--rank",
+                "Relevance",
+                "--as-of",
+                "2024-06-01T00:00:00Z",
+                "fusion",
+            ],
+        );
+        assert_eq!(args.value("--rank"), Some("Relevance"));
+        assert_eq!(args.value("--as-of"), Some("2024-06-01T00:00:00Z"));
+    }
+
+    #[test]
+    fn a_down_local_writer_is_named_before_a_read() {
+        assert_eq!(
+            super::local_writer_down("http://127.0.0.1:8761", 8761, false).as_deref(),
+            Some("writer is not running on 127.0.0.1:8761; packset ensure starts it")
+        );
+        assert!(super::local_writer_down("http://127.0.0.1:8761", 8761, true).is_none());
+        assert!(super::local_writer_down("http://127.0.0.1:9000", 8761, false).is_none());
+        assert!(super::local_writer_down("http://example.test:8761", 8761, false).is_none());
+    }
+
+    #[test]
+    fn a_closed_pipe_is_not_a_panic_message() {
+        assert!(super::broken_pipe_message(
+            "failed printing to stdout: Broken pipe (os error 32)"
+        ));
+        assert!(!super::broken_pipe_message("writer is not running"));
+        let err = std::io::Error::new(std::io::ErrorKind::BrokenPipe, "pipe");
+        assert!(super::broken_pipe_io(&err));
+        let other = std::io::Error::new(std::io::ErrorKind::NotFound, "missing");
+        assert!(!super::broken_pipe_io(&other));
+    }
+
+    #[test]
+    fn json_reports_are_one_object_with_the_printed_fields() {
+        let due = super::due_object(&[serde_json::json!({
+            "due_at": "2024-06-01T00:00:00.000Z",
+            "id": "abc",
+            "text": "a claim",
+            "kind": "lesson",
+        })]);
+        let islands = super::island_object(&[serde_json::json!({
+            "size": 2,
+            "atoms": [{"text": "first"}, {"text": "second"}],
+        })]);
+        let hubs = super::hub_object(&serde_json::json!({
+            "hubs": [{"score": 1.5, "links": 3, "id": "abc", "text": "hub", "extra": true}],
+        }));
+        for (name, value, key) in [
+            ("due", &due, "due"),
+            ("islands", &islands, "islands"),
+            ("hubs", &hubs, "hubs"),
+        ] {
+            let line = serde_json::to_string(value).unwrap();
+            assert!(!line.contains('\n'), "{name} split: {line}");
+            assert!(value.get(key).is_some(), "{name}");
+            let row = &value[key][0];
+            match name {
+                "due" => {
+                    assert_eq!(row["due_at"], "2024-06-01T00:00:00.000Z");
+                    assert_eq!(row["id"], "abc");
+                    assert_eq!(row["text"], "a claim");
+                    assert!(row.get("kind").is_none(), "{row}");
+                }
+                "islands" => {
+                    assert_eq!(row["size"], 2);
+                    assert_eq!(row["text"], "first");
+                    assert!(row.get("atoms").is_none(), "{row}");
+                }
+                "hubs" => {
+                    assert_eq!(row["score"], 1.5);
+                    assert_eq!(row["links"], 3);
+                    assert_eq!(row["id"], "abc");
+                    assert_eq!(row["text"], "hub");
+                    assert!(row.get("extra").is_none(), "{row}");
+                }
+                _ => unreachable!(),
+            }
+        }
+    }
+
+    #[test]
+    fn a_silent_listener_does_not_spend_the_client_budget() {
+        let listener = support::bind();
+        let port = listener.local_addr().unwrap().port();
+        let started = std::time::Instant::now();
+        let err = super::wait_healthy_for(port, std::time::Duration::from_millis(200))
+            .expect_err("a silent port answered");
+        let took = started.elapsed();
+        drop(listener);
+        assert!(err.to_string().contains("does not answer"), "{err}");
+        assert!(
+            took < std::time::Duration::from_secs(2),
+            "the probe used the client budget: {took:?}"
+        );
     }
 }

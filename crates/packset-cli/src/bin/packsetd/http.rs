@@ -11,6 +11,7 @@ use std::collections::HashMap;
 use std::net::TcpListener;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
+use std::sync::Mutex;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use packset_core::record::AtomError;
@@ -258,6 +259,7 @@ pub fn serve(
     // `port` because that is the word a seat already uses for this number.
     let port_path = service.home().root().join("port");
     write_port_file(&port_path, port)?;
+    remember_listening_port(&port_path);
     let busy = Arc::new(AtomicU64::new(unix_millis()));
     start_idle_release(Arc::clone(&service), Arc::clone(&busy), idle_trim_after());
     let gate = wire::Gate::new(workers, queue);
@@ -285,14 +287,63 @@ pub fn serve(
     Ok(())
 }
 
-/// Write `port` as one line, by renaming a finished file into place.
+static LISTENING_PORT: Mutex<Option<std::path::PathBuf>> = Mutex::new(None);
+static PORT_NONCE: AtomicU64 = AtomicU64::new(0);
+
+/// The port file `serve` published. Shutdown removes it so a later start
+/// does not treat a dead port as this pack's.
+pub(crate) fn remove_listening_port() {
+    let path = LISTENING_PORT
+        .lock()
+        .unwrap_or_else(|err| err.into_inner())
+        .take();
+    if let Some(path) = path {
+        let _ = std::fs::remove_file(path);
+    }
+}
+
+fn remember_listening_port(path: &std::path::Path) {
+    *LISTENING_PORT.lock().unwrap_or_else(|err| err.into_inner()) = Some(path.to_path_buf());
+}
+
+/// Write `port` as one line. The temporary file is synced before the
+/// rename, and the directory is synced after, so a crash cannot publish
+/// an empty port.
 fn write_port_file(path: &std::path::Path, port: u16) -> anyhow::Result<()> {
-    let tmp = path.with_extension("tmp");
-    std::fs::write(&tmp, format!("{port}\n")).map_err(|err| {
-        anyhow::anyhow!("cannot write the bound port to {}: {err}", tmp.display())
-    })?;
-    std::fs::rename(&tmp, path)
-        .map_err(|err| anyhow::anyhow!("cannot write the bound port to {}: {err}", path.display()))
+    let parent = path.parent().unwrap_or_else(|| std::path::Path::new("."));
+    let tmp = parent.join(format!(
+        ".port.{}.{}.tmp",
+        std::process::id(),
+        PORT_NONCE.fetch_add(1, Ordering::Relaxed)
+    ));
+    let wrote = (|| -> std::io::Result<()> {
+        let mut file = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&tmp)?;
+        use std::io::Write;
+        file.write_all(format!("{port}\n").as_bytes())?;
+        file.sync_all()?;
+        Ok(())
+    })();
+    if let Err(err) = wrote {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(anyhow::anyhow!(
+            "cannot write the bound port to {}: {err}",
+            path.display()
+        ));
+    }
+    if let Err(err) = std::fs::rename(&tmp, path) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(anyhow::anyhow!(
+            "cannot write the bound port to {}: {err}",
+            path.display()
+        ));
+    }
+    if let Ok(dir) = std::fs::File::open(parent) {
+        let _ = dir.sync_all();
+    }
+    Ok(())
 }
 
 /// Stamp `busy` for a request that can encode, scan or write. A cheap
@@ -1246,6 +1297,21 @@ fn write_listing(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_port_file_is_a_finished_line_with_no_temporary_left() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("port");
+        write_port_file(&path, 8761).unwrap();
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "8761\n");
+        let names: Vec<_> = dir
+            .path()
+            .read_dir()
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name())
+            .collect();
+        assert_eq!(names, vec![std::ffi::OsString::from("port")]);
+    }
 
     #[test]
     fn a_taken_port_names_the_holder_and_a_free_port() {
