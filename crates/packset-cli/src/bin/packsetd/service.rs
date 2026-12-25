@@ -4,7 +4,7 @@
 //! here, so the rules can be tested without a socket.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, RwLock};
 
 use packset_core::clock;
@@ -13,6 +13,7 @@ use serde_json::{json, Map, Value};
 
 use crate::cards;
 use crate::home::Home;
+use crate::projection::{Change, Projection};
 use crate::store::{Record, Store};
 
 /// The cap on one attached body.
@@ -196,18 +197,8 @@ pub struct Service {
     /// Most keys kept in each of the fire map and the cue map. Zero is
     /// no cap.
     fire_cap: AtomicUsize,
-    /// Projection writes waiting for the search index, in arrival order. A
-    /// write queues its documents and returns; one batch reaches the index
-    /// binary a moment later, or before the next read of it. Projecting
-    /// each write on its own ran the indexer once per claim, and a fill of
-    /// ten thousand claims spent most of its time there.
-    projection: Arc<Mutex<Vec<ProjectionOp>>>,
-    /// Held while queued writes are applied to the index, so a search waits
-    /// for a flush in flight and a write never does. The queue's own lock
-    /// is held only to push, to take or to count.
-    projecting: Arc<Mutex<()>>,
-    /// Whether a flush of the queue is already scheduled.
-    flush_scheduled: Arc<AtomicBool>,
+    /// What the search index has yet to see.
+    projection: Arc<Projection>,
 }
 
 /// The stage clock of one write, written as a line to the file
@@ -335,77 +326,6 @@ fn same_claim(existing: &Record, atom: &Record) -> bool {
             .iter()
             .all(|key| existing.get(*key) == atom.get(*key))
         && record::lesson_axes_match(existing, atom)
-}
-
-/// One change the search index has yet to see.
-#[derive(Debug, Clone)]
-enum ProjectionOp {
-    Upsert(Value),
-    Delete(String),
-}
-
-/// How long the projection waits after the last write before it is indexed.
-/// A burst is indexed once when it pauses. 200 ms is longer than the gap
-/// between two writes of one turn and shorter than the pause between turns.
-/// A search does not wait this out: a read flushes first.
-const PROJECTION_DELAY: std::time::Duration = std::time::Duration::from_millis(200);
-/// The longest a steady stream of writes keeps the index waiting. The
-/// indexer is one process run per flush. On the default four workers, a
-/// run every few seconds leaves the encoder its share; a run every write
-/// did not. Three seconds is that bound.
-const PROJECTION_MAX_WAIT: std::time::Duration = std::time::Duration::from_secs(3);
-/// Writes that end the wait early. A turn is a handful of atoms. 512 is
-/// past any one turn, so a bulk import flushes in chunks instead of holding
-/// the queue until [`PROJECTION_MAX_WAIT`].
-const PROJECTION_BATCH: usize = 512;
-
-/// Apply queued projection ops to the index at `dir`, consecutive runs of
-/// one kind as one batch, in arrival order.
-fn flush_projection_ops(ops: Vec<ProjectionOp>, dir: &std::path::Path) {
-    let heavy = ops.len() >= PROJECTION_BATCH;
-    let mut upserts: Vec<Value> = Vec::new();
-    let mut deletes: Vec<String> = Vec::new();
-    let mut last_upsert = true;
-    for op in ops {
-        match op {
-            ProjectionOp::Upsert(doc) => {
-                if !last_upsert && !deletes.is_empty() {
-                    let _ = crate::milli::delete(&deletes, dir);
-                    deletes.clear();
-                }
-                last_upsert = true;
-                upserts.push(doc);
-            }
-            ProjectionOp::Delete(id) => {
-                if last_upsert && !upserts.is_empty() {
-                    let _ = crate::milli::upsert(&upserts, dir);
-                    upserts.clear();
-                }
-                last_upsert = false;
-                deletes.push(id);
-            }
-        }
-    }
-    if !upserts.is_empty() {
-        let _ = crate::milli::upsert(&upserts, dir);
-    }
-    if !deletes.is_empty() {
-        let _ = crate::milli::delete(&deletes, dir);
-    }
-    // A bulk import holds every document of the chunk. The copies are
-    // gone; give the arenas back rather than keeping the high-water mark.
-    if heavy {
-        crate::store::release_heap();
-    }
-}
-
-/// Apply what the queue holds. The ops are taken while the index is held,
-/// so two flushes never apply out of order, and a search that waited for a
-/// flush in flight then applies every write after it.
-fn flush_queued(pending: &Mutex<Vec<ProjectionOp>>, projecting: &Mutex<()>, dir: &std::path::Path) {
-    let _applying = projecting.lock().unwrap_or_else(|e| e.into_inner());
-    let ops = std::mem::take(&mut *pending.lock().unwrap_or_else(|e| e.into_inner()));
-    flush_projection_ops(ops, dir);
 }
 
 /// The live cap when `PACKSET_LIVE_CAP` says nothing: twenty thousand.
@@ -893,6 +813,7 @@ impl Service {
         }
         journal.clear()?;
         log_usage.note(0);
+        let projection = Arc::new(Projection::open(home.milli_dir(), home.milli_queue_path()));
         Ok(Self {
             home,
             store,
@@ -911,61 +832,32 @@ impl Service {
             fired_recently: Mutex::new(HashMap::new()),
             cued_recently: Mutex::new(HashMap::new()),
             fire_cap: AtomicUsize::new(fire_cap_from_env()),
-            projection: Arc::new(Mutex::new(Vec::new())),
-            projecting: Arc::new(Mutex::new(())),
-            flush_scheduled: Arc::new(AtomicBool::new(false)),
+            projection,
         })
     }
 
-    /// Queue changes for the search index and schedule one flush for them
-    /// and whatever arrives in the next moment.
-    fn queue_projection(&self, ops: Vec<ProjectionOp>) {
-        if ops.is_empty() {
+    /// Queue changes for the search index and schedule one run for them and
+    /// whatever arrives in the next moment.
+    fn queue_projection(&self, changes: Vec<Change>) {
+        if changes.is_empty() {
             return;
         }
-        if let Ok(mut pending) = self.projection.lock() {
-            pending.extend(ops);
-        }
-        // Reindex is maintenance. Under pressure the ops wait, and the
-        // next quiet request flushes them.
+        self.projection.push(changes);
+        // Reindex is maintenance. Under pressure the changes wait, and the
+        // next quiet request applies them.
         if crate::admit::under_pressure() || self.log_usage.heavy.load(Ordering::Relaxed) {
             return;
         }
-        self.schedule_projection();
+        self.projection.schedule();
     }
 
-    /// Start one flush of the queued projection, if one is not already
-    /// running and there is something to write.
-    fn schedule_projection(&self) {
-        let pending_len = self.projection.lock().map(|p| p.len()).unwrap_or(0);
-        if pending_len == 0 || self.flush_scheduled.swap(true, Ordering::AcqRel) {
-            return;
-        }
-        let pending = Arc::clone(&self.projection);
-        let projecting = Arc::clone(&self.projecting);
-        let scheduled = Arc::clone(&self.flush_scheduled);
-        let dir = self.home.milli_dir();
-        std::thread::spawn(move || {
-            let started = std::time::Instant::now();
-            let mut seen = 0usize;
-            loop {
-                std::thread::sleep(PROJECTION_DELAY);
-                let len = pending.lock().map(|p| p.len()).unwrap_or(0);
-                let quiet = len == seen;
-                seen = len;
-                if quiet || len >= PROJECTION_BATCH || started.elapsed() >= PROJECTION_MAX_WAIT {
-                    break;
-                }
-            }
-            scheduled.store(false, Ordering::Release);
-            flush_queued(&pending, &projecting, &dir);
-        });
-    }
-
-    /// Bring the search index level with every write so far, now. A read
-    /// of the index calls this first, so a search sees its own writes.
-    pub fn flush_projection(&self) {
-        flush_queued(&self.projection, &self.projecting, &self.home.milli_dir());
+    /// Write down what the search index has not seen, for the next writer.
+    ///
+    /// # Errors
+    ///
+    /// The file system's.
+    pub fn leave_projection(&self) -> std::io::Result<()> {
+        self.projection.leave()
     }
 
     /// Forgetting by neglect: a claim left due for longer than twice its
@@ -1280,7 +1172,7 @@ impl Service {
                 self.log_usage.note(0);
             }
         }
-        self.schedule_projection();
+        self.projection.schedule();
     }
 
     /// The admission gate reads this, so a full log is refused before the
@@ -2881,7 +2773,7 @@ impl Service {
             let mut stored = self.store.upsert_many(std::slice::from_ref(&tomb))?;
             tomb = stored.pop().unwrap_or(tomb);
         }
-        self.queue_projection(vec![ProjectionOp::Delete(id.to_string())]);
+        self.queue_projection(vec![Change::Delete(id.to_string())]);
         self.patch_live_sets(workspace, std::slice::from_ref(&tomb));
         self.unshape(workspace, &[id.to_string()]);
         Ok(tomb)
@@ -2909,7 +2801,7 @@ impl Service {
             .filter_map(|atom| atom.get("id").and_then(Value::as_str).map(str::to_string))
             .collect();
         let forgotten = self.store.forget_workspace(workspace)?;
-        self.queue_projection(ids.iter().cloned().map(ProjectionOp::Delete).collect());
+        self.queue_projection(ids.iter().cloned().map(Change::Delete).collect());
         self.drop_workspace_shapes(workspace);
         self.drop_live_sets(workspace);
         if let Ok(mut swept) = self.swept.lock() {
@@ -3187,9 +3079,9 @@ impl Service {
                 continue;
             };
             if record::is_live(atom, &now) || record::is_due(atom, &now) {
-                ops.push(ProjectionOp::Upsert(crate::milli::atom_document(atom)));
+                ops.push(Change::Upsert(crate::milli::atom_document(atom)));
             } else {
-                ops.push(ProjectionOp::Delete(id.to_string()));
+                ops.push(Change::Delete(id.to_string()));
             }
         }
         self.queue_projection(ops);
@@ -3205,7 +3097,7 @@ impl Service {
             cards::read_text(&self.home.memory_path(workspace))
         };
         let docs = crate::milli::pack_documents::<Record>(workspace, &user, &memory, &[]);
-        self.queue_projection(docs.into_iter().map(ProjectionOp::Upsert).collect());
+        self.queue_projection(docs.into_iter().map(Change::Upsert).collect());
     }
 
     /// The atoms that were live at `at`, over the `valid_from` / `valid_to` window.
@@ -3353,7 +3245,7 @@ impl Service {
         }
 
         // The index sees every write so far before it is asked.
-        self.flush_projection();
+        self.projection.flush();
         let dir = self.home.milli_dir();
         let corpus = crate::milli::Corpus {
             workspace,

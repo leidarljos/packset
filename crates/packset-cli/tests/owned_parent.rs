@@ -51,6 +51,34 @@ impl Drop for Owned {
     }
 }
 
+/// `packset ensure --owned` in `home`, once it has printed its URL.
+fn start_owned(home: tempfile::TempDir, port: u16, milli: Option<&Path>) -> Owned {
+    let err_path = home.path().join("ensure.err");
+    let err = std::fs::File::create(&err_path).unwrap();
+    let mut command = packset(home.path(), port);
+    if let Some(milli) = milli {
+        command.env("PACKSET_MILLI", milli);
+    }
+    let mut child = command
+        .args(["ensure", "--owned"])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::from(err))
+        .spawn()
+        .unwrap();
+    let banner = read_banner(child.stdout.take().unwrap());
+    if !banner.contains(&format!("PACKSET_URL=http://127.0.0.1:{port}")) {
+        let status = child.try_wait().ok().flatten();
+        let err = std::fs::read_to_string(&err_path).unwrap_or_default();
+        let _ = child.kill();
+        let _ = child.wait();
+        panic!(
+            "banner {banner:?} status {status:?}\n{err}\n{}",
+            log_text(home.path())
+        );
+    }
+    Owned { child, port, home }
+}
+
 struct Reader {
     child: Child,
 }
@@ -168,9 +196,10 @@ fn claim_texts(port: u16) -> Vec<String> {
         .unwrap_or_default()
 }
 
-fn open_reader(home: &Path, port: u16) -> Reader {
+fn open_reader(home: &Path, port: u16, milli: Option<&Path>) -> Reader {
     let log = std::fs::File::create(home.join("reader.log")).unwrap();
-    let mut child = Command::new(env!("CARGO_BIN_EXE_packsetd"))
+    let mut command = Command::new(env!("CARGO_BIN_EXE_packsetd"));
+    command
         .args(["--port", &port.to_string(), "--home"])
         .arg(home.join("pack"))
         .current_dir(home)
@@ -186,9 +215,11 @@ fn open_reader(home: &Path, port: u16) -> Reader {
         .env_remove("LJOS_INSIDE_MEMORY_HOME")
         .stdin(Stdio::null())
         .stdout(Stdio::from(log.try_clone().unwrap()))
-        .stderr(Stdio::from(log))
-        .spawn()
-        .unwrap();
+        .stderr(Stdio::from(log));
+    if let Some(milli) = milli {
+        command.env("PACKSET_MILLI", milli);
+    }
+    let mut child = command.spawn().unwrap();
     let deadline = Instant::now() + CAME_UP;
     while Instant::now() < deadline {
         if health(port) {
@@ -280,28 +311,8 @@ fn a_shared_writer_stays_up_after_ensure_returns() {
 
 #[test]
 fn an_owned_writer_exits_when_its_parent_is_killed() {
-    let home = tempfile::tempdir().unwrap();
     let port = free_port();
-    let err_path = home.path().join("ensure.err");
-    let err = std::fs::File::create(&err_path).unwrap();
-    let mut child = packset(home.path(), port)
-        .args(["ensure", "--owned"])
-        .stdout(Stdio::piped())
-        .stderr(Stdio::from(err))
-        .spawn()
-        .unwrap();
-    let banner = read_banner(child.stdout.take().unwrap());
-    if !banner.contains(&format!("PACKSET_URL=http://127.0.0.1:{port}")) {
-        let status = child.try_wait().ok().flatten();
-        let err = std::fs::read_to_string(&err_path).unwrap_or_default();
-        let _ = child.kill();
-        let _ = child.wait();
-        panic!(
-            "banner {banner:?} status {status:?}\n{err}\n{}",
-            log_text(home.path())
-        );
-    }
-    let mut owned = Owned { child, port, home };
+    let mut owned = start_owned(tempfile::tempdir().unwrap(), port, None);
     assert!(
         owned.child.try_wait().unwrap().is_none(),
         "ensure --owned returned while its writer was still up"
@@ -336,7 +347,69 @@ fn an_owned_writer_exits_when_its_parent_is_killed() {
         "parent-death signal was not armed: {logged}"
     );
 
-    let reader = open_reader(owned.home.path(), port);
+    let reader = open_reader(owned.home.path(), port, None);
     assert_eq!(claim_texts(port), vec![CLAIM.to_string()]);
+    drop(reader);
+}
+
+/// A stand-in for the search indexer. A run leaves `NAME.ran`, waits
+/// `seconds`, and adds the documents it was given to `NAME.read`.
+#[cfg(unix)]
+fn indexer(home: &Path, name: &str, seconds: u32) -> std::path::PathBuf {
+    use std::os::unix::fs::PermissionsExt;
+    let path = home.join(name);
+    let script =
+        format!("#!/bin/sh\n: > \"$0.ran\"\nsleep {seconds}\ncat >> \"$0.read\"\necho '{{}}'\n");
+    std::fs::write(&path, script).unwrap();
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+    path
+}
+
+fn wait_until(what: &str, home: &Path, mut done: impl FnMut() -> bool) {
+    let deadline = Instant::now() + CAME_UP;
+    while !done() {
+        assert!(
+            Instant::now() < deadline,
+            "{what} did not happen\n{}",
+            log_text(home)
+        );
+        std::thread::sleep(LOOK);
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn an_exit_leaves_the_index_to_the_next_writer() {
+    let home = tempfile::tempdir().unwrap();
+    let port = free_port();
+    let slow = indexer(home.path(), "slow-indexer", 2);
+    let mut owned = start_owned(home, port, Some(&slow));
+    let home = owned.home.path().to_path_buf();
+    post_claim(port);
+    wait_until("the indexer's run", &home, || {
+        home.join("slow-indexer.ran").exists()
+    });
+
+    // The run has two seconds to go. The exit does not wait for it.
+    owned.child.kill().unwrap();
+    let _ = owned.child.wait();
+    std::thread::sleep(LOOK);
+    assert!(
+        !answers(port),
+        "the writer waited for its indexer\n{}",
+        log_text(&home)
+    );
+    let queue = home.join("pack/memory.milli.queue");
+    let left = std::fs::read_to_string(&queue).unwrap_or_default();
+    assert!(left.contains(CLAIM), "the exit lost the claim: {left:?}");
+
+    let quick = indexer(&home, "quick-indexer", 0);
+    let reader = open_reader(&home, port, Some(&quick));
+    assert_eq!(claim_texts(port), vec![CLAIM.to_string()]);
+    wait_until("the claim's way into the index", &home, || {
+        std::fs::read_to_string(home.join("quick-indexer.read"))
+            .is_ok_and(|read| read.contains(CLAIM))
+    });
+    wait_until("the end of the queue file", &home, || !queue.exists());
     drop(reader);
 }
