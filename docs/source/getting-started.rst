@@ -6,32 +6,22 @@ Everything below runs against a scratch workspace and touches nothing else.
 By the end you will have a pack that remembers two claims and ranks them.
 It will tell you when to review them, and export them for another seat.
 
-Install the writer. The encoder is a separate binary. Without it search
-stays lexical, and a sitting still opens on those ballots.
-:doc:`How-to <howto>` covers building the encoder from source against
-an Open Neural Network Exchange (ONNX) Runtime you compile.
-
-From crates.io, which needs a network:
+Install the writer from crates.io:
 
 .. code:: console
 
    $ cargo install --locked packset
 
-``cargo binstall --locked packset`` is the same install when ``cargo-binstall``
-is already on the machine. Both reach crates.io. Without a network, cargo
-reports that ``packset`` is not in the registry. ``cargo install --locked packset``
-does not build a checkout of this repository.
-
-The package in a checkout is ``packset``, and its path is ``crates/packset-cli``:
+``cargo binstall --locked packset`` downloads the same programs when
+``cargo-binstall`` is already on the machine. In a checkout of the repository
+the package has the same name, and its path is ``crates/packset-cli``:
 
 .. code:: console
 
    $ cargo install --locked --path crates/packset-cli
 
-``cargo build --release -p packset`` builds that same package in the tree,
-and ``bin/packset`` runs the binary. ``cargo install --locked --path .`` does
-not: the workspace root is not a package. ``cargo build --release -p packset-cli``
-does not produce it. There is no package named ``packset-cli``.
+The encoder is a separate binary. Without it search ranks by words, which is
+what the samples on this page show. :doc:`How-to <howto>` turns it on.
 
 1. Start the writer
 ===================
@@ -44,36 +34,27 @@ does not produce it. There is no package named ``packset-cli``.
    PACKSET_URL=http://127.0.0.1:8761
    INSIDE_MEMORY_URL=http://127.0.0.1:8761
    $ export PACKSET_URL=http://127.0.0.1:8761
-   $ packset status demo
+   $ packset status demo | jq '{workspace, live}'
    packset: up on http://127.0.0.1:8761 (packsetd ok)
+   {
+     "workspace": "demo",
+     "live": 0
+   }
 
-``packset ensure`` prints two assignment lines, and ``listening`` when it
-started the writer. The first time, on a new home, it names that directory.
-The printed path is absolute; the line above shortens ``$HOME``. With no
-``packset-embed`` binary it adds that search is lexical (no embeddings).
-When that binary is beside ``packset``, named by ``PACKSET_EMBED``, or on
-``PATH``, the lexical clause is left off. Do not capture the command with
-``$(...)``. If a writer is already
-on 8761, the error names that process and a free port:
+``packset ensure`` starts the writer when it is down and prints the two lines a
+shell exports. On a new home it names that directory; the path it prints is
+absolute, and the sample shortens the home directory to ``~``. Do not capture
+the output with ``$(...)``.
 
-.. code:: text
+If something else holds port 8761, the error names that process. Set a free
+port and start again: ``PACKSET_PORT=8762 packset ensure``.
 
-   port 8761 is held by pid 1234 (packsetd) for another pack; this client uses /tmp/other-pack, and the writer refused its token (401). A second pack needs its own port: PACKSET_PORT=8762 packset ensure
+``packset status`` writes its first line on stderr and a JSON object on stdout,
+so a pipe reads the object. A writer whose version or commit is not this
+client's names ``packset stop && packset ensure``.
 
-Run that command. It starts this pack beside the one already listening.
-``packset stop`` stops the writer on this shell's port, so with the port
-left at 8761 it stops the other pack.
-
-The status line is on stderr and the JSON object is on stdout, so
-``packset status demo | jq .live_by_kind`` reads the counts. The object
-starts with ``home``, ``version``, ``commit``, the workspace and the counts.
-``live_by_kind`` is one of those counts. A writer whose
-version or commit is not this client's names ``packset stop && packset ensure``.
-
-One process owns the store. A second ``packsetd`` on the same files names
-the process that holds them, and the command for a second pack, which is
-another home and another port:
-``PACKSET_HOME=/tmp/other-pack PACKSET_PORT=8762 packset ensure``.
+One process owns the store. A second ``packsetd`` on the same file refuses
+to start and names the process with the lock.
 
 2. Remember two claims
 ======================
@@ -85,28 +66,23 @@ dump is stored with the label ``flag:tool-dump``.
 .. code:: console
 
    $ packset remember --workspace demo "The lexical default is BM25+. It scored 0.635 hit@1 against 0.615 for BM25."
+   3c7fae3a8b9d86924f68baf1972f268a  lesson  due 2026-09-13T08:54:41.394Z
    $ packset prefer --workspace demo "CombMNZ over RRF for fusing two ballots."
-   $ packset status demo
+   957e0f1212798ffb4d0a037abd87f09b  preference  due 2026-09-13T08:54:42.394Z
+   $ packset status demo | jq '{home, live, live_by_kind}'
    packset: up on http://127.0.0.1:8761 (packsetd ok)
    {
-     "home": "...",
-     "version": "...",
-     "commit": "...",
-     "workspace": "demo",
-     "set": "",
+     "home": "~/.local/share/packset",
      "live": 2,
-     "live_cap": 20000,
-     "tombstone": 0,
-     "expired": 0,
      "live_by_kind": {
        "lesson": 1,
        "preference": 1
-     },
-     ...
+     }
    }
 
-Sending the same lesson twice returns the stored atom. Sending a contrary
-lesson closes the old one's validity window.
+Each line gives the id, the kind and the day of the first review. Sending the
+same lesson twice returns the stored atom. Sending a contrary lesson closes
+the old one's validity window.
 
 3. Ask what the seat knows
 ==========================
@@ -115,73 +91,75 @@ lesson closes the old one's validity window.
 
    $ packset search --workspace demo ballots BM25
    packset: workspace demo
-   2.0000  lesson  ee17d2a07cbf1569e54e0d80496fdecf  The lexical default is BM25+. It scored 0.635 hit@1 against 0.615 for BM25.
-   1.0000  preference  63df91bbea2b5e4e146866db0a85b4c6  CombMNZ over RRF for fusing two ballots.
+   2.0000  lesson  3c7fae3a8b9d86924f68baf1972f268a  The lexical default is BM25+. It scored 0.635 hit@1 against 0.615 for BM25.
+   1.0000  preference  957e0f1212798ffb4d0a037abd87f09b  CombMNZ over RRF for fusing two ballots.
+   $ packset search --workspace demo rainfall
+   packset: workspace demo
+   packset: no claims matched "rainfall" in demo
 
-The id is the one ``prefer`` or ``remember`` printed. Right after those two
-writes the lesson scores 2.0000 and the preference scores 1.0000; the
-number moves as the review clock runs. A question that shares no words
-prints ``no claims matched`` and the workspace. When no writer is listening, the command returns at once
-with ``writer is not running on 127.0.0.1:8761; packset ensure starts it``.
-``packset stop`` with nothing listening says ``nothing of ours to stop``
-at once, and it does not start a writer.
+The id is the one ``remember`` or ``prefer`` printed. Right after those writes
+the lesson scores 2.0000 and the preference scores 1.0000; the numbers move
+as the review clock runs. The score is the panel's, not one scorer's. Two
+ballots, a prefix-and-edit scan and BM25+ over an index, are fused by
+CombMNZ; see :doc:`Explanation <explanation>` for what was measured.
 
-The score is the panel's, not one scorer's. Two ballots, a prefix-and-edit
-scan and BM25+ over an index, are fused by CombMNZ; see
-:doc:`Explanation <explanation>` for what was measured.
+When no writer is listening, the command returns at once with
+``writer is not running on 127.0.0.1:8761; packset ensure starts it``.
 
 4. Review before you forget
 ===========================
 
-Every new claim is due for review after one day. The same day,
-``packset due demo`` prints ``nothing is due in demo`` and the next review.
-``packset grade`` takes the id the same day and moves that review; the
-claim does not have to be due.
-
-.. code:: console
-
-   $ packset grade 3f9c... demo
-   2026-09-15T08:54:37.394Z
-
-A recalled claim comes back later; ``--lapsed`` brings it back sooner.
-Left ungraded, tomorrow ``due`` lists the claim:
+Every new claim is due for review after one day. ``packset grade`` takes the id
+at any time and moves that review:
 
 .. code:: console
 
    $ packset due demo
-   2026-09-13T08:54:37.394Z  3f9c...  CombMNZ over RRF for fusing two ballots.
+   packset: nothing is due in demo; the next review is 2026-09-13T08:54:41.394Z
+   $ packset grade 3c7fae3a8b9d86924f68baf1972f268a demo
+   2026-09-13T09:18:53.394Z
 
-By default a claim you have not reviewed also sinks
-in the ranking as its retrievability falls.
+A recalled claim comes back later; ``--lapsed`` brings it back sooner. The next
+day ``due`` lists the claim that was left ungraded:
+
+.. code:: console
+
+   $ packset due demo
+   2026-09-13T08:54:42.394Z  957e0f1212798ffb4d0a037abd87f09b  CombMNZ over RRF for fusing two ballots.
+
+By default a claim you have not reviewed also sinks in the ranking as its
+retrievability falls.
 
 5. Hand the pack over
 =====================
 
 .. code:: console
 
-   $ packset export --into /tmp/bag/data/atoms demo
-   2 atoms to /tmp/bag/data/atoms/demo.jsonl
+   $ packset export --into bag/data/atoms demo
+   2 atoms to bag/data/atoms/demo.jsonl
+   $ jq -r .text bag/data/atoms/demo.jsonl
+   The lexical default is BM25+. It scored 0.635 hit@1 against 0.615 for BM25.
+   CombMNZ over RRF for fusing two ballots.
 
 That count is on stderr. Stdout is the cited accessions, one a line, and
-nothing else, so a pipe stays a list a deed store can read. These two
-claims cite none, and stdout is empty. The file is one JSON object a line,
-the same shape as the store's records. That file is the handover this
-install can make on its own.
+nothing else, so a pipe stays a list a deed store can read. These two claims
+cite none. The file is one JSON object a line, the same shape as the store's
+records. It is the handover this install can make on its own.
 
-``deedar`` is a separate program. ``cargo install packset`` does not ship
-it. The deed store is documented at https://leidarljos.github.io/deedar/
-and the binary is ``cargo install --locked deedar-cli``. With it on
-``PATH``, the accessions on stdout are the list it reads:
+``deedar``, the deed store, is a separate program that this install does not ship.
+It is documented at https://leidarljos.github.io/deedar/ and installed with
+``cargo install --locked deedar-cli``. With it on ``PATH``, the accessions on
+stdout (``deed-...`` or ``sha256:...``) are the list it reads:
 
 .. code:: console
 
-   $ packset export --into /tmp/bag/data/atoms demo | deedar export --into /tmp/bag/data/deeds -
+   $ packset export --into bag/data/atoms demo | deedar export --into bag/data/deeds -
 
 The seat's ``ljos handover`` runs that pipe, seals the bag, and signs it.
 
 Where next
 ==========
 
--  :doc:`How-to <howto>`: pin a set, ask what was live on a date, turn on the dense scorer, choose a panel.
--  :doc:`Reference <reference>`: every verb, endpoint, environment variable, and field.
--  :doc:`Explanation <explanation>`: why a pack is not a transcript, and what the retrieval table says.
+- :doc:`How-to <howto>`: pin a set, ask what was live on a date, turn on the dense scorer, choose a panel.
+- :doc:`Reference <reference>`: every verb, endpoint, environment variable, and field.
+- :doc:`Explanation <explanation>`: why a pack is not a transcript, and what the retrieval table says.

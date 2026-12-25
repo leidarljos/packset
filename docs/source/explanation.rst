@@ -249,8 +249,7 @@ memory, MemoryBank or Generative Agents.
 Forgetting is a feature
 =======================
 
-.. image:: _static/memory.svg
-   :width: 100.0%
+|image1|
 
 A claim that is never used should not weigh as much as one that is. The
 pack gives every claim a review clock modelled on spaced repetition: a
@@ -300,8 +299,7 @@ A claim nobody grades still forgets. A review left due past twice its
 interval is a review the seat missed, and the writer treats it as one: on
 the first write of a day it sweeps the workspace, lapses each such claim
 (stability halved, the miss counted) and reschedules it; a lesson never
-once recalled and missed three times is tombstoned, ``forgotten:
-neglect``. Preferences, rules, readings, goals, trust rows and personas
+once recalled and missed three times is tombstoned, ``forgotten: neglect``. Preferences, rules, readings, goals, trust rows and personas
 lapse but stay. ``packset sweep`` runs the same pass now. This is what
 keeps a pack a herd writes into from holding three hundred claims due
 with nobody to grade them.
@@ -370,8 +368,25 @@ queries (query embedding, milli, BM25+ and dense ballots, fusion),
 p50 244ms with the cross-encoder stage; ``status`` on the same pack
 answers warm in about a millisecond from the per-generation counts
 cache. ``status`` used to re-parse the pack on every call, eighty
-milliseconds a status at ten thousand atoms; the hammer table on the
-README keeps the write path.
+milliseconds a status at ten thousand atoms.
+
+The ``hammer`` example measures the write path: N clients, 200 operations
+each, three requests an operation. A shared workspace takes every client's
+claims, and its last column says what the store holds afterwards against
+what was written.
+
+======= ======== ======== ========= ====== =======================================================================================
+Clients Requests Wall     Rate      Errors Workspace
+======= ======== ======== ========= ====== =======================================================================================
+1       600      9.89 s   61 req/s  0      separate
+4       2400     20.89 s  115 req/s 0      separate
+16      9600     86.18 s  111 req/s 0      separate
+32      19200    131.55 s 146 req/s 0      separate
+4       2400     15.55 s  154 req/s 0      shared, 799 live + 1 closed of 800
+16      9600     105.97 s 91 req/s  0      shared, 3192 live + 8 closed of 3200
+32      19200    292.56 s 66 req/s  0      shared, 6382 live + 18 closed of 6400
+32      19200    826.18 s 23 req/s  0      shared, 6382 live + 18 closed of 6400 (2026-10-08, a slower container, the same counts)
+======= ======== ======== ========= ====== =======================================================================================
 
 A later claim closes the earlier one it rewrites
 ================================================
@@ -380,9 +395,7 @@ A claim that arrives closes the live claim it replaces: one it names in
 ``supersedes``, a correction sharing an entity, a rewrite of the same
 sentence (token Jaccard of at least 0.6), or one that opens with the same
 words for at least three and six tenths of the shorter and then says a
-different thing, the shape of a fact whose object changed (``The default
-fuse is Borda`` to ``The default fuse is CombMNZ``, ``Roy Rogers is married to
-Dale Evans`` to ``... John McVie``, which the set measure misses because the
+different thing, the shape of a fact whose object changed (``The default fuse is Borda`` to ``The default fuse is CombMNZ``, ``Roy Rogers is married to Dale Evans`` to ``... John McVie``, which the set measure misses because the
 object is two words). When both claims carry entities they must share
 one; a claim without entities is read by its text, because most claims a
 seat writes name none, and before that reading the pack of one seat had
@@ -422,3 +435,6 @@ A claim may cite a deed accession. The deed store owns the bytes and the
 proof; the tracker cites the same accession on a node. ``accessions`` and
 ``citers`` are the two directions of that join, and neither store opens the
 other. The seat, ``ljos``, composes them.
+
+.. |image1| image:: _static/memory.svg
+   :width: 100.0%
