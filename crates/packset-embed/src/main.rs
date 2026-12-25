@@ -1110,6 +1110,35 @@ mod tests {
         assert_eq!(english.pooling, super::Pooling::Mean);
     }
 
+    /// The how-to shows the first line of the usage, and the length of one
+    /// vector of the default model.
+    #[test]
+    fn the_howto_shows_what_this_program_prints() {
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+        let choice = super::choose("").expect("bge-small");
+        let super::Source::Builtin(model) = &choice.source else {
+            panic!("the default model is one the runtime knows");
+        };
+        let numbers = super::TextEmbedding::get_model_info(model).unwrap().dim;
+        let vector = format!(r#"{{"id":"a","numbers":{numbers}}}"#);
+        for page in ["docs/orgmode/howto.org", "docs/source/howto.rst"] {
+            let text = std::fs::read_to_string(root.join(page)).unwrap();
+            let printed = |command: &str| {
+                text.lines()
+                    .skip_while(|line| !line.contains(command))
+                    .nth(1)
+                    .unwrap_or_else(|| panic!("{page} does not show {command}"))
+                    .trim()
+            };
+            assert_eq!(
+                Some(printed("packset-embed --help | head -1")),
+                super::USAGE.lines().next(),
+                "{page}"
+            );
+            assert_eq!(printed("| packset-embed | jq"), vector, "{page}");
+        }
+    }
+
     #[test]
     fn one_process_picks_query_or_passage_per_line() {
         let choice = super::choose("").expect("bge-small");

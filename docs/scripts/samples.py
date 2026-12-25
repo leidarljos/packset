@@ -38,6 +38,11 @@ TOOLS = ("bash", "cat", "curl", "jq")
 SHOWN = "127.0.0.1:8761"
 CLAIM_ID = re.compile(r"\b[0-9a-f]{32}\b")
 
+# ``--version`` ends with the commit the build came from. The pages show this
+# example in its place, whatever commit the tree is at.
+COMMIT = re.compile(r"\((?:[0-9a-f]{8}\+?|unknown)\)")
+SHOWN_COMMIT = "(1a2b3c4d)"
+
 FIXED_C = r"""
 #define _GNU_SOURCE
 #include <dlfcn.h>
@@ -162,6 +167,7 @@ class Session:
             return f"$ {shown}\n"
         done = self._bash(command)
         said = done.stdout.replace(self.address, SHOWN).replace(str(self.home), "~")
+        said = COMMIT.sub(SHOWN_COMMIT, said)
         if done.returncode != 0:
             raise SystemExit(f"{shown!r} exited {done.returncode}:\n{said}")
         self.ids += [i for i in CLAIM_ID.findall(said) if i not in self.ids]
@@ -177,6 +183,11 @@ MORE = (
     "Sphinx warns on each grid table the Org exporter wraps.",
 )
 BEARER = 'curl -s -H "Authorization: Bearer $(cat ~/.local/share/packset/token)"'
+
+
+def install() -> dict[str, str]:
+    with Session() as s:
+        return {"install": s.type("packset --version")}
 
 
 def first_minute() -> dict[str, str]:
@@ -287,7 +298,9 @@ def howto() -> dict[str, str]:
 @functools.cache
 def samples() -> dict[str, str]:
     """Every sample, run twice and kept only when both runs agree."""
-    first, second = (first_minute() | tutorial() | howto() for _ in range(2))
+    first, second = (
+        install() | first_minute() | tutorial() | howto() for _ in range(2)
+    )
     if moved := [name for name in first if first[name] != second[name]]:
         raise SystemExit(f"these samples change between runs: {', '.join(moved)}")
     return first

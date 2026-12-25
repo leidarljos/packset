@@ -74,8 +74,8 @@ packset: workspace seat
 # [[[end]]]
 
 =packset atoms --as-of TS= lists every claim live at =TS=, and
-=GET /v1/search= takes the same instant as =as_of=. A stamp the pack will
-not parse is refused.
+=GET /v1/search= takes the same instant as =as_of=. A time the pack cannot
+parse is refused.
 
 * Retire a claim
 
@@ -116,15 +116,12 @@ ba727e82919499584f5018bff237d76f  CombMNZ won the fuse table.
 #+end_src
 # [[[end]]]
 
-=deedar=, the deed store, is not part of the packset install. It is
-documented at https://leidarljos.github.io/deedar/ and installed with
+=deedar=, the deed store, is not part of the =packset= install. It is documented
+at https://leidarljos.github.io/deedar/ and installed with
 =cargo install --locked deedar-cli=. With it on =PATH=, the accession list
-answers the two checks a citation is worth:
-
-#+begin_src console
-$ packset accessions | deedar evidence -    # the bytes are intact
-$ packset accessions | deedar current -     # still the tip
-#+end_src
+feeds two checks. =packset accessions | deedar evidence -= says whether each
+deed's bytes are intact, and =packset accessions | deedar current -= whether a
+newer deed has replaced it.
 
 * Choose the panel
 
@@ -227,20 +224,16 @@ packset: up on http://127.0.0.1:8761 (packsetd ok)
 #+end_src
 # [[[end]]]
 
-=cargo binstall packset-embed= installs the published binary. Then start
-the writer again:
+=cargo binstall packset-embed= installs the published binary, and
+=packset stop && packset ensure= starts the writer again with it. The status
+then names the binary, and =available= is true.
 
-#+begin_src console
-$ packset stop && packset ensure
-#+end_src
-
-=packsetd= starts the binary when the listener is bound. The load does not
-hold =/health=. A search waits up to one second for it and uses the encoder
-if it answers in time; past that second the search ranks by words, and the
-answer names the wait. While the encoder loads, =embedder.remaining_ms=
-estimates how long is left. When the encoder does not answer,
-=embedder.failure= gives the reason, and search tries it again after thirty
-seconds. The [[file:reference.org][Reference]] has each field.
+=packsetd= starts the encoder as soon as it listens, and answers =/health=
+while the model loads. A search waits up to one second for the encoder. Past
+that second it ranks by words, and the answer names the wait. While the
+encoder loads, =embedder.remaining_ms= estimates how long is left. When the
+encoder does not answer, =embedder.failure= gives the reason, and search tries
+it again after thirty seconds. The [[file:reference.org][Reference]] has each field.
 
 ** Build the encoder from source
 
@@ -256,7 +249,12 @@ feature on.
 $ crates/packset-embed/build-onnxruntime.sh "$HOME/onnxruntime"
 $ ORT_LIB_PATH=$HOME/onnxruntime/lib ORT_PREFER_DYNAMIC_LINK=1 cargo build --release -p packset-embed
 $ export LD_LIBRARY_PATH=$HOME/onnxruntime/lib
+$ target/release/packset-embed --help | head -1
+packset-embed: text in, vectors out
 #+end_src
+
+That line also shows that the program finds the library. Without it the loader
+of the operating system stops the program before the first line.
 
 =pkg-config= is tried first. A =libonnxruntime= it reports at 1.24 or
 newer is the one that is linked. =ORT_LIB_PATH= is the directory used when
@@ -270,31 +268,32 @@ A build with none of these, and neither feature, stops within the first
 minute with this recipe, instead of at the linker once everything else
 has compiled. =PACKSET_EMBED_NO_ORT_CHECK=1= skips that check.
 
-A runtime load does not link at build time:
-
-#+begin_src console
-$ cargo build --release -p packset-embed --features load-dynamic
-$ ORT_DYLIB_PATH=$HOME/onnxruntime/lib/libonnxruntime.so packset-embed
-#+end_src
+A build with =--features load-dynamic= needs no runtime at build time. It
+loads the library that =ORT_DYLIB_PATH= names when it starts, for example
+=$HOME/onnxruntime/lib/libonnxruntime.so=, and stops with one line when the
+variable is not set.
 
 ** Give it a model without a fetch
 
-The default model is bge-small-en-v1.5. A hub checkout of it, with
-=onnx/model.onnx=, =tokenizer.json=, =config.json=,
-=special_tokens_map.json= and =tokenizer_config.json=, is the model. The
-first run does not fetch when those files are present.
+The default model is bge-small-en-v1.5. A checkout of it from the Hugging Face
+hub holds =onnx/model.onnx=, =tokenizer.json=, =config.json=,
+=special_tokens_map.json= and =tokenizer_config.json=. When those files are
+present, nothing is fetched. The program reads one JSON object a line and
+answers each with a vector, so one line shows that the model loads:
 
 #+begin_src console
-$ PACKSET_EMBED_MODEL_PATH=$HOME/models/bge-small-en-v1.5 packset-embed
+$ export PACKSET_EMBED_MODEL_PATH=$HOME/models/bge-small-en-v1.5
+$ echo '{"id":"a","text":"Trust rows live in the pack."}' | packset-embed | jq -c '{id, numbers: (.v | length)}'
+{"id":"a","numbers":384}
 #+end_src
 
 Without that variable the same files under
 =$PACKSET_EMBED_CACHE/user/bge-small/= are used. The cache is
 =$XDG_CACHE_HOME/packset/embed= unless =PACKSET_EMBED_CACHE= names another
-directory. A directory that is missing a file is an error. An absent
-directory is the Hugging Face fetch for a model the runtime knows.
-=HF_HUB_OFFLINE=1= refuses that fetch. =e5-large-v2= has no fetch; it is
-files only, under =user/e5-large-v2/=.
+directory. When a file is missing from the directory, the program stops and
+names the file. When the directory itself is missing, the model is fetched
+from Hugging Face, and =HF_HUB_OFFLINE=1= refuses that. =e5-large-v2= is never
+fetched: it is read from =user/e5-large-v2/= only.
 
 * Rank by the words, not the age
 
@@ -321,10 +320,10 @@ object, and a client should keep the default order then.
 
 * Run the second stage on one question
 
-The cross-encoder rerank is measured and off by default. Ask for it per
-query, or set =PACKSET_RERANK=1= on the writer. The stage is a forward pass
-over the top 20, and it needs the encoder. Without one the first-stage order
-stays, and the command says so:
+The second stage reorders the best twenty hits with a cross-encoder, a model
+that reads the question and a claim together. It is measured, and off by
+default. Ask for it per query, or set =PACKSET_RERANK=1= on the writer. It needs
+the encoder. Without one the first-stage order stays, and the command says so:
 
 # [[[cog cog.out(samples.org("howto-rerank")) ]]]
 #+begin_src console
@@ -354,11 +353,8 @@ deed-file-fuse-table
 # [[[end]]]
 
 The count is on stderr. Stdout is the cited accessions, one a line, and
-nothing else, so the same command feeds the deed store:
-
-#+begin_src console
-$ packset export --into bag/data/atoms seat | deedar export --into bag/data/deeds -
-#+end_src
+nothing else. A pipe to =deedar export --into bag/data/deeds -= then puts
+those deeds beside the claims.
 
 Import is one =POST /v1/atoms= per line of the =.jsonl=. The seat's
 =ljos receive --import= does that after checking the bag. Trust rows travel

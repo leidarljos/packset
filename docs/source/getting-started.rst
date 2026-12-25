@@ -4,23 +4,26 @@
 
 Everything below runs against a scratch workspace and touches nothing else.
 By the end you will have a pack that remembers two claims and ranks them.
-It will tell you when to review them, and export them for another seat.
+It will tell you when to review them, and export them for someone else.
 
-Install the writer from crates.io:
+Install from crates.io:
 
 .. code:: console
 
    $ cargo install --locked packset
 
-``cargo binstall --locked packset`` downloads the same programs when
-``cargo-binstall`` is already on the machine. In a checkout of the repository
-the package has the same name, and its path is ``crates/packset-cli``:
+``cargo binstall --locked packset`` downloads the same programs already built,
+when ``cargo-binstall`` is on the machine. In a checkout of the repository,
+``cargo install --locked --path crates/packset-cli`` installs the same package.
+Each way ends with a program that prints its version and, in brackets, the
+commit it was built from. The commit here is an example:
 
 .. code:: console
 
-   $ cargo install --locked --path crates/packset-cli
+   $ packset --version
+   packset 0.20.1 (1a2b3c4d)
 
-The encoder is a separate binary. Without it search ranks by words, which is
+The encoder is a separate program. Without it search ranks by words, which is
 what the samples on this page show. :doc:`How-to <howto>` turns it on.
 
 1. Start the writer
@@ -53,8 +56,8 @@ port and start again: ``PACKSET_PORT=8762 packset ensure``.
 so a pipe reads the object. A writer whose version or commit is not this
 client's names ``packset stop && packset ensure``.
 
-One process owns the store. A second ``packsetd`` on the same file refuses
-to start and names the process with the lock.
+Only one process has the store open. A second ``packsetd`` on the same file
+refuses to start and names the process with the lock.
 
 2. Remember two claims
 ======================
@@ -149,13 +152,9 @@ records. It is the handover this install can make on its own.
 ``deedar``, the deed store, is a separate program that this install does not ship.
 It is documented at https://leidarljos.github.io/deedar/ and installed with
 ``cargo install --locked deedar-cli``. With it on ``PATH``, the accessions on
-stdout (``deed-...`` or ``sha256:...``) are the list it reads:
-
-.. code:: console
-
-   $ packset export --into bag/data/atoms demo | deedar export --into bag/data/deeds -
-
-The seat's ``ljos handover`` runs that pipe, seals the bag, and signs it.
+stdout (``deed-...`` or ``sha256:...``) are the list that
+``deedar export --into bag/data/deeds -`` reads from a pipe. ``ljos handover`` runs
+that pipe, seals the bag, and signs it.
 
 Where next
 ==========
