@@ -16,12 +16,11 @@ cargo fmt
 cargo clippy --locked --workspace --exclude packset-milli --exclude packset-embed --all-targets -- -D warnings
 cargo test --locked --workspace --exclude packset-milli --exclude packset-embed
 cargo deny check
-python3 scripts/check_workflow_pins.py
 ```
 
 ## Workflows
 
-Every GitHub Actions `uses:` step is pinned to a 40-character commit SHA. Every workflow sets a top-level `permissions:` block. `python3 scripts/check_workflow_pins.py` checks the pins.
+Every GitHub Actions `uses:` step is pinned to a 40-character commit SHA. Every workflow sets a top-level `permissions:` block. The workflow `policy.yml` checks both.
 
 ## Security
 
