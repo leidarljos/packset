@@ -57,6 +57,12 @@ impl Home {
         self.root.join("memory.milli")
     }
 
+    /// The changes a writer left for the next one to put in the projection.
+    #[must_use]
+    pub fn milli_queue_path(&self) -> PathBuf {
+        self.root.join("memory.milli.queue")
+    }
+
     /// The single-writer lock.
     #[must_use]
     pub fn lock_path(&self) -> PathBuf {

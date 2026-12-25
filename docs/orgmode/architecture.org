@@ -5,6 +5,10 @@
 One writer on loopback. Cards are files. Atoms are LMDB.
 milli is a projection. Every agent is an HTTP client.
 
+A write reaches the search index a moment after it is stored. A writer that
+stops before then leaves the change in =memory.milli.queue=, and the next
+writer applies it.
+
 * Contract
 
 - URL: =PACKSET_URL= (=INSIDE_MEMORY_URL= alias); unset, =http://127.0.0.1:8761=; =off= means no pack
