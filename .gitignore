@@ -280,3 +280,8 @@ memory.milli/
 .venv-docs/
 docs/build/
 packset_tui/
+
+# The release workflow checks its own scripts out here, beside the tag it
+# builds. Tracked or listed as untracked, it would make the build stamp of a
+# release end in `+`.
+/.release/
