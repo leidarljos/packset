@@ -1,9 +1,9 @@
 #+title: Paper A live write-policy table
 #+options: toc:nil num:nil
 
-Measured on the published LongMemEval_S json (500 questions, abstention
-types skipped) and MemoryAgentBench Accurate_Retrieval plus
-Conflict_Resolution jsonl. Each session or fact is offered raw (a
+Measured on the published LongMemEval_S JSON file (500 questions, abstention
+types skipped) and on the =Accurate_Retrieval= and =Conflict_Resolution=
+files of MemoryAgentBench. Each session or fact is offered raw (a
 refusal) and as =Remember: …= (an admit). Retrieval is lexical over
 admitted claims only. Hit@1 is answer-span overlap in the top five
 claims.

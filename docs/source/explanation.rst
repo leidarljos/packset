@@ -27,9 +27,9 @@ the fuse reads those scores, then scales them by retrievability.
 ``rank=relevance`` (``packset search --rank relevance``, or
 ``GET /v1/search?rank=relevance``) chooses the top k from the lexical,
 BM25 and cosine scores alone, so a lesson from January that scores
-above a fresher lookalike is not cut for it. The shipped order stays
-the default. ``GET /v1/status`` lists ``search.ranks``; an older writer
-omits ``search``. The panel fuses the ballots by CombMNZ
+above a fresher lookalike is not cut for it. Without that flag the
+order above applies. ``GET /v1/status`` lists ``search.ranks``; an older
+writer omits ``search``. The panel fuses the ballots by CombMNZ
 and diversifies by maximal marginal relevance (MMR).
 Each default was measured on LoCoMo (doi:10.48550/arXiv.2402.17753), 1986
 questions over ten conversations with labelled evidence turns, loaded as
@@ -49,7 +49,7 @@ Dirichlet language-model scoring lost to BM25+. SPLADE++ alone scored
 0.637 and fused to 0.714, level with the dense ballot. A cross-encoder
 second stage did not beat the free fusion and is off by default. The
 diversify slot made no difference to recall, which is the wrong benchmark
-for it: a diversifier is for not answering the same claim four ways, and
+for it: the slot is for not answering the same claim four ways, and
 LoCoMo has nothing to suppress. The table above is the measured excerpt.
 There is no second table on the README.
 
@@ -66,17 +66,18 @@ recall@5 and 0.981 recall@10 against the lexical ballot's 0.855, 0.914
 and 0.952; by type the gain is largest where the lexical ballot is weakest,
 preference questions (0.667 against 0.467 hit@1, thirty of them) and
 multi-session questions (0.934 against 0.851), and knowledge-update
-questions are the one type where lexical alone ranks first slightly more
-often (0.972 against 0.944 hit@1) with the same recall@5. A cross-encoder
+questions are the one type where lexical alone has the right session first
+slightly more often (0.972 against 0.944 hit@1) with the same recall@5. A
+cross-encoder
 second stage does not help here: bge-reranker-base over the windows of the
 fused top twenty sessions, sessions reordered by their best window, falls
 to 0.780 hit@1 and 0.940 recall@5 on the same hundred questions. A window
-is what fits the reranker's input, and a window without its session is a
+is what fits that model's input, and a window without its session is a
 worse witness than the session's own dense vector; the arm stays opt-in
 (``PACKSET_LME_RERANK``) as a measured negative.
 
 Recency by age is the second negative, and it bears on the memory model.
-An arm that scales the fused score by the shipped temporal slot (a
+An arm that scales the fused score by the pack's temporal slot (a
 fourteen-day half-life) for the age of each session at the question's
 date falls from 0.889 to 0.551 hit@1 over the 470 questions, and loses on
 every type but temporal reasoning (0.850 against 0.811). It loses even on
@@ -100,8 +101,9 @@ came, which names no time to window on; there the work is the reader's,
 and the answer-accuracy harness can hand it the seat's reading of time
 (every session's distance from the question in days, and the supersession
 rule) rather than raw timestamps. Measured against the raw prompt on the
-same 350 questions of the four types the framing is for, with the 7B
-reader: 0.420 against 0.431 overall; temporal reasoning 0.339 against
+same 350 questions of the four types the framing is for, with a reader of
+seven billion parameters:
+0.420 against 0.431 overall; temporal reasoning 0.339 against
 0.315, three questions gained; multi-session 0.331 against 0.372, five
 lost; knowledge-update 0.778 against 0.792; preference 0.267 against
 0.300. Marking distances alone is within noise for this reader. Doing
@@ -111,7 +113,7 @@ pair of retrieved sessions listed after them answers 0.460 over the same
 knowledge-update 0.819 against 0.792, multi-session and preference
 unchanged. A question that asks how long after one event another came is
 answered by one of those lines once the reader has placed the events; a
-7B reader places them and does not subtract dates. The store knows every
+reader of that size places them and does not subtract dates. The store knows every
 date, so the store subtracts. This is the reading the harness runs by
 default (``--no-timeline`` is the benchmark's own prompt) and
 ``scripts/longmemeval_qa.py`` in this repository runs both readings.
@@ -121,7 +123,7 @@ benchmark marks as evidence, the fused panel finds an evidence turn first
 0.414 of the time and within ten 0.759, against 0.318 and 0.647 for the
 lexical ballot over 1986 questions; a turn is a short witness, so the
 answer-accuracy run hands the reader ten or twenty of them. Over the 1540
-questions outside the adversarial category, same 7B reader and judge,
+questions outside the adversarial category, same reader and judge,
 each turn dated and marked with its distance from the question:
 
 ============================ ========= ======== =========== ========== =====
@@ -134,9 +136,9 @@ turns, lexical alone, top 10 0.312     0.321    0.344       0.627      0.488
 ============================ ========= ======== =========== ========== =====
 
 At the same depth the fused panel answers nine points more than the
-lexical ballot; twenty turns reach 85% of the ceiling. Multi-hop
-questions are where depth buys most, because their evidence is several
-turns apart; the ceiling itself is the reader's, and a 7B reader gets half
+lexical ballot; twenty turns reach 85% of the ceiling. Depth helps
+multi-hop questions most, since their evidence is several turns apart;
+the ceiling itself is the reader's, and this reader gets half
 the temporal and open-domain questions even when handed the evidence.
 
 Two systems publish on the same benchmarks and do a different job. Mem0
@@ -157,7 +159,7 @@ The reader and judge are any OpenAI-compatible endpoint, named in the
 report; a row there is that model's as much as the retriever's.
 
 The first such row, on the first hundred questions (64 single-session-user,
-36 multi-session), with Qwen2.5-7B-Instruct (``Q5_K_M``) as reader and judge on
+36 multi-session), with ``Qwen2.5-7B-Instruct`` (``Q5_K_M``) as reader and judge on
 one 12 GB GPU and the top five sessions handed to the reader:
 
 ========================== =================== ============= =====
@@ -181,7 +183,7 @@ sessions, lexical alone    0.819    0.298 0.911     0.267      0.812 0.346    0.
 
 The fused panel reaches 87% of the ceiling and beats the lexical ballot
 where retrieval decides (multi-session, single-session-user, preference);
-the reader decides the rest, and a 7B reader is weak on multi-session and
+the reader decides the rest, and this reader is weak on multi-session and
 temporal questions even when handed the right sessions. Zep's LongMemEval rows use frontier readers, so the absolute
 numbers do not compare across papers; the comparison this table supports
 is between retrievers under one reader, which is how the retrieval half of
@@ -197,7 +199,7 @@ the id that sort first. The first write is ``ts``, which a rewrite does
 not move. A hit without one, such as a card's paragraph, comes after
 every hit that has one. Recall breaks its ties the same way, for the
 reason a seat wants: of two claims a question cannot tell apart, the
-later was written knowing the earlier. The shipped score already
+later was written knowing the earlier. The default score already
 leans that way: the half-life on the lexical
 ballots lifts the newer of two equal claims, so the tie never argues
 with it. ``rank=relevance`` takes age out of the score, not out of
@@ -268,7 +270,7 @@ replicates (doi:10.1371/journal.pone.0120644).
 
 Two consequences. ``due`` lists what a seat is about to forget, and a
 sitting starts by reading and grading it. By default (``PACKSET_DECAY=fsrs``) the
-same ``R`` scales a search score, so an unreviewed claim sinks without
+same ``R`` scales a search score, so a claim nobody reviews sinks without
 vanishing: it floors at a quarter of its weight, and a claim nothing else
 answers is still found. Trust rows and cards are exempt; they are weighed,
 not recalled. LoCoMo and LongMemEval carry no review history, so the slot cannot be
@@ -281,9 +283,9 @@ asked on day 180. The paraphrases share every word with the kept claim.
 =============================================== ================ ===========================
 ordering                                        kept claim first mean rank of the kept claim
 =============================================== ================ ===========================
-off, lexical only                               0.230            2.49
-on, fourteen-day half-life on age               0.270            3.74
-fsrs, retrievability                            0.947            1.05
+``off``, lexical only                           0.230            2.49
+``on``, fourteen-day half-life on age           0.270            3.74
+``fsrs``, retrievability                        0.947            1.05
 LRU, newest hit first                           0.000            8.26
 keep-testing, the recall path's due-first order 0.000            10.00
 =============================================== ================ ===========================
@@ -299,7 +301,8 @@ A claim nobody grades still forgets. A review left due past twice its
 interval is a review the seat missed, and the writer treats it as one: on
 the first write of a day it sweeps the workspace, lapses each such claim
 (stability halved, the miss counted) and reschedules it; a lesson never
-once recalled and missed three times is tombstoned, ``forgotten: neglect``. Preferences, rules, readings, goals, trust rows and personas
+once recalled and missed three times becomes a tombstone with
+``forgotten: neglect``. Preferences, rules, readings, goals, trust rows and personas
 lapse but stay. ``packset sweep`` runs the same pass now. This is what
 keeps a pack a herd writes into from holding three hundred claims due
 with nobody to grade them.
@@ -307,9 +310,9 @@ with nobody to grade them.
 Two orderings the clock competes with sit below the table. LRU, the
 newest hit first, is what a cache keeps; it never finds the kept claim.
 Keep-testing is the recall path's own order, the due queue ahead of the
-cue's neighbourhood; the three unreviewed paraphrases of every topic are
+cue's neighbourhood; the three paraphrases of every topic were never reviewed and are
 due, so they lead and the kept claim is never returned. That order is a
-review order, and ``due`` is where it belongs; for retrieval the clock's
+review order, the one ``due`` prints; for retrieval the clock's
 value is the retrievability slot above. Recall now bounds the due queue
 to a quarter of the budget and to claims that touch the cue, matches a
 hint on half its tokens, and ranks a tier by retrievability before
@@ -360,12 +363,12 @@ The store is one Lightning Memory-Mapped Database (LMDB) file and one
 process owns it. Two writers on one
 file is how a pack ends up with two answers to one question, so a second
 ``packsetd`` refuses to start. Readers share one parsed snapshot per write,
-and a search runs over an index built once per generation. End to end,
-a query over ten thousand atoms costs tens of milliseconds on
-loopback, not the index lookup alone: measured 2026-10-08, release
-build, 10k-lesson workspace, persistent HTTP, p50 31 to 64ms across
-queries (query embedding, milli, BM25+ and dense ballots, fusion),
-p50 244ms with the cross-encoder stage; ``status`` on the same pack
+and a search runs over an index built once per generation. From request to
+answer, a query over ten thousand atoms costs tens of milliseconds on
+one machine, not the index lookup alone: measured 2026-10-08, release
+build, 10k-lesson workspace, persistent HTTP, p50 31 to 64 ms across
+queries (query embedding, ``milli``, BM25+ and dense ballots, fusion),
+p50 244 ms with the cross-encoder stage; ``status`` on the same pack
 answers warm in about a millisecond from the per-generation counts
 cache. ``status`` used to re-parse the pack on every call, eighty
 milliseconds a status at ten thousand atoms.
@@ -397,7 +400,7 @@ sentence (token Jaccard of at least 0.6), or one that opens with the same
 words for at least three and six tenths of the shorter and then says a
 different thing, the shape of a fact whose object changed (``The default fuse is Borda`` to ``The default fuse is CombMNZ``, ``Roy Rogers is married to Dale Evans`` to ``... John McVie``, which the set measure misses because the
 object is two words). When both claims carry entities they must share
-one; a claim without entities is read by its text, because most claims a
+one; a claim without entities is read by its text, since most claims a
 seat writes name none, and before that reading the pack of one seat had
 closed nothing in a day of lessons. The closed claim keeps its window and
 answers an as-of read. ``POST /v1/consolidate`` runs the same rule over what
@@ -431,8 +434,8 @@ settles nothing.
 Where the stack joins
 =====================
 
-A claim may cite a deed accession. The deed store owns the bytes and the
-proof; the tracker cites the same accession on a node. ``accessions`` and
+A claim may cite a deed accession. The deed store holds the bytes and the
+log that covers them; the tracker cites the same accession on a node. ``accessions`` and
 ``citers`` are the two directions of that join, and neither store opens the
 other. The seat, ``ljos``, composes them.
 

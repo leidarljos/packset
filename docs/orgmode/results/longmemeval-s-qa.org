@@ -1,14 +1,14 @@
 #+title: LongMemEval_S QA, 470 questions
 #+options: toc:nil num:nil
 
-Interned row for the published answer-accuracy measurement.
-Not a new run. The script is =scripts/longmemeval_qa.py=.
+This is the row behind the published answer-accuracy measurement, kept as it
+was recorded. The script is =scripts/longmemeval_qa.py=.
 
 * Protocol
 
 - Benchmark: LongMemEval_S (doi:10.48550/arXiv.2410.10813), 470 answerable questions
 - Retrieval: top five sessions per arm
-- Reader and judge: Qwen2.5-7B-Instruct Q5_K_M, LongMemEval prompts
+- Reader and judge: =Qwen2.5-7B-Instruct= at =Q5_K_M=, LongMemEval prompts
 - Oracle arm: labelled answer sessions (ceiling for any retriever)
 
 * All 470

@@ -1,14 +1,15 @@
 .. title:: In the seat
 
-:description: How packset sits beside the other leiðarljós crates.
+:description: How packset works beside the other programs of a seat.
 
 .. _in-the-seat-1:
 
 In the seat
 ===========
 
-This crate is one habitat. The seat that sits on it is
-`ljos <https://leidarljos.github.io>`__. Citing a deed names it; the bytes stay in deedar. The ticket stays open until the tracker closes it.
+A seat is one person or agent at work on one machine, with its memory and its
+tasks. `ljos <https://leidarljos.github.io>`__ is the command for a seat. It calls the programs below, this one
+among them, and each answers one question:
 
 ============================================= ============== =============================================================
 Question                                      Crate          Site
@@ -22,8 +23,13 @@ Who agrees, weighted?                         ljos-consensus `consensus <https:/
 May this argv run?                            ljos-policyd   `ljos-policyd <https://leidarljos.github.io/ljos-policyd/>`__
 ============================================= ============== =============================================================
 
-``ljos sitting`` opens: doctor, cards, due, island, recall, timeline, claim.
-An absent encoder leaves that opening intact. Doctor reads ``/v1/status``,
-where ``embedder.available`` is false, and recall, island and search stay
-on the lexical ballots.
-``ljos finish`` closes the session node. Walk: `Sit <https://leidarljos.github.io/docs/sit/>`__ · `First write <https://leidarljos.github.io/docs/start/>`__.
+``ljos sitting TICKET`` starts work on a ticket: it takes the claim and prints
+what these programs know about it. ``ljos finish TICKET`` stores the lesson and
+hands the claim back. The ticket stays open until the tracker closes it. A
+deed is the record of one product: a ticket names it, and the bytes stay in
+deedar.
+
+``ljos sitting`` works without the encoder. Search then ranks by words, and
+``ljos doctor`` reports ``embedder.available`` as false.
+
+`First write <https://leidarljos.github.io/docs/start/>`__ and `Sit <https://leidarljos.github.io/docs/sit/>`__ show each command with its output.

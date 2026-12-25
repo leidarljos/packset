@@ -1,11 +1,11 @@
 # packset
 
-What does this seat know, standing? A pack of written claims with a review
-clock: one claim per atom, written on purpose, never mined from a
-transcript. A measured panel of scorers ranks them. A claim comes up for
-review before it is forgotten, fades when nobody reviews it, and is
-retracted with the deed that showed it wrong. One daemon owns one database
-file, and every tool is a client.
+What does this seat know, standing? A seat is one person or agent on one
+machine. A pack holds the claims it was told to remember: one claim per atom,
+written on purpose, never taken from a transcript. A measured panel of scorers
+ranks them. A claim comes up for review before it is forgotten, fades when
+nobody reviews it, and is retracted with the record that showed it wrong. One
+process writes one database file, and every tool is a client of it.
 
 Docs: https://leidarljos.github.io/packset/
 
@@ -16,7 +16,7 @@ Docs: https://leidarljos.github.io/packset/
 | [Reference](https://leidarljos.github.io/packset/reference.html) | Verbs, atoms, the daemon |
 | [Explanation](https://leidarljos.github.io/packset/explanation.html) | Why write on purpose, and what was measured |
 
-The seat that sits on this pack is documented at https://leidarljos.github.io.
+`ljos`, the command for a seat, uses this pack: https://leidarljos.github.io.
 
 ## Install
 
@@ -25,8 +25,9 @@ $ cargo install --locked packset                     # from crates.io
 $ cargo install --locked --path crates/packset-cli   # from a checkout
 ```
 
-Either installs `packset`, the writer `packsetd` and the read-only MCP
-surface `packset-mcp`. `cargo binstall --locked packset` downloads the
+Either installs `packset`, the writer `packsetd` and `packset-mcp`, a
+read-only Model Context Protocol (MCP) server.
+`cargo binstall --locked packset` downloads the
 [release archive](https://github.com/leidarljos/packset/releases) instead,
 for Linux (glibc 2.35 or newer) and macOS on x86-64 and ARM64. The archive
 also holds `packset-embed`, the optional dense encoder. The pack answers
@@ -85,7 +86,7 @@ on the [explanation page](https://leidarljos.github.io/packset/explanation.html)
 | Crate | Carries |
 |---|---|
 | `packset-core` | the atom, the prose limit, BM25+, the panel, decay, islands, the review clock |
-| `packset-daemon` | `packsetd` as a library: store, HTTP, the encoder child. Its binary ships in `packset` |
+| `packset-daemon` | `packsetd` as a library: store, HTTP, the encoder child. The `packset` crate installs its binary |
 | `packset-client` | the HTTP client every tool uses |
 | `packset` | `packset`, `packsetd` and `packset-mcp`, in `crates/packset-cli` |
 | `packset-embed` | dense, late, sparse and cross-encoder models as one child process |
