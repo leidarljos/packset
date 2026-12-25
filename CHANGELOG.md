@@ -4,6 +4,20 @@ Versions follow semver at 0.x: a minor bump is a feature, a patch is a fix.
 
 <!-- towncrier release notes start -->
 
+## 0.20.1 (2026-12-25)
+
+### Fixes
+
+- A writer that stops no longer waits for the search indexer, which held its port open meanwhile. It leaves what the index has not seen in `memory.milli.queue`, and the next writer applies it.
+- `packset status` says in `embedder.failure` why the encoder does not answer, and `packsetd` logs an outage that begins on a query. A failed write can no longer stop later queries from starting the encoder again.
+- `packset stop` ends the writer of this client's pack only. A writer on that port that serves another pack keeps running, and the command names it and exits non-zero.
+
+### Documentation
+
+- The README, the tutorial and the how-to show the output of the commands they name. `docs/scripts/samples.py` runs them against a scratch pack, and CI fails when a page and its command disagree.
+- The manual links to its public dashboard, usage figures and citations and lets readers display one sentence per line.
+
+
 ## 0.20.0 (2026-12-18)
 
 ### Features
