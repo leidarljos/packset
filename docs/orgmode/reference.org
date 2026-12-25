@@ -7,7 +7,7 @@
 | Verb | Does |
 |---+---|
 | =packset ensure= | start the writer if it is down, print =PACKSET_URL= |
-| =packset start= / =stop= | the writer alone |
+| =packset start= / =stop= | the writer alone. =stop= ends the writer of this client's pack home and leaves another pack's running, with a non-zero exit |
 | =packset status [--all \vert WS] [--json]= | up or down; counts by kind, the pin, the index and dense state; =--all= over every workspace |
 | =packset port= / =url= / =which= | the port, the URL, the daemon binary |
 | =packset remember [--workspace WS] TEXT= | one lesson |

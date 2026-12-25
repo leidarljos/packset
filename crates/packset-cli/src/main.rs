@@ -757,8 +757,8 @@ fn home_mismatch_line(port: u16, theirs: &str, ours: &Path) -> Option<String> {
 
 /// The token on this home was refused by the writer already on `port`.
 ///
-/// `packset stop` is not the next command. It stops whatever writer is on
-/// `port`, which is the other pack.
+/// `packset stop` is not the next command: that writer is the other pack's,
+/// and `stop` leaves it running.
 fn refused_token(port: u16) -> String {
     let home = packset_core::home::resolve()
         .map(|path| path.display().to_string())
@@ -975,13 +975,13 @@ fn home_open_on_another_port(home: &Path, port: u16, log: &Path) -> bool {
     if !text.contains("already open") {
         return false;
     }
-    let Ok(raw) = fs::read_to_string(home.join("port")) else {
-        return false;
-    };
-    let Some(other) = raw.trim().parse::<u16>().ok() else {
-        return false;
-    };
-    other != port && procfs::listening(other)
+    port_of(home).is_some_and(|other| other != port && procfs::listening(other))
+}
+
+/// The port the writer of `home` last bound, from the file it keeps there.
+fn port_of(home: &Path) -> Option<u16> {
+    let raw = fs::read_to_string(home.join("port")).ok()?;
+    raw.trim().parse().ok()
 }
 
 /// The last few log lines, for an error that would otherwise say only a path.
@@ -1002,6 +1002,40 @@ fn tail(log: &Path) -> String {
     out
 }
 
+/// Why `stop` leaves the writer on `port` running: it serves another pack.
+///
+/// A writer names its home to a client that holds its token. One that
+/// refuses the token has another home, unless this home's own writer is the
+/// one on `port`: its token file was replaced while it ran. One that does
+/// not answer cannot be asked, and `stop` is how a writer that hangs ends.
+fn another_pack(port: u16) -> Option<String> {
+    let ours = packset_core::home::resolve()?;
+    let asked = PacksetClient::new(format!("http://127.0.0.1:{port}"))
+        .without_autostart()
+        .status_within(None, STARTUP);
+    let pack = match asked {
+        Ok(status) => {
+            let theirs = status.get("home").and_then(serde_json::Value::as_str)?;
+            if theirs.is_empty() || same_path(Path::new(theirs), &ours) {
+                return None;
+            }
+            format!("the pack {theirs}")
+        }
+        Err(err) if err.to_string().contains("401") => {
+            if port_of(&ours) == Some(port) && home_is_held(&ours) {
+                return None;
+            }
+            "another pack".to_string()
+        }
+        Err(_) => return None,
+    };
+    Some(format!(
+        "port {port} is held by {} for {pack}; this client uses {}, so nothing was stopped. PACKSET_HOME names the pack whose writer to stop, and PACKSET_PORT its port",
+        holder_on(port),
+        ours.display()
+    ))
+}
+
 fn stop(port: u16) -> anyhow::Result<()> {
     // Nothing is listening. Ask nothing: a health probe would retry the
     // refusal for the whole budget, and with PACKSET_HOME set it would
@@ -1012,6 +1046,9 @@ fn stop(port: u16) -> anyhow::Result<()> {
     }
     if !is_ours(port) {
         anyhow::bail!("{}", held_by(port));
+    }
+    if let Some(why) = another_pack(port) {
+        anyhow::bail!("{why}");
     }
     let Some(pid) = procfs::pid_on_port(port) else {
         anyhow::bail!(
