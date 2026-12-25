@@ -1290,7 +1290,8 @@ impl PacksetClient {
     ///
     /// While the encoder is loading, `embedder.remaining_ms` is the
     /// estimated milliseconds left. The field is absent once the encoder
-    /// is answering or unavailable.
+    /// is answering or unavailable. While the encoder does not answer,
+    /// `embedder.failure` says why.
     ///
     /// # Errors
     ///

@@ -4152,7 +4152,8 @@ impl Service {
     ///
     /// While the encoder is loading, `embedder.remaining_ms` is the
     /// estimated milliseconds left. The field is absent once the encoder
-    /// is answering or unavailable.
+    /// is answering or unavailable. While the encoder does not answer,
+    /// `embedder.failure` says why.
     ///
     /// # Errors
     ///
@@ -4188,6 +4189,9 @@ impl Service {
         });
         if let Some(ms) = crate::embed::remaining_ms() {
             embedder["remaining_ms"] = json!(ms);
+        }
+        if let Some(why) = crate::embed::failure() {
+            embedder["failure"] = json!(why);
         }
         Ok(json!({
             "home": self.home.root().display().to_string(),
@@ -7282,6 +7286,49 @@ mod tests {
         assert_eq!(after["embedder"]["answering"], json!(false), "{after}");
         assert_eq!(after["embedder"]["available"], json!(false), "{after}");
         assert_eq!(after["rerank"]["available"], json!(false), "{after}");
+    }
+
+    /// An encoder that cannot load its runtime writes why and exits. Status
+    /// repeats that until the encoder answers.
+    #[test]
+    fn status_says_why_the_encoder_does_not_answer() {
+        let dir = tempfile::tempdir().unwrap();
+        let svc = Service::open(crate::home::Home::new(dir.path())).unwrap();
+        let panel = packset_core::Panel::default();
+        let _guard = crate::embed::EMBED
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let stub = write_stub(
+            r#"#!/bin/sh
+echo 'libonnxruntime.so.1: cannot open shared object file' >&2
+exit 127
+"#,
+        );
+        let old = std::env::var_os("PACKSET_EMBED");
+        // Safety: EMBED is held, so no other test mutates this variable.
+        unsafe { std::env::set_var("PACKSET_EMBED", &stub.path) };
+        crate::embed::reset_for_test();
+        let before = svc.status(None, &panel).unwrap();
+        let encoded = crate::embed::encode_query("a question");
+        let down = svc.status(None, &panel).unwrap();
+        crate::embed::set_dense_for_test(Some(true));
+        let answering = svc.status(None, &panel).unwrap();
+        unsafe {
+            match old {
+                Some(value) => std::env::set_var("PACKSET_EMBED", value),
+                None => std::env::remove_var("PACKSET_EMBED"),
+            }
+        }
+        crate::embed::reset_for_test();
+        drop(_guard);
+        assert!(encoded.is_none());
+        assert!(before["embedder"].get("failure").is_none(), "{before}");
+        let why = down["embedder"]["failure"].as_str().unwrap_or_default();
+        assert!(why.contains("libonnxruntime.so.1"), "{down}");
+        assert!(
+            answering["embedder"].get("failure").is_none(),
+            "{answering}"
+        );
     }
 
     /// `remaining_ms` is there while a load is running, and gone once the
