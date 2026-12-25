@@ -1,0 +1,1 @@
+`packset status` says in `embedder.failure` why the encoder does not answer, and `packsetd` logs an outage that begins on a query. A failed write can no longer stop later queries from starting the encoder again.

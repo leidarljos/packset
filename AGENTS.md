@@ -56,7 +56,8 @@ last cold start in `load-ms` under the embed cache, minus the time
 already spent, or one second when the file is absent. The field is
 absent once the encoder is answering or unavailable. An absent encoder
 leaves search, island and recall on the lexical ballots; `ljos doctor`
-reads `embedder.available: false`.
+reads `embedder.available: false`. `embedder.failure` says why an encoder
+that is there does not answer.
 
 ## Architecture
 
