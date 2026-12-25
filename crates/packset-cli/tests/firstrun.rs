@@ -701,6 +701,88 @@ fn stop_with_nothing_listening_returns_at_once_and_starts_nothing() {
     assert!(!pack.join("memory.lmdb").exists(), "stop opened a store");
 }
 
+/// A writer for the pack in `home`, and the port it took.
+fn writer_for(home: &Path) -> (u16, std::process::Child) {
+    std::fs::create_dir_all(home).unwrap();
+    let err_path = home.with_extension("err");
+    common::with_port(|port| {
+        let err = std::fs::File::create(&err_path).unwrap();
+        let mut child = Command::new(env!("CARGO_BIN_EXE_packsetd"))
+            .args(["--port", &port.to_string(), "--home"])
+            .arg(home)
+            .env("HOME", home)
+            .env_remove("PACKSET_HOME")
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::from(err))
+            .spawn()
+            .unwrap();
+        wait_health(port, &mut child, &err_path);
+        (port, child)
+    })
+}
+
+/// Whether `child` ends inside the time a writer has to flush.
+fn ended(child: &mut std::process::Child) -> bool {
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while Instant::now() < deadline {
+        if child.try_wait().unwrap().is_some() {
+            return true;
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    false
+}
+
+#[test]
+fn stop_leaves_the_writer_of_another_pack_running() {
+    let root = tempfile::tempdir().unwrap();
+    let first = root.path().join("first");
+    let second = root.path().join("second");
+    let (port, mut child) = writer_for(&first);
+    let stop = |home: &Path| {
+        output(
+            packset(root.path(), port)
+                .env("PACKSET_HOME", home)
+                .arg("stop"),
+        )
+    };
+    let (ok, _, stderr) = stop(&second);
+    let health = ureq::get(&format!("http://127.0.0.1:{port}/health")).call();
+    // With the first pack's token the writer answers, and names its home.
+    std::fs::create_dir_all(&second).unwrap();
+    std::fs::copy(first.join("token"), second.join("token")).unwrap();
+    let (known, _, named) = stop(&second);
+    let still = child.try_wait().unwrap();
+    let (own, _, said) = stop(&first);
+    let gone = ended(&mut child);
+    let _ = child.kill();
+    let _ = child.wait();
+    assert!(!ok, "{stderr}");
+    assert!(stderr.contains("nothing was stopped"), "{stderr}");
+    assert!(stderr.contains(&child.id().to_string()), "{stderr}");
+    assert!(health.is_ok(), "the other pack's writer was stopped");
+    assert!(!known, "{named}");
+    assert!(named.contains(&first.display().to_string()), "{named}");
+    assert!(still.is_none(), "the other pack's writer was stopped");
+    assert!(own, "{said}");
+    assert!(gone, "this pack's writer kept running: {said}");
+}
+
+#[test]
+fn stop_ends_this_packs_writer_when_its_token_file_was_replaced() {
+    let root = tempfile::tempdir().unwrap();
+    let home = root.path().join("pack");
+    let (port, mut child) = writer_for(&home);
+    std::fs::write(home.join("token"), "0".repeat(64)).unwrap();
+    let (ok, _, stderr) = output(packset(root.path(), port).arg("stop"));
+    let gone = ended(&mut child);
+    let _ = child.kill();
+    let _ = child.wait();
+    assert!(ok, "{stderr}");
+    assert!(gone, "{stderr}");
+}
+
 #[test]
 fn search_with_nothing_listening_names_ensure_at_once() {
     let home = tempfile::tempdir().unwrap();

@@ -997,9 +997,35 @@ fn now_unix_secs() -> u64 {
         .map_or(0, |d| d.as_secs())
 }
 
-fn mark_dense_failed() {
+/// Why the encoder is down, as packsetd prints it when an outage begins.
+static LAST_ENCODER_FAILURE: Mutex<String> = Mutex::new(String::new());
+
+/// Record that the encoder did not answer, with what it wrote before it
+/// exited. The log gets one line per outage; the next encode that answers
+/// ends the outage.
+fn note_encoder_down(binary: &Path, stderr: &str) {
+    let line = encoder_failure_line(binary, stderr);
+    LAST_ENCODER_FAILURE
+        .lock()
+        .unwrap_or_else(|err| err.into_inner())
+        .clone_from(&line);
     LAST_DENSE_FAILED_AT.store(now_unix_secs(), Ordering::Relaxed);
-    LAST_DENSE.store(2, Ordering::Relaxed);
+    if LAST_DENSE.swap(2, Ordering::Relaxed) != 2 {
+        eprintln!("packsetd: {line}");
+    }
+}
+
+/// Why the encoder is down, while it is.
+#[must_use]
+pub fn failure() -> Option<String> {
+    if last_dense() != Some(false) {
+        return None;
+    }
+    let line = LAST_ENCODER_FAILURE
+        .lock()
+        .unwrap_or_else(|err| err.into_inner())
+        .clone();
+    (!line.is_empty()).then_some(line)
 }
 
 fn dense_circuit_open() -> bool {
@@ -1010,13 +1036,20 @@ fn dense_circuit_open() -> bool {
     if failed_at == 0 {
         return true;
     }
-    if now_unix_secs().saturating_sub(failed_at) >= EMBED_RETRY_COOLDOWN_SECS {
-        // Half-open transition: allow one background warm/probe attempt.
-        LAST_DENSE_FAILED_AT.store(0, Ordering::Relaxed);
-        LAST_DENSE.store(0, Ordering::Relaxed);
-        return false;
+    if now_unix_secs().saturating_sub(failed_at) < EMBED_RETRY_COOLDOWN_SECS {
+        return true;
     }
-    true
+    // Half-open: this query may start the encoder again. The time goes only
+    // if it is still the one read above. A write that fails in between has
+    // stored a newer one, and a failure without a time is never retried.
+    if LAST_DENSE_FAILED_AT
+        .compare_exchange(failed_at, 0, Ordering::Relaxed, Ordering::Relaxed)
+        .is_err()
+    {
+        return true;
+    }
+    LAST_DENSE.store(0, Ordering::Relaxed);
+    false
 }
 
 /// Whether the last dense encode answered; none before the first.
@@ -1029,19 +1062,19 @@ pub fn last_dense() -> Option<bool> {
     }
 }
 
-/// The line packsetd prints when the encoder exits before it answers.
-/// Empty stderr keeps the hint to run the binary by hand. A loader that
-/// wrote why (a missing symbol, a missing library) is quoted instead.
+/// What packsetd says when the encoder does not answer. Empty stderr keeps
+/// the hint to run the binary by hand. A loader that wrote why (a missing
+/// symbol, a missing library) is quoted instead.
 fn encoder_failure_line(binary: &Path, stderr: &str) -> String {
     let stderr = stderr.trim();
     if stderr.is_empty() {
         format!(
-            "packsetd: the encoder {} did not answer; search is lexical until it does (run it by hand to see why)",
+            "the encoder {} did not answer; search is lexical until it does (run it by hand to see why)",
             binary.display()
         )
     } else {
         format!(
-            "packsetd: the encoder {} did not answer; search is lexical until it does\n{stderr}",
+            "the encoder {} did not answer; search is lexical until it does\n{stderr}",
             binary.display()
         )
     }
@@ -1095,24 +1128,9 @@ fn encode_known(binary: &Path, texts: &[String], query: bool) -> Option<Vec<Vec<
         }
         *held = None;
     }
-    // Say it once per outage. The next encode that answers ends the outage.
-    LAST_DENSE_FAILED_AT.store(now_unix_secs(), Ordering::Relaxed);
-    if LAST_DENSE.swap(2, Ordering::Relaxed) != 2 {
-        let line = encoder_failure_line(binary, &noted);
-        eprintln!("{line}");
-        #[cfg(test)]
-        {
-            *LAST_ENCODER_FAILURE
-                .lock()
-                .unwrap_or_else(|err| err.into_inner()) = line;
-        }
-    }
+    note_encoder_down(binary, &noted);
     None
 }
-
-/// The last encoder-failure line printed. Tests read it; the seat reads stderr.
-#[cfg(test)]
-static LAST_ENCODER_FAILURE: Mutex<String> = Mutex::new(String::new());
 
 pub fn encode(text: &str, query: bool) -> Option<Vec<f32>> {
     if text.trim().is_empty() {
@@ -1293,13 +1311,6 @@ fn note_give_up(started: std::time::Instant, why: QueryWaitWhy) {
     QUERY_WAIT.with(|cell| cell.set(Some(QueryWait { waited_ms, why })));
 }
 
-fn note_encoder_down() {
-    LAST_DENSE_FAILED_AT.store(now_unix_secs(), Ordering::Relaxed);
-    if LAST_DENSE.swap(2, Ordering::Relaxed) != 2 {
-        eprintln!("packsetd: the encoder is down; search is ranked by words until it answers");
-    }
-}
-
 /// Queries that gave the dense slot up after [`QUERY_ENCODER_WAIT`].
 #[must_use]
 pub fn query_encoder_waits_shed() -> u64 {
@@ -1379,16 +1390,16 @@ fn wait_for_query_vector(
         };
         let alive = held.as_mut().is_some_and(|running| running.alive());
         if alive {
-            let vec = encode_live_query(&mut held, text)?;
+            let vec = encode_live_query(bin, &mut held, text)?;
             drop(held);
             query_cache_put(bin, text, &vec);
             return Some(vec);
         }
-        let dead = held.is_some();
+        let last_words = held.as_mut().map(Encoder::exited_stderr);
         *held = None;
         drop(held);
-        if dead {
-            note_encoder_down();
+        if let Some(stderr) = last_words {
+            note_encoder_down(bin, &stderr);
             return None;
         }
         if STARTING.load(Ordering::Acquire) {
@@ -1409,6 +1420,7 @@ fn wait_for_query_vector(
 
 /// Encode `text` with the live child in `held`.
 fn encode_live_query(
+    bin: &Path,
     held: &mut std::sync::MutexGuard<'static, Option<Encoder>>,
     text: &str,
 ) -> Option<Vec<f32>> {
@@ -1424,8 +1436,9 @@ fn encode_live_query(
             vectors.pop()
         }
         None => {
+            let stderr = held.as_mut().map(Encoder::exited_stderr);
             **held = None;
-            mark_dense_failed();
+            note_encoder_down(bin, stderr.as_deref().unwrap_or_default());
             None
         }
     }
@@ -2870,6 +2883,62 @@ for line in sys.stdin:
         assert_eq!(note.why.as_str(), "encoder down");
         assert!(note.waited_ms >= 120, "{}", note.waited_ms);
         assert_eq!(query_encoder_waits_shed(), 1);
+    }
+
+    /// A write that fails while a query decides to try the encoder again
+    /// keeps the time of its failure. A failure without one is never retried,
+    /// and every later query would rank by words.
+    #[test]
+    fn a_failure_during_a_retry_keeps_its_time() {
+        let _held = EMBED.lock().unwrap_or_else(|err| err.into_inner());
+        let _gate = enter_test_slot();
+        let _env = QueryEnv::install(ANSWERING_STUB);
+        let binary = Path::new("packset-embed");
+        for round in 0..2_000 {
+            LAST_DENSE_FAILED_AT.store(1, Ordering::Relaxed);
+            LAST_DENSE.store(2, Ordering::Relaxed);
+            let both = std::sync::Barrier::new(2);
+            std::thread::scope(|scope| {
+                scope.spawn(|| {
+                    both.wait();
+                    note_encoder_down(binary, "");
+                });
+                both.wait();
+                let _ = dense_circuit_open();
+            });
+            let down = LAST_DENSE.load(Ordering::Relaxed) == 2;
+            let timed = LAST_DENSE_FAILED_AT.load(Ordering::Relaxed) != 0;
+            assert!(
+                !down || timed,
+                "round {round} left a failure without a time"
+            );
+        }
+    }
+
+    /// An encoder that dies on a query is recorded with what it wrote, as
+    /// one that never starts is.
+    #[test]
+    fn an_encoder_that_dies_on_a_query_says_why() {
+        let _held = EMBED.lock().unwrap_or_else(|err| err.into_inner());
+        let _gate = enter_test_slot();
+        let _env = QueryEnv::install(
+            "#!/usr/bin/env python3
+import json, sys
+sys.stdin.readline()
+print(json.dumps({\"v\": [0.25, 0.5]}), flush=True)
+sys.stdin.readline()
+print(\"encoder-out-of-memory\", file=sys.stderr)
+sys.exit(1)
+",
+        );
+        QUERY_WAIT_BUDGET_MS.store(20_000, Ordering::Relaxed);
+        assert_eq!(failure(), None);
+        // The load answers its probe, and the query is the second line.
+        assert!(try_encode_query("a question").is_none());
+        let why = failure().expect("the outage has a reason");
+        assert!(why.contains("encoder-out-of-memory"), "{why}");
+        LAST_DENSE.store(1, Ordering::Relaxed);
+        assert_eq!(failure(), None, "an encoder that answers has none");
     }
 
     #[test]

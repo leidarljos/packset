@@ -588,7 +588,7 @@ pub fn pack_documents<R: Borrow<Record>>(
     docs
 }
 
-fn jsonl(docs: &[Value]) -> String {
+fn jsonl<'a>(docs: impl IntoIterator<Item = &'a Value>) -> String {
     let mut out = String::new();
     for doc in docs {
         if let Ok(line) = serde_json::to_string(doc) {
@@ -601,8 +601,9 @@ fn jsonl(docs: &[Value]) -> String {
 
 /// Add or replace documents. An empty batch is a success.
 #[must_use]
-pub fn upsert(docs: &[Value], index_dir: &Path) -> bool {
-    if docs.is_empty() {
+pub fn upsert<'a>(docs: impl IntoIterator<Item = &'a Value>, index_dir: &Path) -> bool {
+    let lines = jsonl(docs);
+    if lines.is_empty() {
         return true;
     }
     let argv = vec![
@@ -610,12 +611,13 @@ pub fn upsert(docs: &[Value], index_dir: &Path) -> bool {
         "--index".into(),
         index_dir.display().to_string(),
     ];
-    run(&argv, Some(&jsonl(docs))).is_some()
+    run(&argv, Some(&lines)).is_some()
 }
 
 /// Drop documents by id.
 #[must_use]
-pub fn delete(ids: &[String], index_dir: &Path) -> bool {
+pub fn delete<'a>(ids: impl IntoIterator<Item = &'a String>, index_dir: &Path) -> bool {
+    let ids: Vec<&String> = ids.into_iter().collect();
     if ids.is_empty() {
         return true;
     }
@@ -624,7 +626,7 @@ pub fn delete(ids: &[String], index_dir: &Path) -> bool {
         "--index".into(),
         index_dir.display().to_string(),
     ];
-    let payload = serde_json::to_string(ids).unwrap_or_else(|_| "[]".into());
+    let payload = serde_json::to_string(&ids).unwrap_or_else(|_| "[]".into());
     run(&argv, Some(&payload)).is_some()
 }
 

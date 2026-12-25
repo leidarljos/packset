@@ -10,7 +10,7 @@ authors:
     alias: HaoZeke
 license: MIT
 repository-code: "https://github.com/leidarljos/packset"
-version: 0.20.0
+version: 0.20.1
 keywords:
   - memory
   - retrieval

@@ -77,7 +77,7 @@ pub fn run() -> anyhow::Result<()> {
     // inherit the blocked mask and the default action cannot skip the flush.
     // With `--owned`, Linux also arms PR_SET_PDEATHSIG(SIGTERM) and watches
     // stdin EOF. Without `--owned`, SIGTERM/SIGINT still trigger a clean
-    // LMDB + projection flush before exiting 0.
+    // LMDB flush, and the index queue is kept, before exiting 0.
     #[cfg(target_os = "linux")]
     let (parent_signal, term_signal) = if owned {
         (arm_parent_death_signal(), false)
@@ -320,7 +320,11 @@ fn leave(service: Arc<Service>, once: &AtomicBool, reason: &str) -> ! {
     if let Err(err) = service.store().sync() {
         eprintln!("packsetd: flush: {err}");
     }
-    service.flush_projection();
+    // The indexer is another program and can take seconds. The port would
+    // stay open until it was done, so the next writer applies the queue.
+    if let Err(err) = service.leave_projection() {
+        eprintln!("packsetd: the search index's queue was not kept: {err}");
+    }
     // The listener dies with this process. Drop the port file first so a
     // restart does not follow a port nothing is bound to.
     crate::http::remove_listening_port();

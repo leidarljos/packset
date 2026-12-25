@@ -1290,19 +1290,35 @@ impl PacksetClient {
     ///
     /// While the encoder is loading, `embedder.remaining_ms` is the
     /// estimated milliseconds left. The field is absent once the encoder
-    /// is answering or unavailable.
+    /// is answering or unavailable. While the encoder does not answer,
+    /// `embedder.failure` says why.
     ///
     /// # Errors
     ///
     /// The request's, or a body that is not JSON or Cap'n Proto.
     pub fn status(&self, workspace: Option<&str>) -> Result<serde_json::Value, Error> {
+        self.status_within(workspace, timeout())
+    }
+
+    /// [`Self::status`] with the caller's budget, for a caller that acts on
+    /// a writer which may not answer: `packset stop` ends one that hangs.
+    ///
+    /// # Errors
+    ///
+    /// The request's, including a writer that does not answer inside
+    /// `budget`, or a body that is not JSON or Cap'n Proto.
+    pub fn status_within(
+        &self,
+        workspace: Option<&str>,
+        budget: Duration,
+    ) -> Result<serde_json::Value, Error> {
         let url = format!("{}/v1/status", self.base);
         let mut req = authorize(http_agent().get(&url));
         if let Some(workspace) = workspace {
             req = req.query("workspace", workspace);
         }
         let resp = self
-            .exchange_api(req, None, timeout())
+            .exchange_api(req, None, budget)
             .map_err(|e| into_error(&url, e))?;
         decode_response_value(resp)
     }

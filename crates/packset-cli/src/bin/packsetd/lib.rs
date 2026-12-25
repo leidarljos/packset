@@ -18,6 +18,7 @@ pub mod home;
 pub mod http;
 pub mod journal;
 pub mod milli;
+mod projection;
 pub mod proposals;
 pub mod service;
 pub mod store;
