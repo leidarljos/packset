@@ -45,14 +45,23 @@ First minute
 
 .. code:: console
 
+   $ packset ensure
+   packset: listening on 127.0.0.1:8761
+   packset: home is ~/.local/share/packset; search is lexical (no embeddings)
+   PACKSET_URL=http://127.0.0.1:8761
+   INSIDE_MEMORY_URL=http://127.0.0.1:8761
    $ packset remember --workspace demo "The lexical default is BM25+. It scored 0.635 hit@1 against 0.615 for BM25."
-   ee17d2a07cbf1569e54e0d80496fdecf  lesson  due 2026-09-28T16:52:09.119Z
+   b7899bda20e5f8572dddf62e36a928de  lesson  due 2026-09-13T08:54:39.394Z
    $ packset prefer --workspace demo "CombMNZ over RRF for fusing two ballots."
-   63df91bbea2b5e4e146866db0a85b4c6  preference  due 2026-09-28T16:52:09.149Z
+   1f98fcb3c7c1f2b02a7f4fb86cf1e2d0  preference  due 2026-09-13T08:54:40.394Z
    $ packset search --workspace demo ballots BM25
    packset: workspace demo
-   2.0000  lesson  ee17d2a07cbf1569e54e0d80496fdecf  The lexical default is BM25+. It scored 0.635 hit@1 against 0.615 for BM25.
-   1.0000  preference  63df91bbea2b5e4e146866db0a85b4c6  CombMNZ over RRF for fusing two ballots.
+   2.0000  lesson  b7899bda20e5f8572dddf62e36a928de  The lexical default is BM25+. It scored 0.635 hit@1 against 0.615 for BM25.
+   1.0000  preference  1f98fcb3c7c1f2b02a7f4fb86cf1e2d0  CombMNZ over RRF for fusing two ballots.
+   $ packset due demo
+   packset: nothing is due in demo; the next review is 2026-09-13T08:54:39.394Z
+   $ packset island --workspace demo which lexical scorer
+   1.000  seed  b7899bda20e5f8572dddf62e36a928de  The lexical default is BM25+. It scored 0.635 hit@1 against 0.615 for BM25.
 
 Two claims, written on purpose, each with a review date a day out. A search
 lists the lesson first, then the standing choice. The :doc:`tutorial <getting-started>`
@@ -60,9 +69,8 @@ goes on from these two claims to review and handover.
 
 ``packset ensure`` starts the writer when it is down. With nothing set, every
 client uses that writer on the default port. The dense scorer is a separate
-binary, ``packset-embed``, built against Open Neural Network Exchange (ONNX)
-Runtime compiled from source.
-The pack answers without it, and a sitting's recall stays lexical.
+binary, ``packset-embed``, and the pack answers without it. The
+:doc:`how-to <howto>` turns it on.
 
 Measured
 ========

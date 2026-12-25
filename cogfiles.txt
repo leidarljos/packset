@@ -1,1 +1,12 @@
+# cogapp, not cocogitto: both install a command named cog.
+# From the repository root, `cog -r @cogfiles.txt` writes these files and
+# `cog --check --diff @cogfiles.txt` says which of them are out of date.
+
+# The version lines, from [workspace.package].
 Cargo.toml
+
+# The console samples, from the commands this tree builds.
+README.md -I docs/scripts -p "import samples"
+docs/orgmode/index.org -I docs/scripts -p "import samples"
+docs/orgmode/getting-started.org -I docs/scripts -p "import samples"
+docs/orgmode/howto.org -I docs/scripts -p "import samples"
