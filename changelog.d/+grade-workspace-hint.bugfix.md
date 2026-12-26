@@ -1,1 +1,1 @@
-`packset grade` prints the argument order hint when the first argument is not an atom id shape, including a workspace name such as `first` or `notes`.
+`packset grade` of an id the writer does not hold adds the workspace it looked in and the argument order to the `no current atom` line. When the second argument has the shape the writer mints, the line names the swapped command to try.

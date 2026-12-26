@@ -1867,15 +1867,31 @@ fn island_empty_line(workspace: &str, cue: &str, body: &serde_json::Value) -> St
     format!("packset: nothing to show in {workspace}; {why}")
 }
 
-fn looks_like_atom_id(raw: &str) -> bool {
-    let raw = raw.trim();
-    if raw.is_empty() {
-        return false;
+/// The shape the writer mints. A posted or imported atom keeps any id it
+/// carries, so this only picks the hint; it never refuses an id.
+fn minted_id_shape(raw: &str) -> bool {
+    raw.len() == 32 && raw.chars().all(|c| matches!(c, '0'..='9' | 'a'..='f'))
+}
+
+/// The writer's `no current atom` line, and the argument order to try.
+fn grade_miss_line(
+    reason: &str,
+    id: &str,
+    second: Option<&str>,
+    workspace: &str,
+    lapsed: bool,
+) -> String {
+    match second {
+        Some(second) if second != id && minted_id_shape(second) && !minted_id_shape(id) => {
+            let flag = if lapsed { " --lapsed" } else { "" };
+            format!(
+                "{reason} in {workspace}; grade takes the atom id first, then the workspace: try packset grade {second}{flag} {id}"
+            )
+        }
+        _ => format!(
+            "{reason} in {workspace}; grade takes an atom id first, then an optional workspace. List ids with packset search --workspace {workspace} QUERY"
+        ),
     }
-    if let Some(prefix) = raw.strip_suffix("...") {
-        return !prefix.is_empty() && prefix.chars().all(|c| c.is_ascii_hexdigit());
-    }
-    raw.len() == 32 && raw.chars().all(|c| c.is_ascii_hexdigit())
 }
 
 /// Grade one review: recalled unless `--lapsed`.
@@ -1884,20 +1900,22 @@ fn grade(args: &Args) -> anyhow::Result<()> {
     let id = args
         .first()
         .ok_or_else(|| anyhow::anyhow!("grade needs an atom id"))?;
-    if let Some(second) = args.second() {
-        if !looks_like_atom_id(id) && looks_like_atom_id(second) {
-            anyhow::bail!(
-                "grade takes an atom id first, then an optional workspace; try packset grade {second} {id}"
-            );
-        }
-    }
-    if !looks_like_atom_id(id) {
-        anyhow::bail!(
-            "grade takes an atom id first; {id} is a workspace name. List ids with packset search --workspace {id} QUERY"
-        );
-    }
     let workspace = workspace(args.second())?;
-    let graded = client()?.grade(&workspace, id, !lapsed)?;
+    let graded = match client()?.grade(&workspace, id, !lapsed) {
+        Ok(graded) => graded,
+        Err(packset_client::Error::Sentence(reason))
+            if reason == format!("no current atom {id}") =>
+        {
+            anyhow::bail!(grade_miss_line(
+                &reason,
+                id,
+                args.second(),
+                &workspace,
+                lapsed
+            ))
+        }
+        Err(other) => return Err(other.into()),
+    };
     println!("{}", graded["due_at"].as_str().unwrap_or("graded"));
     Ok(())
 }
