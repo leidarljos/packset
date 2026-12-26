@@ -2,6 +2,31 @@
 <meta name="theme-color" content="#F6F2E8" media="(prefers-color-scheme: light)" />
 <meta name="theme-color" content="#33302A" media="(prefers-color-scheme: dark)" />
 <meta name="color-scheme" content="dark light" />
+{% if pageurl and meta and meta.description %}
+<script type="application/ld+json">
+{% if pagename == "index" -%}
+{{ {
+  "@context": "https://schema.org",
+  "@type": "SoftwareApplication",
+  "name": project,
+  "description": meta.description,
+  "applicationCategory": "DeveloperApplication",
+  "softwareVersion": release,
+  "url": pageurl,
+  "sameAs": "https://github.com/leidarljos/" ~ project
+}|tojson }}
+{%- else -%}
+{{ {
+  "@context": "https://schema.org",
+  "@type": "TechArticle" if pagename not in ("genindex", "search") else "WebPage",
+  "name": title|striptags,
+  "description": meta.description,
+  "url": pageurl,
+  "isPartOf": {"@type": "WebSite", "name": project, "url": "https://leidarljos.github.io/" ~ project ~ "/"}
+}|tojson }}
+{%- endif %}
+</script>
+{% endif %}
 <!-- Antics analytics -->
 <script defer src="https://antics-api.turtletech.us/antics.js" data-token="8d8d39e5e6ff42468c1143f04e6e2006" data-errors="true"></script>
 <script>window.antics=window.antics||{event:function(){}};document.addEventListener('click',function(e){var a=e.target.closest('a');if(a&&a.hostname&&a.hostname!==location.hostname)antics.event('Outbound Link',{url:a.href});});</script>
