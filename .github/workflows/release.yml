@@ -145,7 +145,6 @@ jobs:
           echo "version=$ver" >> "$GITHUB_OUTPUT"
       # Cargo uses rust-toolchain.toml over the action default.
       # Install that channel, the compiler CI runs.
-      # Add the matrix target to it.
       # The action revision is the one ci.yml pins.
       # rustfmt and clippy are the components that file lists.
       # The first cargo call then does not ask rustup for them.
