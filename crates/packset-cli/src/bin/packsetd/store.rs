@@ -9,15 +9,14 @@ use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 
 use heed::types::Bytes;
-use heed::{Database, Env, EnvFlags, EnvOpenOptions};
+use heed::{CommitOrAbort, Database, Env, EnvFlags, EnvOpenOptions};
 use packset_core::bm25::Index;
 use packset_core::record::{self, AtomError};
 use serde_json::{Map, Value};
 
-/// The map writers before this one opened every pack with. A pack can
-/// still be opened with it beside the writer: the writer takes the
-/// environment this process opened first, and grows its map when a write
-/// needs room.
+/// The map writers before this one opened every pack with. Another
+/// process can still open a pack with it beside the writer, which grows
+/// its own map when a write needs room.
 pub const MAP_SIZE: usize = 1024 * 1024 * 1024;
 
 /// The map a pack with nothing on disk opens with: LMDB's own default,
@@ -628,7 +627,7 @@ pub struct Store {
     /// Declared before `_lock`: fields drop in order, and the environment
     /// has to be closed before another opener can take the lock.
     env: Env,
-    db: Database<Bytes, Bytes>,
+    db: Database<'static, Bytes, Bytes>,
     /// Shared by every transaction, and held alone to grow the map. LMDB
     /// remaps on a resize, and asks that no transaction in the process be
     /// open across it: a reader would be left in the old mapping.
@@ -686,16 +685,6 @@ pub struct Store {
     tombstones_read: AtomicU64,
 }
 
-impl Drop for Store {
-    /// heed keeps every environment it opens in a table of its own and
-    /// closes one only after `prepare_for_closing`. Without it a dropped
-    /// store keeps three descriptors, its map and an LMDB thread key until
-    /// the process ends, and glibc has 1024 keys.
-    fn drop(&mut self) {
-        let _closing = self.env.clone().prepare_for_closing();
-    }
-}
-
 /// What `status` reports over one workspace: live, tombstoned and expired
 /// claims by kind, forgotten claims by reason, and the latest stamp.
 #[derive(Debug, Clone, Default)]
@@ -730,26 +719,24 @@ impl Store {
         // grows with the pages written. `NO_READ_AHEAD` asks the kernel not
         // to fault the rest of the file when a scan reads one page: a start
         // and a search then keep the pages they touch, not the pack.
-        let env = match unsafe {
+        let env = unsafe {
             EnvOpenOptions::new()
                 .map_size(map_for(&db_path))
                 .max_dbs(1)
                 .flags(EnvFlags::NO_READ_AHEAD)
                 .open(&db_path)
-        } {
-            Ok(env) => env,
+        }
+        .map_err(|err| match err {
             // A store closes its environment on drop, so this is another
-            // opener in this process that has not closed its own. heed hands
-            // that environment back with the map it was opened with, and a
-            // write that needs room grows it. That opener's transactions are
-            // outside the map gate, so it must hold none while this store
-            // writes.
-            Err(heed::Error::BadOpenOptions { env, .. }) => env,
-            Err(err) => return Err(err.into()),
-        };
-        let mut wtxn = env.write_txn()?;
-        let db: Database<Bytes, Bytes> = env.create_database(&mut wtxn, None)?;
-        wtxn.commit()?;
+            // opener in this process that still holds its own. heed 0.23
+            // refuses a second open of a path rather than share it.
+            heed::Error::EnvAlreadyOpened => anyhow::anyhow!(
+                "{} is already open in this process; close that environment before opening the store",
+                db_path.display()
+            ),
+            err => err.into(),
+        })?;
+        let db = unnamed_database(&env)?;
         // A store created while the file was extended to the map still has
         // that tail. The pages at and below the last used page are the
         // database; the rest can go back to the filesystem. A later write
@@ -2693,6 +2680,17 @@ fn push_record(out: &mut Vec<Record>, raw: &[u8]) {
     }
 }
 
+/// The unnamed database, created in a file that has none.
+fn unnamed_database(env: &Env) -> heed::Result<Database<'static, Bytes, Bytes>> {
+    let wtxn = env.write_txn()?;
+    env.create_databases_and_commit(wtxn, |opener, wtxn| {
+        opener
+            .create_database(wtxn, None)
+            .map(CommitOrAbort::<_, ()>::Commit)
+    })
+    .map(CommitOrAbort::unwrap_commit)
+}
+
 /// Cut `data.mdb` back to the last page in use.
 ///
 /// Pages at and below the last used page hold the database, free pages
@@ -2705,7 +2703,11 @@ fn push_record(out: &mut Vec<Record>, raw: &[u8]) {
 /// shrinking it then faults that process. A slot left by a process that
 /// has exited is not a reader: the table keeps it until a later check,
 /// and that process is not mapping the file.
-fn trim_to_used_pages(env: &Env, db: Database<Bytes, Bytes>, dir: &Path) -> anyhow::Result<()> {
+fn trim_to_used_pages(
+    env: &Env,
+    db: Database<'static, Bytes, Bytes>,
+    dir: &Path,
+) -> anyhow::Result<()> {
     if another_process_is_reading(dir) {
         return Ok(());
     }
@@ -3628,11 +3630,17 @@ mod tests {
                 .open(home.join("memory.lmdb"))
                 .expect("reader env")
         };
-        let rtxn = env.read_txn().expect("reader txn");
-        let db = env
-            .open_database::<Bytes, Bytes>(&rtxn, None)
+        let opening = env.read_txn().expect("reader txn");
+        let db: Database<'static, Bytes, Bytes> = env
+            .open_databases_and_commit(opening, |opener, rtxn| {
+                opener
+                    .open_database(rtxn, None)
+                    .map(CommitOrAbort::<_, ()>::Commit)
+            })
             .expect("reader db")
+            .unwrap_commit()
             .expect("unnamed db");
+        let rtxn = env.read_txn().expect("reader txn");
         let _ = db.stat(&rtxn).expect("reader stat");
         fs::write(home.join("reader-ready"), b"1").unwrap();
         let mut buf = [0u8; 1];
@@ -4909,8 +4917,8 @@ mod tests {
                 .open(&dir)
                 .unwrap()
         };
+        let db = unnamed_database(&env).unwrap();
         let mut wtxn = env.write_txn().unwrap();
-        let db: Database<Bytes, Bytes> = env.create_database(&mut wtxn, None).unwrap();
         let written = db.len(&wtxn).unwrap() as usize;
         for n in written..atoms {
             let (key, blob) = unstamped(n, workspaces);

@@ -11,15 +11,15 @@ use std::collections::BTreeMap;
 use std::path::Path;
 
 use heed::types::Bytes;
-use heed::{CompactionOption, Database, Env, EnvOpenOptions};
+use heed::{CommitOrAbort, CompactionOption, Database, Env, EnvOpenOptions};
 use packset_daemon::{store, Home, Service};
 use serde_json::{json, Map, Value};
 
 const WORKSPACE: &str = "w";
 
-/// The database at `home` as the writer opens it. heed keeps an
-/// environment open for the life of the process and hands it to a later
-/// open only when the options match.
+/// The database at `home` as the writer opens it. heed refuses a second
+/// open of one path in a process, so this environment is closed before a
+/// store opens `home`.
 fn env(home: &Path) -> Env {
     let dir = home.join("memory.lmdb");
     std::fs::create_dir_all(&dir).unwrap();
@@ -42,7 +42,7 @@ fn compact(home: &Path) -> usize {
     let was = source.info().last_txn_id;
     let copy = home.join("compacted.mdb");
     source
-        .copy_to_file(&copy, CompactionOption::Enabled)
+        .copy_to_path(&copy, CompactionOption::Enabled)
         .unwrap();
     source.prepare_for_closing().wait();
     std::fs::rename(&copy, home.join("memory.lmdb/data.mdb")).unwrap();
@@ -100,8 +100,17 @@ fn ids(atoms: &[Map<String, Value>]) -> Vec<&str> {
 /// and the JSON, one transaction each, nothing else touched.
 fn put_from_outside(env: &Env, record: &Value) {
     let id = record["id"].as_str().unwrap();
+    let rtxn = env.read_txn().unwrap();
+    let db: Database<Bytes, Bytes> = env
+        .open_databases_and_commit(rtxn, |opener, rtxn| {
+            opener
+                .open_database(rtxn, None)
+                .map(CommitOrAbort::<_, ()>::Commit)
+        })
+        .unwrap()
+        .unwrap_commit()
+        .unwrap();
     let mut wtxn = env.write_txn().unwrap();
-    let db: Database<Bytes, Bytes> = env.open_database(&wtxn, None).unwrap().unwrap();
     db.put(
         &mut wtxn,
         &store::atom_key(WORKSPACE, id),
@@ -159,6 +168,7 @@ fn a_pack_written_from_outside_after_compaction_lists_by_kind_on_the_next_open()
     );
     assert!(!rules.is_empty(), "the fixture wrote no rule from outside");
     rules.sort();
+    outside.prepare_for_closing().wait();
 
     let (counts, after) = by_kind(home.path());
     assert_eq!(
