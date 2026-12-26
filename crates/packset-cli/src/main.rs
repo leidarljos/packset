@@ -5,7 +5,7 @@
 //! is either that question or a thin read of `/v1`.
 //!
 //! ```console
-//! packset ensure [--owned] | start [--owned] | stop | status | port | url | which
+//! packset ensure [--owned] | start [--owned] | stop | health | status | port | url | which
 //! packset remember [--workspace WS] TEXT...
 //! packset prefer [--workspace WS] TEXT...
 //! packset search [--workspace WS] [--as-of TS] [--rerank] [--rank MODE] [--json] QUERY...
@@ -38,6 +38,8 @@ use packset_client::PacksetClient;
 
 /// How long `start` waits for the daemon to bind.
 const STARTUP: Duration = Duration::from_secs(5);
+/// How long `health` waits for its one `/health` answer.
+const HEALTH: Duration = Duration::from_secs(3);
 
 /// What `/health` says when the answer came from our own writer.
 const OURS: &[&str] = &["packsetd", "inside-memd"];
@@ -91,7 +93,10 @@ fn run() -> anyhow::Result<()> {
         _ => {}
     }
     let Some(takes) = spec(verb) else {
-        anyhow::bail!("unknown command: {verb}\n\n{}", usage());
+        let hint = instead_of(verb)
+            .map(|line| format!("\npackset: {line}"))
+            .unwrap_or_default();
+        anyhow::bail!("unknown command: {verb}{hint}\n\n{}", usage());
     };
     // Every verb's arguments go through one parser before anything runs, so
     // `packset forget --help` prints help rather than forgetting a workspace
@@ -120,6 +125,8 @@ fn run() -> anyhow::Result<()> {
                     eprintln!(
                         "packset: a writer is already listening on 127.0.0.1:{port}; --owned leaves it running"
                     );
+                } else {
+                    eprintln!("packset: already listening on 127.0.0.1:{port}");
                 }
                 None
             } else {
@@ -152,6 +159,7 @@ fn run() -> anyhow::Result<()> {
             Ok(())
         }
         "stop" => stop(port),
+        "health" => health(),
         "status" => status(
             port,
             args.switch("--all"),
@@ -223,6 +231,15 @@ const ONE_WORKSPACE: Spec = Spec {
     text: false,
 };
 
+/// What to run for a verb another tool or the HTTP API has.
+fn instead_of(verb: &str) -> Option<&'static str> {
+    match verb {
+        "doctor" => Some("ljos doctor checks the seat; packset status checks the writer"),
+        "consolidate" => Some("consolidate is POST /v1/consolidate on the writer"),
+        _ => None,
+    }
+}
+
 /// The arguments each verb takes, or `None` for a verb packset does not have.
 fn spec(verb: &str) -> Option<Spec> {
     Some(match verb {
@@ -230,7 +247,7 @@ fn spec(verb: &str) -> Option<Spec> {
             switches: &["--owned"],
             ..NOTHING
         },
-        "stop" | "port" | "url" | "which" | "migrate-home" => NOTHING,
+        "stop" | "health" | "port" | "url" | "which" | "migrate-home" => NOTHING,
         "status" => Spec {
             switches: &["--all", "--capnp", "--json"],
             ..ONE_WORKSPACE
@@ -493,6 +510,7 @@ fn usage() -> String {
          retract ID [--workspace WS] [--why ACCESSION]  withdraw one claim; the deed that showed it wrong, or none\n\
          start [--owned]        the writer alone. With --owned this process stays, and the writer exits when it does\n\
          stop                   stop the writer\n\
+         health                 one GET /health to the writer; no retry, and no writer started\n\
          status [--all | WORKSPACE] [--capnp] [--json]  \
          counts by kind, pin, index; --all over every workspace\n\
          port | url | which\n\
@@ -1284,6 +1302,23 @@ fn embed_switched_off(raw: &str) -> bool {
     )
 }
 
+/// Print the one `/health` answer of the writer this client dials.
+fn health() -> anyhow::Result<()> {
+    let client = client()?;
+    let body = client
+        .health_probe(HEALTH)
+        .map_err(|err| anyhow::anyhow!("writer is not answering at {}: {err}", client.base()))?;
+    let body = body.trim();
+    if body.is_empty() {
+        anyhow::bail!(
+            "writer is not answering at {}: /health was empty",
+            client.base()
+        );
+    }
+    println!("{body}");
+    Ok(())
+}
+
 fn status(
     port: u16,
     all: bool,
@@ -2021,6 +2056,7 @@ mod tests {
         "ensure",
         "start",
         "stop",
+        "health",
         "status",
         "port",
         "url",
@@ -2101,6 +2137,7 @@ mod tests {
             "grade",
             "fire",
             "stop",
+            "health",
             "start",
             "ensure",
         ] {
