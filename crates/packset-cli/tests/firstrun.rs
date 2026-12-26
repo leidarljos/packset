@@ -916,7 +916,32 @@ fn an_empty_read_says_what_is_missing_and_a_prefix_fires() {
     );
     let (ok, _, stderr) = output(packset(home.path(), port).args(["grade", "nope", "demo"]));
     assert!(!ok, "{stderr}");
+    assert!(stderr.contains("grade takes an atom id first"), "{stderr}");
+    assert!(!stderr.contains("no current atom nope"), "{stderr}");
+    let (ok, _, stderr) = output(packset(home.path(), port).args(["grade", "first"]));
+    assert!(!ok, "{stderr}");
+    assert!(stderr.contains("grade takes an atom id first"), "{stderr}");
+    assert!(!stderr.contains("no current atom first"), "{stderr}");
+    let (ok, _, stderr) = output(packset(home.path(), port).args(["grade", "notes"]));
+    assert!(!ok, "{stderr}");
+    assert!(stderr.contains("grade takes an atom id first"), "{stderr}");
+    assert!(!stderr.contains("no current atom notes"), "{stderr}");
+    let (ok, _, stderr) = output(packset(home.path(), port).args(["grade", "demo", "nope"]));
+    assert!(!ok, "{stderr}");
+    assert!(stderr.contains("grade takes an atom id first"), "{stderr}");
+    assert!(!stderr.contains("bad response"), "{stderr}");
+    assert!(!stderr.contains("400"), "{stderr}");
+    let id = "1bd8ee9e370dc5d1b6eb86aca804b15a";
+    let (ok, _, stderr) = output(packset(home.path(), port).args(["grade", "demo", id]));
+    assert!(!ok, "{stderr}");
+    assert!(
+        stderr.contains(&format!("try packset grade {id} demo")),
+        "{stderr}"
+    );
+    let (ok, _, stderr) = output(packset(home.path(), port).args(["grade", id, "demo"]));
+    assert!(!ok, "{stderr}");
     assert!(stderr.contains("no current atom nope"), "{stderr}");
+    assert!(!stderr.contains("grade takes an atom id first"), "{stderr}");
     assert!(!stderr.contains("bad response"), "{stderr}");
     assert!(!stderr.contains("400"), "{stderr}");
     let (ok, stdout, stderr) = output(packset(home.path(), port).args([
