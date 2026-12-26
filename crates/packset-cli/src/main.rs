@@ -93,7 +93,10 @@ fn run() -> anyhow::Result<()> {
         _ => {}
     }
     let Some(takes) = spec(verb) else {
-        anyhow::bail!("unknown command: {verb}\n\n{}", usage());
+        let hint = instead_of(verb)
+            .map(|line| format!("\npackset: {line}"))
+            .unwrap_or_default();
+        anyhow::bail!("unknown command: {verb}{hint}\n\n{}", usage());
     };
     // Every verb's arguments go through one parser before anything runs, so
     // `packset forget --help` prints help rather than forgetting a workspace
@@ -227,6 +230,15 @@ const ONE_WORKSPACE: Spec = Spec {
     most: Some(1),
     text: false,
 };
+
+/// What to run for a verb another tool or the HTTP API has.
+fn instead_of(verb: &str) -> Option<&'static str> {
+    match verb {
+        "doctor" => Some("ljos doctor checks the seat; packset status checks the writer"),
+        "consolidate" => Some("consolidate is POST /v1/consolidate on the writer"),
+        _ => None,
+    }
+}
 
 /// The arguments each verb takes, or `None` for a verb packset does not have.
 fn spec(verb: &str) -> Option<Spec> {

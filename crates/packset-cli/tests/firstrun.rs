@@ -1066,3 +1066,28 @@ fn health_sends_one_request_to_a_busy_or_rate_limited_writer() {
         );
     }
 }
+
+#[test]
+fn an_unknown_verb_that_lives_elsewhere_names_where() {
+    let home = tempfile::tempdir().unwrap();
+    let port = common::free_port();
+    for (verb, hint) in [
+        ("consolidate", "POST /v1/consolidate"),
+        (
+            "doctor",
+            "ljos doctor checks the seat; packset status checks the writer",
+        ),
+    ] {
+        let (ok, _, stderr) = output(packset(home.path(), port).arg(verb));
+        assert!(!ok, "{verb}: {stderr}");
+        assert!(
+            stderr.contains(&format!("unknown command: {verb}")),
+            "{stderr}"
+        );
+        assert!(stderr.contains(hint), "{verb}: {stderr}");
+    }
+    assert!(
+        !home.path().join("pack").join("token").exists(),
+        "an unknown verb started a writer"
+    );
+}
