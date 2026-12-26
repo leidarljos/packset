@@ -1,0 +1,1 @@
+`packset health` sends one `GET /health` to the writer the client dials and prints its answer. A refusal, a 429, a 503, or no answer in three seconds exits non-zero with `writer is not answering at URL` and the reason; it does not ask again or start a writer.

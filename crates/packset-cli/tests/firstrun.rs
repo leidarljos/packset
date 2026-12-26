@@ -960,3 +960,105 @@ fn status_keeps_the_up_line_off_the_json_object() {
     assert!(body.get("live_by_kind").is_some(), "{body}");
     assert!(body.get("embedder").is_some(), "{body}");
 }
+
+#[test]
+fn health_prints_the_writer_answer() {
+    let home = tempfile::tempdir().unwrap();
+    let (port, ok, stdout, stderr) = common::with_port(|port| {
+        let (ok, _, stderr) = output(packset(home.path(), port).arg("ensure"));
+        assert!(ok, "{stderr}");
+        let (ok, stdout, stderr) = output(packset(home.path(), port).arg("health"));
+        (port, ok, stdout, stderr)
+    });
+    let _ = output(packset(home.path(), port).arg("stop"));
+    assert!(ok, "{stderr}");
+    assert!(stdout.trim().starts_with("packsetd ok"), "{stdout}");
+}
+
+#[test]
+fn health_with_nothing_listening_says_so_at_once_and_starts_nothing() {
+    let home = tempfile::tempdir().unwrap();
+    let port = common::free_port();
+    let url = format!("http://127.0.0.1:{port}");
+    let started = Instant::now();
+    let (ok, stdout, stderr) = output(
+        packset(home.path(), port)
+            .env("PACKSET_URL", &url)
+            .env("PACKSET_TIMEOUT_MS", "30000")
+            .arg("health"),
+    );
+    let elapsed = started.elapsed();
+    assert!(!ok, "{stderr}");
+    assert!(stdout.trim().is_empty(), "{stdout}");
+    assert!(
+        stderr.contains(&format!("writer is not answering at {url}")),
+        "{stderr}"
+    );
+    assert!(elapsed < QUICK, "health waited out the budget: {elapsed:?}");
+    let pack = home.path().join("pack");
+    assert!(!pack.join("token").exists(), "health started a writer");
+    assert!(!pack.join("memory.lmdb").exists(), "health opened a store");
+}
+
+#[test]
+fn health_gives_up_on_a_writer_that_accepts_and_says_nothing() {
+    let home = tempfile::tempdir().unwrap();
+    let listener = common::bind();
+    let port = listener.local_addr().unwrap().port();
+    std::thread::spawn(move || {
+        if let Ok((stream, _)) = listener.accept() {
+            let _held = stream;
+            std::thread::sleep(Duration::from_secs(30));
+        }
+    });
+    let url = format!("http://127.0.0.1:{port}");
+    let started = Instant::now();
+    let (ok, _, stderr) = output(
+        packset(home.path(), port)
+            .env("PACKSET_URL", &url)
+            .env("PACKSET_TIMEOUT_MS", "30000")
+            .arg("health"),
+    );
+    let elapsed = started.elapsed();
+    assert!(!ok, "{stderr}");
+    assert!(
+        stderr.contains(&format!("writer is not answering at {url}")),
+        "{stderr}"
+    );
+    assert!(elapsed < QUICK, "health waited out the budget: {elapsed:?}");
+}
+
+#[test]
+fn health_sends_one_request_to_a_busy_or_rate_limited_writer() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Arc;
+    for code in [503, 429] {
+        let home = tempfile::tempdir().unwrap();
+        let seen = Arc::new(AtomicUsize::new(0));
+        let count = Arc::clone(&seen);
+        let port = serve(move |_path| {
+            count.fetch_add(1, Ordering::SeqCst);
+            (code, "busy")
+        });
+        let url = format!("http://127.0.0.1:{port}");
+        let started = Instant::now();
+        let (ok, stdout, stderr) = output(
+            packset(home.path(), port)
+                .env("PACKSET_URL", &url)
+                .env("PACKSET_TIMEOUT_MS", "30000")
+                .arg("health"),
+        );
+        let elapsed = started.elapsed();
+        assert!(!ok, "{code}: {stderr}");
+        assert!(stdout.trim().is_empty(), "{code}: {stdout}");
+        assert!(
+            stderr.contains(&format!("writer is not answering at {url}")),
+            "{code}: {stderr}"
+        );
+        assert_eq!(seen.load(Ordering::SeqCst), 1, "{code}: asked again");
+        assert!(
+            elapsed < Duration::from_secs(2),
+            "{code}: health waited: {elapsed:?}"
+        );
+    }
+}
