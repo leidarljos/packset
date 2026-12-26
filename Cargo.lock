@@ -4004,7 +4004,6 @@ dependencies = [
  "serde",
  "serde_json",
  "tempfile",
- "textwrap",
  "thiserror 2.0.24",
  "toml",
  "unicode-segmentation",
