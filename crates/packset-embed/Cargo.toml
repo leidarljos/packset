@@ -42,7 +42,7 @@ packset-core.workspace = true
 # separate: the writer must not carry a native inference runtime on a machine
 # that will never hold a model. fastembed's own defaults turn the pyke
 # download on; leaving them off is what makes the source link the default.
-fastembed = { version = "6", default-features = false, features = [
+fastembed = { version = "7", default-features = false, features = [
     "hf-hub-native-tls",
     "image-models",
 ] }
