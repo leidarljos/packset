@@ -235,12 +235,20 @@ pub(crate) fn is_cheap(method: &Method, target: &str) -> bool {
     }
 }
 
-/// Which queue a request waits on. Maintenance is compaction and the
-/// sweeps that rebuild a workspace; a write is anything else with a body.
+/// Which queue a request waits on. Maintenance is compaction, bulk
+/// embedding patches/backfill, and the sweeps that rebuild a workspace;
+/// a write is anything else with a body.
 fn classify(method: &Method, target: &str) -> Class {
     let path = target.split('?').next().unwrap_or(target);
     if matches!(method, Method::Post)
-        && matches!(path, "/v1/compact" | "/v1/consolidate" | "/v1/sweep")
+        && matches!(
+            path,
+            "/v1/compact"
+                | "/v1/consolidate"
+                | "/v1/sweep"
+                | "/v1/atoms/embeddings"
+                | "/v1/embed/backfill"
+        )
     {
         return Class::Maintenance;
     }
@@ -1841,6 +1849,14 @@ mod tests {
             Class::Maintenance
         );
         assert_eq!(classify(&Method::Post, "/v1/sweep"), Class::Maintenance);
+        assert_eq!(
+            classify(&Method::Post, "/v1/atoms/embeddings"),
+            Class::Maintenance
+        );
+        assert_eq!(
+            classify(&Method::Post, "/v1/embed/backfill"),
+            Class::Maintenance
+        );
         assert_eq!(classify(&Method::Post, "/v1/atoms"), Class::Write);
         assert_eq!(classify(&Method::Put, "/v1/memory"), Class::Write);
         assert_eq!(

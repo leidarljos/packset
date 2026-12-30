@@ -4,7 +4,7 @@
 //! here, so the rules can be tested without a socket.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, RwLock};
 
 use packset_core::clock;
@@ -14,7 +14,18 @@ use serde_json::{json, Map, Value};
 use crate::cards;
 use crate::home::Home;
 use crate::projection::{Change, Projection};
-use crate::store::{Record, Store};
+use crate::store::{EmbeddingPatch, EmbeddingPatchStats, Record, Store};
+
+/// Summary of one maintenance embedding backfill pass.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct BackfillReport {
+    pub workspaces_scanned: usize,
+    pub updated: usize,
+    pub skipped: usize,
+    pub remaining_possible: bool,
+    pub paused_pressure: bool,
+    pub encoder_available: bool,
+}
 
 /// The cap on one attached body.
 pub const ATTACH_CAP: usize = 200_000;
@@ -199,6 +210,25 @@ pub struct Service {
     fire_cap: AtomicUsize,
     /// What the search index has yet to see.
     projection: Arc<Projection>,
+    /// Whether any workspace may hold live atoms missing dense vectors.
+    /// Starts true so a daemon checks once during quiet time after startup,
+    /// turns true when pressure skips an encode or an update clears text's
+    /// vector, and clears after a full sweep finds zero missing vectors.
+    unembedded_pending: AtomicBool,
+    /// Set when admission pressure skipped an encode or paused a backfill pass,
+    /// so clearing pressure wakes the quiet-time backfill worker once instead
+    /// of waking it on every normal write.
+    backfill_pressure_paused: AtomicBool,
+    /// Set on shutdown so the quiet-time backfill worker exits cleanly.
+    backfill_stop: AtomicBool,
+    /// Wakes the quiet-time backfill worker when pressure clears or on stop.
+    backfill_wake: (Mutex<bool>, Condvar),
+}
+
+impl Drop for Service {
+    fn drop(&mut self) {
+        self.stop_backfill();
+    }
 }
 
 /// The stage clock of one write, written as a line to the file
@@ -833,6 +863,10 @@ impl Service {
             cued_recently: Mutex::new(HashMap::new()),
             fire_cap: AtomicUsize::new(fire_cap_from_env()),
             projection,
+            unembedded_pending: AtomicBool::new(true),
+            backfill_pressure_paused: AtomicBool::new(false),
+            backfill_stop: AtomicBool::new(false),
+            backfill_wake: (Mutex::new(false), Condvar::new()),
         })
     }
 
@@ -1173,6 +1207,188 @@ impl Service {
             }
         }
         self.projection.schedule();
+        if self.backfill_pressure_paused.swap(false, Ordering::AcqRel)
+            && self.unembedded_pending.load(Ordering::Acquire)
+        {
+            self.wake_backfill();
+        }
+    }
+
+    /// Whether any workspace may still contain live atoms missing embeddings.
+    #[must_use]
+    pub fn has_unembedded_pending(&self) -> bool {
+        self.unembedded_pending.load(Ordering::Acquire)
+    }
+
+    /// Signal the quiet-time backfill worker to check sooner.
+    pub fn wake_backfill(&self) {
+        let (lock, cv) = &self.backfill_wake;
+        if let Ok(mut pending) = lock.lock() {
+            *pending = true;
+            cv.notify_one();
+        }
+    }
+
+    /// Stop the quiet-time backfill worker cleanly.
+    pub fn stop_backfill(&self) {
+        self.backfill_stop.store(true, Ordering::Release);
+        self.wake_backfill();
+    }
+
+    /// Whether shutdown has asked the backfill worker to stop.
+    #[must_use]
+    pub fn backfill_stopped(&self) -> bool {
+        self.backfill_stop.load(Ordering::Acquire)
+    }
+
+    /// Wait up to `timeout` for a wake or stop notification.
+    pub fn wait_backfill_tick(&self, timeout: std::time::Duration) {
+        let (lock, cv) = &self.backfill_wake;
+        let Ok(mut pending) = lock.lock() else {
+            return;
+        };
+        if !*pending && !self.backfill_stop.load(Ordering::Acquire) {
+            let Ok((guard, _)) = cv.wait_timeout(pending, timeout) else {
+                return;
+            };
+            pending = guard;
+        }
+        *pending = false;
+    }
+
+    /// Bulk-update only embeddings for existing live atoms in `workspace`
+    /// in a single LMDB transaction without link rewrites or projection thrash.
+    ///
+    /// # Errors
+    ///
+    /// The store's.
+    pub fn patch_embeddings(
+        &self,
+        workspace: &str,
+        patches: &[EmbeddingPatch],
+        only_missing: bool,
+    ) -> anyhow::Result<EmbeddingPatchStats> {
+        let _write = self.writes.lock().unwrap_or_else(|e| e.into_inner());
+        self.store
+            .patch_embeddings(workspace, patches, only_missing)
+    }
+
+    /// Encode missing embeddings in small batches during quiet maintenance
+    /// windows and commit each batch in one LMDB transaction.
+    ///
+    /// Skips cleanly under admission pressure or when the encoder is off,
+    /// missing, or circuit-open; never invokes the encoder when all live
+    /// atoms already hold vectors (preserving idle reaping).
+    ///
+    /// # Errors
+    ///
+    /// The store's.
+    pub fn backfill_embeddings_once(
+        &self,
+        workspace: Option<&str>,
+        batch_size: usize,
+        max_atoms: Option<usize>,
+    ) -> anyhow::Result<BackfillReport> {
+        if crate::admit::under_pressure() || self.log_usage.heavy.load(Ordering::Relaxed) {
+            self.backfill_pressure_paused.store(true, Ordering::Release);
+            return Ok(BackfillReport {
+                paused_pressure: true,
+                encoder_available: true,
+                remaining_possible: true,
+                ..BackfillReport::default()
+            });
+        }
+        if !crate::embed::enabled()
+            || crate::embed::binary().is_none()
+            || crate::embed::circuit_open()
+        {
+            return Ok(BackfillReport {
+                encoder_available: false,
+                remaining_possible: true,
+                ..BackfillReport::default()
+            });
+        }
+        let target = workspace.filter(|w| !w.is_empty());
+        let workspaces: Vec<String> = match target {
+            Some(ws) => vec![ws.to_string()],
+            None => self
+                .store
+                .workspaces()?
+                .into_iter()
+                .filter(|(_, count)| *count > 0)
+                .map(|(name, _)| name)
+                .collect(),
+        };
+        let chunk = batch_size.clamp(1, 64);
+        let mut report = BackfillReport {
+            encoder_available: true,
+            ..BackfillReport::default()
+        };
+        let mut processed = 0usize;
+        for ws in workspaces {
+            report.workspaces_scanned += 1;
+            loop {
+                if self.backfill_stop.load(Ordering::Acquire) {
+                    report.remaining_possible = true;
+                    return Ok(report);
+                }
+                if crate::admit::under_pressure() || self.log_usage.heavy.load(Ordering::Relaxed) {
+                    self.backfill_pressure_paused.store(true, Ordering::Release);
+                    report.paused_pressure = true;
+                    report.remaining_possible = true;
+                    return Ok(report);
+                }
+                let take = match max_atoms {
+                    Some(cap) => {
+                        if processed >= cap {
+                            report.remaining_possible = true;
+                            return Ok(report);
+                        }
+                        chunk.min(cap - processed)
+                    }
+                    None => chunk,
+                };
+                let missing = self.store.missing_embeddings(&ws, take)?;
+                if missing.is_empty() {
+                    break;
+                }
+                let texts: Vec<String> = missing.iter().map(|(_, text)| text.clone()).collect();
+                let Some(vectors) = crate::embed::encode_documents(&texts) else {
+                    report.encoder_available = false;
+                    report.remaining_possible = true;
+                    return Ok(report);
+                };
+                if vectors.len() != missing.len() {
+                    report.encoder_available = false;
+                    report.remaining_possible = true;
+                    return Ok(report);
+                }
+                let patches: Vec<EmbeddingPatch> = missing
+                    .into_iter()
+                    .zip(vectors)
+                    .map(|((id, text), embedding)| EmbeddingPatch {
+                        id,
+                        embedding,
+                        expected_text: Some(text),
+                    })
+                    .collect();
+                let stats = self.patch_embeddings(&ws, &patches, true)?;
+                report.updated += stats.updated;
+                report.skipped += stats.skipped;
+                processed += patches.len();
+                if stats.updated == 0 || patches.len() < take {
+                    break;
+                }
+            }
+        }
+        if target.is_none()
+            && !report.remaining_possible
+            && !report.paused_pressure
+            && report.encoder_available
+        {
+            self.unembedded_pending.store(false, Ordering::Release);
+        }
+        Ok(report)
     }
 
     /// The admission gate reads this, so a full log is refused before the
@@ -2587,14 +2803,20 @@ impl Service {
 
     /// Fill the vector slot when this seat has an encoder; null otherwise.
     fn encode_into(&self, atom: &mut Record) {
-        // Embed backfill is maintenance. A small append under pressure is
-        // stored without a vector; search ranks it by words until a quiet
-        // write fills the vector.
-        if crate::admit::under_pressure() || self.log_usage.heavy.load(Ordering::Relaxed) {
+        let text = atom.get("text").and_then(Value::as_str).unwrap_or_default();
+        if text.trim().is_empty() {
             return;
         }
-        let text = atom.get("text").and_then(Value::as_str).unwrap_or_default();
+        // Embed backfill is maintenance. A small append under pressure is
+        // stored without a vector; search ranks it by words until a quiet
+        // sweep fills the vector.
+        if crate::admit::under_pressure() || self.log_usage.heavy.load(Ordering::Relaxed) {
+            self.unembedded_pending.store(true, Ordering::Release);
+            self.backfill_pressure_paused.store(true, Ordering::Release);
+            return;
+        }
         let Some(vector) = crate::embed::encode_document(text) else {
+            self.unembedded_pending.store(true, Ordering::Release);
             return;
         };
         atom.insert(
@@ -2663,6 +2885,7 @@ impl Service {
         // would score the new text with the old meaning.
         if text_changed && !fields.contains_key("embedding") {
             updated.insert("embedding".into(), Value::Null);
+            self.unembedded_pending.store(true, Ordering::Release);
         }
         updated.insert("id".into(), Value::String(id.to_string()));
         updated.insert("workspace".into(), Value::String(workspace.to_string()));
@@ -7945,5 +8168,96 @@ for line in sys.stdin:
             16 * 4 + 2,
             "expected 64 unique + 2 shared live atoms"
         );
+    }
+
+    #[test]
+    fn backfill_respects_pressure_encodes_missing_and_skips_when_clean() {
+        let _guard = crate::embed::EMBED
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        crate::embed::reset_for_test();
+        let dir = tempfile::tempdir().unwrap();
+        let calls = dir.path().join("calls.log");
+        let stub = dir.path().join("stub-batch-embed");
+        crate::test_support::write_executable(
+            &stub,
+            format!(
+                r#"#!/usr/bin/env python3
+import json, pathlib, sys
+log = pathlib.Path(r"{calls}")
+for line in sys.stdin:
+    line = line.strip()
+    if not line:
+        continue
+    req = json.loads(line)
+    with log.open("a") as fh:
+        fh.write(line + "\n")
+    if "texts" in req:
+        vs = [[float(len(t)), 1.0] for t in req["texts"]]
+        print(json.dumps({{"id": req.get("id", "b"), "vs": vs}}), flush=True)
+    else:
+        t = req.get("text", "")
+        print(json.dumps({{"id": req.get("id", "0"), "v": [float(len(t)), 1.0]}}), flush=True)
+"#,
+                calls = calls.display()
+            ),
+        );
+        let old_embed = std::env::var_os("PACKSET_EMBED");
+        let old_inside = std::env::var_os("INSIDE_EMBED");
+        // SAFETY: EMBED is held, so no other test mutates these variables.
+        unsafe {
+            std::env::set_var("PACKSET_EMBED", &stub);
+            std::env::remove_var("INSIDE_EMBED");
+        }
+        let (_home, svc) = service();
+
+        // Simulate admission pressure so encode_into skips vector generation.
+        svc.log_usage().heavy.store(true, Ordering::Relaxed);
+        let a = svc.add(atom("quartzite basalt feldspar granite")).unwrap();
+        let b = svc.add(atom("cumulus stratus cirrus nimbus")).unwrap();
+        let id_a = a["id"].as_str().unwrap().to_string();
+        let id_b = b["id"].as_str().unwrap().to_string();
+        assert!(svc.store().stored_vector("w", &id_a).is_none());
+        assert!(svc.store().stored_vector("w", &id_b).is_none());
+        assert!(svc.has_unembedded_pending());
+
+        // Under pressure, backfill pauses without invoking the encoder.
+        let paused = svc.backfill_embeddings_once(None, 16, None).unwrap();
+        assert!(paused.paused_pressure);
+        assert_eq!(paused.updated, 0);
+        assert!(!calls.exists(), "encoder must not run while under pressure");
+
+        // Clear pressure: backfill embeds both atoms and marks pack clean.
+        svc.log_usage().heavy.store(false, Ordering::Relaxed);
+        let ran = svc.backfill_embeddings_once(None, 16, None).unwrap();
+        assert!(!ran.paused_pressure);
+        assert!(ran.encoder_available);
+        assert_eq!(ran.updated, 2, "{ran:?}");
+        assert!(!svc.has_unembedded_pending());
+        assert!(svc.store().stored_vector("w", &id_a).is_some());
+        assert!(svc.store().stored_vector("w", &id_b).is_some());
+
+        // Subsequent pass on clean pack must not touch the encoder at all.
+        let calls_before = std::fs::read_to_string(&calls).unwrap_or_default();
+        let idle = svc.backfill_embeddings_once(None, 16, None).unwrap();
+        assert_eq!(idle.updated, 0);
+        let calls_after = std::fs::read_to_string(&calls).unwrap_or_default();
+        assert_eq!(
+            calls_before, calls_after,
+            "clean pass must not wake encoder"
+        );
+
+        unsafe {
+            match old_embed {
+                Some(value) => std::env::set_var("PACKSET_EMBED", value),
+                None => std::env::remove_var("PACKSET_EMBED"),
+            }
+            match old_inside {
+                Some(value) => std::env::set_var("INSIDE_EMBED", value),
+                None => std::env::remove_var("INSIDE_EMBED"),
+            }
+        }
+        crate::embed::reset_for_test();
+        drop(_guard);
     }
 }
