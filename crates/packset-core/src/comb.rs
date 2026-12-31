@@ -52,18 +52,22 @@ where
     if ballots.is_empty() {
         return Vec::new();
     }
-    let mut scores: HashMap<T, f64> = HashMap::new();
+    let mut scores: HashMap<T, rgsafemath_core::ReproAcc> = HashMap::new();
     let mut first_seen: Vec<T> = Vec::new();
     for ballot in ballots {
         for (id, norm) in normalize_dbsf(ballot) {
             if !scores.contains_key(&id) {
                 first_seen.push(id.clone());
             }
-            *scores.entry(id).or_insert(0.0) += norm;
+            scores.entry(id).or_default().add(norm);
         }
     }
+    let final_scores: HashMap<T, f64> = scores
+        .into_iter()
+        .map(|(id, acc)| (id, acc.finalize()))
+        .collect();
     let mut ranked = first_seen;
-    ranked.sort_by(|a, b| scores[b].total_cmp(&scores[a]));
+    ranked.sort_by(|a, b| final_scores[b].total_cmp(&final_scores[a]));
     ranked
 }
 
@@ -104,14 +108,14 @@ where
                 .unwrap_or(0.0)
         })
         .collect();
-    let total_w: f64 = raw_w.iter().sum();
+    let total_w = rgsafemath_core::repro_sum(&raw_w);
     let norm_w: Vec<f64> = if total_w > 0.0 {
         raw_w.into_iter().map(|w| w / total_w).collect()
     } else {
         vec![1.0 / ballots.len() as f64; ballots.len()]
     };
 
-    let mut scores: HashMap<T, f64> = HashMap::new();
+    let mut scores: HashMap<T, rgsafemath_core::ReproAcc> = HashMap::new();
     let mut first_seen: Vec<T> = Vec::new();
     for (ballot, w) in ballots.iter().zip(norm_w) {
         if w == 0.0 {
@@ -121,11 +125,15 @@ where
             if !scores.contains_key(&id) {
                 first_seen.push(id.clone());
             }
-            *scores.entry(id).or_insert(0.0) += w * norm;
+            scores.entry(id).or_default().add_prod(w, norm);
         }
     }
+    let final_scores: HashMap<T, f64> = scores
+        .into_iter()
+        .map(|(id, acc)| (id, acc.finalize()))
+        .collect();
     let mut ranked = first_seen;
-    ranked.sort_by(|a, b| scores[b].total_cmp(&scores[a]));
+    ranked.sort_by(|a, b| final_scores[b].total_cmp(&final_scores[a]));
     ranked
 }
 
@@ -145,16 +153,10 @@ where
         return Vec::new();
     }
     let n = items.len() as f64;
-    let mean = items.iter().map(|(_, s)| *s).sum::<f64>() / n;
-    let var = items
-        .iter()
-        .map(|(_, s)| {
-            let d = *s - mean;
-            d * d
-        })
-        .sum::<f64>()
-        / n;
-    let std = var.sqrt();
+    let raw_scores: Vec<f64> = items.iter().map(|(_, s)| *s).collect();
+    let stats = rgsafemath_core::welford_stats(&raw_scores);
+    let mean = stats.mean;
+    let std = (stats.m2 / n).sqrt();
     if std <= 1e-12 {
         return items.into_iter().map(|(id, _)| (id, 0.5)).collect();
     }
@@ -174,7 +176,7 @@ where
     if ballots.is_empty() {
         return Vec::new();
     }
-    let mut scores: HashMap<T, f64> = HashMap::new();
+    let mut scores: HashMap<T, rgsafemath_core::ReproAcc> = HashMap::new();
     let mut support: HashMap<T, usize> = HashMap::new();
     let mut first_seen: Vec<T> = Vec::new();
     for ballot in ballots {
@@ -182,17 +184,21 @@ where
             if !scores.contains_key(&id) {
                 first_seen.push(id.clone());
             }
-            *scores.entry(id.clone()).or_insert(0.0) += norm;
+            scores.entry(id.clone()).or_default().add(norm);
             *support.entry(id).or_insert(0) += 1;
         }
     }
+    let mut final_scores: HashMap<T, f64> = scores
+        .into_iter()
+        .map(|(id, acc)| (id, acc.finalize()))
+        .collect();
     if matches!(kind, Comb::Mnz) {
-        for (id, score) in scores.iter_mut() {
+        for (id, score) in final_scores.iter_mut() {
             *score *= *support.get(id).unwrap_or(&0) as f64;
         }
     }
     let mut ranked = first_seen;
-    ranked.sort_by(|a, b| scores[b].total_cmp(&scores[a]));
+    ranked.sort_by(|a, b| final_scores[b].total_cmp(&final_scores[a]));
     ranked
 }
 

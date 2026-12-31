@@ -331,7 +331,7 @@ impl Index {
     pub fn idf(&self, term: &str) -> f64 {
         let n = self.lengths.len() as f64;
         let df = self.terms.get(term).map_or(0, |e| e.postings.len()) as f64;
-        (1.0 + (n - df + 0.5) / (df + 0.5)).ln()
+        rgsafemath_core::ln1p_certified((n - df + 0.5) / (df + 0.5))
     }
 
     /// How likely the corpus was to say a term, over all its occurrences.
@@ -409,7 +409,7 @@ impl Index {
             let param = match scorer {
                 Scorer::Bm25 | Scorer::Bm25Plus => {
                     let df = entry.postings.len() as f64;
-                    (1.0 + (n - df + 0.5) / (df + 0.5)).ln()
+                    rgsafemath_core::ln1p_certified((n - df + 0.5) / (df + 0.5))
                 }
                 Scorer::Dirichlet => {
                     if total_len <= 0.0 || entry.occurrences == 0 {
@@ -466,7 +466,9 @@ impl Index {
                         };
                         let c = f64::from(tf);
                         let len = f64::from(doc_len);
-                        let score = weight * ((c * param).ln_1p() + (MU / (len + MU)).ln());
+                        let score = weight
+                            * (rgsafemath_core::ln1p_certified(c * param)
+                                + rgsafemath_core::ln_certified(MU / (len + MU)));
                         if score.is_finite() {
                             visit(ord as usize, score);
                         }
@@ -553,8 +555,9 @@ impl Index {
                             let local = ord as usize - base;
                             let c = f64::from(tf);
                             let len = f64::from(lengths[ord as usize]);
-                            acc[local] +=
-                                weight * ((c * inv_mu_bg).ln_1p() + (MU / (len + MU)).ln());
+                            acc[local] += weight
+                                * (rgsafemath_core::ln1p_certified(c * inv_mu_bg)
+                                    + rgsafemath_core::ln_certified(MU / (len + MU)));
                             mask[local >> 6] |= 1_u64 << (local & 63);
                             pos += 1;
                         }
@@ -626,7 +629,11 @@ impl Index {
                 Scorer::Bm25Plus => {
                     weight * param * ((c * (K1 + 1.0)) / (c1.mul_add(len, c0) + c) + DELTA)
                 }
-                Scorer::Dirichlet => weight * ((c * param).ln_1p() + (MU / (len + MU)).ln()),
+                Scorer::Dirichlet => {
+                    weight
+                        * (rgsafemath_core::ln1p_certified(c * param)
+                            + rgsafemath_core::ln_certified(MU / (len + MU)))
+                }
             }
         }
 
@@ -726,7 +733,7 @@ impl Index {
             let param = match scorer {
                 Scorer::Bm25 | Scorer::Bm25Plus => {
                     let df = entry.postings.len() as f64;
-                    (1.0 + (n - df + 0.5) / (df + 0.5)).ln()
+                    rgsafemath_core::ln1p_certified((n - df + 0.5) / (df + 0.5))
                 }
                 Scorer::Dirichlet => {
                     if total_len <= 0.0 || entry.occurrences == 0 {
@@ -851,15 +858,16 @@ impl Index {
                 // All cursors in 0..=p sit at pivot_doc: score it exactly.
                 // A posting past the length table is advanced and not scored.
                 let doc_len = doc_len_at(lengths, pivot_doc);
-                let mut rel = 0.0_f64;
+                let mut rel_acc = rgsafemath_core::ReproAcc::new();
                 for c in &mut cursors[..=p] {
                     if let Some(doc_len) = doc_len {
                         let tf = c.entry.postings[c.pos].1;
-                        rel += score_one(scorer, c.weight, c.param, tf, doc_len, c0, c1);
+                        rel_acc.add(score_one(scorer, c.weight, c.param, tf, doc_len, c0, c1));
                     }
                     c.pos += 1;
                     c.doc = c.entry.postings.get(c.pos).map_or(u32::MAX, |&(d, _)| d);
                 }
+                let rel = rel_acc.finalize();
                 if doc_len.is_some() && rel.is_finite() {
                     threshold = visit(pivot_doc as usize, rel);
                 }
@@ -916,7 +924,8 @@ impl Index {
                 if background <= 0.0 {
                     return 0.0;
                 }
-                (c / (MU * background)).ln_1p() + (MU / (len + MU)).ln()
+                rgsafemath_core::ln1p_certified(c / (MU * background))
+                    + rgsafemath_core::ln_certified(MU / (len + MU))
             }
         };
         weight * raw
@@ -941,7 +950,11 @@ impl Index {
                 *weights.entry(term.clone()).or_insert(0.0) += each;
             }
         }
-        let mass: f64 = feedback.iter().map(|(_, score)| score.max(0.0)).sum();
+        let mut mass_acc = rgsafemath_core::ReproAcc::new();
+        for &(_, score) in feedback {
+            mass_acc.add(score.max(0.0));
+        }
+        let mass = mass_acc.finalize();
         if mass <= 0.0 || terms == 0 || alpha >= 1.0 {
             let mut out: Vec<(String, f64)> = weights.into_iter().collect();
             out.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
@@ -974,7 +987,11 @@ impl Index {
             ranked.truncate(terms);
         }
         ranked.sort_by(by_weight);
-        let total: f64 = ranked.iter().map(|(_, value)| *value).sum();
+        let mut total_acc = rgsafemath_core::ReproAcc::new();
+        for &(_, value) in &ranked {
+            total_acc.add(value);
+        }
+        let total = total_acc.finalize();
         if total > 0.0 {
             for (term, value) in ranked {
                 *weights.entry(term.to_string()).or_insert(0.0) += (1.0 - alpha) * value / total;
@@ -1001,16 +1018,15 @@ impl Index {
         for term in document {
             *counts.entry(term.as_str()).or_insert(0) += 1;
         }
-        query
-            .iter()
-            .map(|term| {
-                let count = f64::from(counts.get(term.as_str()).copied().unwrap_or(0));
-                if count == 0.0 {
-                    return 0.0;
-                }
-                self.idf(term) * (count * (K1 + 1.0)) / (K1 * norm).mul_add(1.0, count)
-            })
-            .sum()
+        let mut score_acc = rgsafemath_core::ReproAcc::new();
+        for term in query {
+            let count = f64::from(counts.get(term.as_str()).copied().unwrap_or(0));
+            if count == 0.0 {
+                continue;
+            }
+            score_acc.add(self.idf(term) * (count * (K1 + 1.0)) / (K1 * norm).mul_add(1.0, count));
+        }
+        score_acc.finalize()
     }
 
     /// The same, against a query whose terms carry weights.
@@ -1028,9 +1044,7 @@ impl Index {
         query: &[(String, f64)],
         document: &[String],
     ) -> f64 {
-        self.foreign_parts(scorer, query, document)
-            .into_iter()
-            .sum()
+        rgsafemath_core::repro_sum(&self.foreign_parts(scorer, query, document))
     }
 
     /// One addend of [`Self::score_foreign_weighted_by`] per query term, in
@@ -1072,7 +1086,8 @@ impl Index {
                         if background <= 0.0 {
                             return 0.0;
                         }
-                        (count / (MU * background)).ln_1p() + (MU / (length + MU)).ln()
+                        rgsafemath_core::ln1p_certified(count / (MU * background))
+                            + rgsafemath_core::ln_certified(MU / (length + MU))
                     }
                 };
                 let share = weight * raw;

@@ -19,8 +19,7 @@ pub fn temporal_decay(source: &str, age_days: f64, half_life_days: Option<f64>) 
             1.0
         };
     }
-    let lambda = std::f64::consts::LN_2 / half;
-    (-lambda * age_days.max(0.0)).exp()
+    rgsafemath_core::exp2_certified(-age_days.max(0.0) / half)
 }
 
 /// FSRS-4.5 forgetting curve: the probability a claim reviewed `elapsed_days`
@@ -41,7 +40,7 @@ pub fn retrievability(elapsed_days: f64, stability_days: f64) -> f64 {
             1.0
         };
     }
-    (1.0 + 19.0 / 81.0 * elapsed_days.max(0.0) / stability).powf(-0.5)
+    rgsafemath_core::pow_certified(1.0 + 19.0 / 81.0 * elapsed_days.max(0.0) / stability, -0.5)
 }
 
 /// The least a retrievability weight scales a score by. A forgotten claim is
@@ -112,8 +111,8 @@ pub fn retrievability_fsrs6_with(
     } else {
         Fsrs6Params::default().w20
     };
-    let factor = 0.9_f64.powf(-1.0 / decay) - 1.0;
-    (1.0 + factor * elapsed_days.max(0.0) / stability).powf(-decay)
+    let factor = rgsafemath_core::pow_certified(0.9_f64, -1.0 / decay) - 1.0;
+    rgsafemath_core::pow_certified(1.0 + factor * elapsed_days.max(0.0) / stability, -decay)
 }
 
 /// FSRS-6 short-term (same-day) stability transition:
@@ -130,7 +129,8 @@ pub fn fsrs6_same_day_stability(stability_days: f64, grade: u8, params: Fsrs6Par
         1.0
     };
     let g = f64::from(grade.clamp(1, 4));
-    let inc = (params.w17 * (g - 3.0 + params.w18)).exp() * s.powf(-params.w19);
+    let inc = rgsafemath_core::exp_certified(params.w17 * (g - 3.0 + params.w18))
+        * rgsafemath_core::pow_certified(s, -params.w19);
     let inc = if grade >= 3 { inc.max(1.0) } else { inc };
     (s * inc).max(params.min_stability)
 }
@@ -157,8 +157,8 @@ pub fn fsrs6_next_stability(
     let next = match grade.clamp(1, 4) {
         1 => (s * 0.5 * (1.0 + (1.0 - r).max(0.0) * 0.25)).max(params.min_stability),
         2 => s * (1.0 + 0.4 * (1.0 - r).max(0.05)),
-        3 => s * (1.0 + 1.5 * ((1.0 - r).exp() - 1.0).max(0.1)),
-        _ => s * (1.0 + 2.2 * ((1.0 - r).exp() - 1.0).max(0.2)),
+        3 => s * (1.0 + 1.5 * rgsafemath_core::expm1_certified(1.0 - r).max(0.1)),
+        _ => s * (1.0 + 2.2 * rgsafemath_core::expm1_certified(1.0 - r).max(0.2)),
     };
     next.max(params.min_stability)
 }

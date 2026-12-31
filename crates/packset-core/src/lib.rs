@@ -8,6 +8,7 @@
 //! Default decay is FSRS. The host reads `PACKSET_FUSE`,
 //! `PACKSET_DIVERSIFY`, and `PACKSET_DECAY`. Clients do not
 //! choose this.
+#![cfg_attr(not(test), deny(clippy::disallowed_methods))]
 
 pub mod atom;
 pub mod bm25;
