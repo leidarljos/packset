@@ -19,7 +19,7 @@ pub fn temporal_decay(source: &str, age_days: f64, half_life_days: Option<f64>) 
             1.0
         };
     }
-    rgsafemath_core::exp2_certified(-age_days.max(0.0) / half)
+    rgsafemath_core::pow_certified(2.0, -age_days.max(0.0) / half)
 }
 
 /// FSRS-4.5 forgetting curve: the probability a claim reviewed `elapsed_days`

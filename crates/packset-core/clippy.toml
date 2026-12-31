@@ -3,7 +3,7 @@ cognitive-complexity-threshold = 25
 # Disallow host libm transcendental calls in packset-core production code; route through rgsafemath-core.
 disallowed-methods = [
     { path = "f64::exp", reason = "Use rgsafemath_core::exp_certified for bit-reproducible transcendental math" },
-    { path = "f64::exp2", reason = "Use rgsafemath_core::exp2_certified for bit-reproducible transcendental math" },
+    { path = "f64::exp2", reason = "Use rgsafemath_core::pow_certified(2.0, x) for bit-reproducible transcendental math" },
     { path = "f64::exp_m1", reason = "Use rgsafemath_core::expm1_certified for bit-reproducible transcendental math" },
     { path = "f64::ln", reason = "Use rgsafemath_core::ln_certified for bit-reproducible transcendental math" },
     { path = "f64::ln_1p", reason = "Use rgsafemath_core::ln1p_certified for bit-reproducible transcendental math" },
