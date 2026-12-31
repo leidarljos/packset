@@ -2941,7 +2941,7 @@ dependencies = [
 
 [[package]]
 name = "packset"
-version = "0.20.1"
+version = "0.21.0"
 dependencies = [
  "anyhow",
  "capnp",
@@ -2961,7 +2961,7 @@ dependencies = [
 
 [[package]]
 name = "packset-client"
-version = "0.20.1"
+version = "0.21.0"
 dependencies = [
  "capnp",
  "libc",
@@ -2974,10 +2974,11 @@ dependencies = [
 
 [[package]]
 name = "packset-core"
-version = "0.20.1"
+version = "0.21.0"
 dependencies = [
  "capnp",
  "criterion",
+ "rgsafemath-core",
  "rust-stemmers",
  "serde",
  "serde_json",
@@ -2987,7 +2988,7 @@ dependencies = [
 
 [[package]]
 name = "packset-daemon"
-version = "0.20.1"
+version = "0.21.0"
 dependencies = [
  "anyhow",
  "capnp",
@@ -3004,7 +3005,7 @@ dependencies = [
 
 [[package]]
 name = "packset-embed"
-version = "0.20.1"
+version = "0.21.0"
 dependencies = [
  "anyhow",
  "capnp",
@@ -3017,7 +3018,7 @@ dependencies = [
 
 [[package]]
 name = "packset-milli"
-version = "0.20.1"
+version = "0.21.0"
 dependencies = [
  "anyhow",
  "milli",
@@ -3565,6 +3566,12 @@ name = "rgb"
 version = "0.8.53"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "47b34b781b31e5d73e9fbc8689c70551fd1ade9a19e3e28cfec8580a79290cc4"
+
+[[package]]
+name = "rgsafemath-core"
+version = "0.25.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "43ec77f7911ad9d06700d6acd963b703a9636a9fc014779504ad89495042a2ef"
 
 [[package]]
 name = "ring"

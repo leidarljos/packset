@@ -1,1 +1,0 @@
-`packsetd` now fills missing atom embeddings automatically during idle maintenance sweeps, with `POST /v1/embed/backfill` for explicit passes and `POST /v1/atoms/embeddings` for bulk precomputed vector patches.

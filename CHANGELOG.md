@@ -4,6 +4,32 @@ Versions follow semver at 0.x: a minor bump is a feature, a patch is a fix.
 
 <!-- towncrier release notes start -->
 
+## 0.21.0 (2026-12-31)
+
+### Features
+
+- Callers that keep their own document frequencies and lengths can score
+  Okapi BM25 without an index.
+  `packset_core::bm25` exposes `idf`, `length_norm` and `saturation`.
+  One document length is normalised once and reused for every term.
+  The defaults are `k1 = 1.2` and `b = 0.75`.
+- `packsetd` now fills missing atom embeddings automatically during idle maintenance sweeps, with `POST /v1/embed/backfill` for explicit passes and `POST /v1/atoms/embeddings` for bulk precomputed vector patches.
+- `packset health` sends one `GET /health` to the writer the client dials and prints its answer. A refusal, a 429, a 503, or no answer in three seconds exits non-zero with `writer is not answering at URL` and the reason; it does not ask again or start a writer.
+- Packset now routes determinantal point process sampling and BM25 scoring through `rgsafemath-core` 0.25. Half-life decay and score fusion also use its certified kernels.
+
+### Fixes
+
+- A second `packset ensure` while this pack's writer is up says `already listening` on stderr before the URL lines, as `packset start` does.
+- `packset grade` of an id the writer does not hold adds the workspace it looked in and the argument order to the `no current atom` line. When the second argument has the shape the writer mints, the line names the swapped command to try.
+- `packset --version` and `packsetd --version` of a release name the
+  commit without a trailing `+`.
+- An unknown `packset consolidate` or `packset doctor` adds one line on what to run instead: `POST /v1/consolidate` on the writer, or `ljos doctor` for the seat.
+
+### Documentation
+
+- `llms-full.txt` is built from the published pages, so it holds what they say.
+
+
 ## 0.20.1 (2026-12-25)
 
 ### Fixes
