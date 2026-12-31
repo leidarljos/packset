@@ -2954,6 +2954,7 @@ dependencies = [
  "schemars",
  "serde",
  "serde_json",
+ "sha2",
  "tempfile",
  "tokio",
  "ureq 2.12.1",
@@ -2999,6 +3000,7 @@ dependencies = [
  "packset-core",
  "serde",
  "serde_json",
+ "sha2",
  "tempfile",
  "ureq 2.12.1",
 ]

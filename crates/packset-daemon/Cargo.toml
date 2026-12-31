@@ -36,6 +36,7 @@ heed = { version = "0.23", default-features = false }
 # serde_json carries preserve_order, so its map type is the one to keep a
 # proposal log in insertion order without a second sort.
 indexmap = "2"
+sha2 = "0.11"
 packset-core.workspace = true
 serde.workspace = true
 serde_json.workspace = true
