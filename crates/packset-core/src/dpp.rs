@@ -84,63 +84,32 @@ pub fn dpp_rerank(items: &[Ranked], k: usize) -> Vec<String> {
         }
     }
 
-    // Incremental Cholesky factor C (rows indexed by item, columns by step):
-    // marginal determinant gain of adding item i is d2[i] = L_ii - ||C_i||^2.
-    let mut d2: Vec<f64> = (0..n).map(|i| kernel[i * n + i]).collect();
-    let mut c_mat = vec![0.0_f64; n * keep];
-    let mut chosen = vec![false; n];
-    let mut selected: Vec<usize> = Vec::with_capacity(keep);
-    let mut singular = false;
-
-    for step in 0..keep {
-        if singular {
-            // Once det(L_S) == 0, every extension has determinant 0; preserve
-            // the original tie-break of picking the earliest remaining item.
-            if let Some(first) = (0..n).find(|&i| !chosen[i]) {
-                chosen[first] = true;
-                selected.push(first);
-            }
-            continue;
+    // Certified greedy MAP DPP via rank-1 Schur residual updates in
+    // rgsafemath-core (prevents catastrophic cancellation on near-duplicates).
+    let mut selected = match rgsafemath_core::dpp_greedy_map_certified(
+        &kernel,
+        n,
+        rgsafemath_core::StorageOrder::RowMajor,
+        keep,
+        1e-15,
+    ) {
+        Ok(res) => res.selected,
+        Err(_) => Vec::new(),
+    };
+    if selected.len() < keep {
+        let mut chosen = vec![false; n];
+        for &idx in &selected {
+            chosen[idx] = true;
         }
-
-        let mut best = usize::MAX;
-        let mut best_gain = f64::NEG_INFINITY;
-        for i in 0..n {
-            if chosen[i] {
-                continue;
+        // Once det(L_S) == 0, every extension has determinant 0; preserve
+        // the original tie-break of picking the earliest remaining item.
+        for (i, &was_chosen) in chosen.iter().enumerate() {
+            if !was_chosen {
+                selected.push(i);
+                if selected.len() == keep {
+                    break;
+                }
             }
-            let gain = if d2[i] > 1e-15 { d2[i] } else { 0.0 };
-            if gain > best_gain {
-                best_gain = gain;
-                best = i;
-            }
-        }
-        if best == usize::MAX {
-            break;
-        }
-        chosen[best] = true;
-        selected.push(best);
-
-        if !best_gain.is_finite() || best_gain <= 1e-15 {
-            singular = true;
-            continue;
-        }
-
-        let inv_d = 1.0 / best_gain.sqrt();
-        let best_row_c = best * keep;
-        let best_row_k = best * n;
-        for i in 0..n {
-            if chosen[i] {
-                continue;
-            }
-            let row_c = i * keep;
-            let mut dot = 0.0_f64;
-            for s in 0..step {
-                dot += c_mat[best_row_c + s] * c_mat[row_c + s];
-            }
-            let e_i = (kernel[best_row_k + i] - dot) * inv_d;
-            c_mat[row_c + step] = e_i;
-            d2[i] -= e_i * e_i;
         }
     }
 

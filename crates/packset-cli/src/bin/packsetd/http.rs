@@ -112,6 +112,116 @@ fn start_idle_release(service: Arc<Service>, busy: Arc<AtomicU64>, wait: Duratio
     }
 }
 
+#[cfg(not(test))]
+const DEFAULT_BACKFILL_QUIET_MS: u64 = 5_000;
+#[cfg(not(test))]
+const DEFAULT_BACKFILL_INTERVAL_MS: u64 = 30_000;
+const DEFAULT_BACKFILL_BATCH: usize = 16;
+#[cfg(not(test))]
+const DEFAULT_BACKFILL_PASS_LIMIT: usize = 256;
+
+#[cfg(not(test))]
+fn embed_backfill_enabled() -> bool {
+    if !crate::embed::enabled() {
+        return false;
+    }
+    match std::env::var("PACKSET_EMBED_BACKFILL") {
+        Ok(raw) => !matches!(
+            raw.trim().to_ascii_lowercase().as_str(),
+            "0" | "off" | "none" | "false"
+        ),
+        Err(_) => true,
+    }
+}
+
+#[cfg(not(test))]
+fn env_u64_default(name: &str, default: u64) -> u64 {
+    std::env::var(name)
+        .ok()
+        .and_then(|raw| raw.trim().parse::<u64>().ok())
+        .filter(|n| *n > 0)
+        .unwrap_or(default)
+}
+
+/// Quiet-time maintenance worker that backfills missing embeddings in small
+/// chunks once the server has been idle for `quiet_ms`, yielding immediately
+/// on incoming traffic, memory pressure, or encoder outages, and never
+/// waking the encoder when all live atoms already have vectors.
+#[cfg(not(test))]
+fn start_embed_backfill(service: Arc<Service>, busy: Arc<AtomicU64>) {
+    if !embed_backfill_enabled() {
+        return;
+    }
+    let quiet_ms = env_u64_default("PACKSET_EMBED_BACKFILL_QUIET_MS", DEFAULT_BACKFILL_QUIET_MS);
+    let interval = Duration::from_millis(
+        env_u64_default(
+            "PACKSET_EMBED_BACKFILL_INTERVAL_MS",
+            DEFAULT_BACKFILL_INTERVAL_MS,
+        )
+        .max(50),
+    );
+    let batch_size = positive_env("PACKSET_EMBED_BACKFILL_BATCH")
+        .unwrap_or(DEFAULT_BACKFILL_BATCH)
+        .clamp(1, 64);
+    let pass_limit = positive_env("PACKSET_EMBED_BACKFILL_PASS_LIMIT")
+        .unwrap_or(DEFAULT_BACKFILL_PASS_LIMIT)
+        .clamp(1, 4096);
+    let spawned = std::thread::Builder::new()
+        .name("packsetd-embed-backfill".to_string())
+        .spawn(move || {
+            let mut next_wait = Duration::from_millis(quiet_ms).min(interval);
+            loop {
+                if service.backfill_stopped() {
+                    return;
+                }
+                service.wait_backfill_tick(next_wait);
+                next_wait = interval;
+                if service.backfill_stopped() {
+                    return;
+                }
+                if !service.has_unembedded_pending() {
+                    continue;
+                }
+                let quiet = unix_millis().saturating_sub(busy.load(Ordering::Relaxed));
+                if quiet < quiet_ms {
+                    next_wait = Duration::from_millis(quiet_ms - quiet).min(interval);
+                    continue;
+                }
+                if crate::admit::under_pressure()
+                    || service.log_usage().heavy.load(Ordering::Relaxed)
+                    || !crate::embed::enabled()
+                    || crate::embed::binary().is_none()
+                    || crate::embed::circuit_open()
+                {
+                    continue;
+                }
+                match service.backfill_embeddings_once(None, batch_size, Some(pass_limit)) {
+                    Ok(report) => {
+                        if report.updated > 0 {
+                            eprintln!(
+                                "packsetd: backfill embedded {} atom(s) across {} workspace(s)",
+                                report.updated, report.workspaces_scanned
+                            );
+                        }
+                        if report.remaining_possible
+                            && report.updated > 0
+                            && !report.paused_pressure
+                            && report.encoder_available
+                        {
+                            next_wait = Duration::from_millis(250).min(interval);
+                        }
+                    }
+                    Err(err) => {
+                        eprintln!("packsetd: embed backfill: {err}");
+                    }
+                }
+            }
+        });
+    if let Err(err) = spawned {
+        eprintln!("packsetd: cannot start embed backfill: {err}");
+    }
+}
+
 /// How many requests this writer will answer at once.
 ///
 /// A fixed pool pulling from one queue makes a burst wait instead of a
@@ -262,6 +372,8 @@ pub fn serve(
     remember_listening_port(&port_path);
     let busy = Arc::new(AtomicU64::new(unix_millis()));
     start_idle_release(Arc::clone(&service), Arc::clone(&busy), idle_trim_after());
+    #[cfg(not(test))]
+    start_embed_backfill(Arc::clone(&service), Arc::clone(&busy));
     let gate = wire::Gate::new(workers, queue);
     gate.watch_log(service.log_usage());
     wire::serve_with(&listener, gate.clone(), move |request| {
@@ -890,6 +1002,57 @@ fn route(
                 .unwrap_or(&empty);
             answer(service.update(workspace, id, fields).map(stored))
         }
+        (Method::Post, "/v1/atoms/embeddings") => {
+            let workspace = match required(body, "workspace") {
+                Ok(ws) => ws,
+                Err(a) => return a,
+            };
+            let patches = match parse_embedding_patches(body) {
+                Ok(patches) => patches,
+                Err(msg) => return Answer::err(400, msg),
+            };
+            let only_missing = body
+                .get("only_missing")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            match service.patch_embeddings(&workspace, &patches, only_missing) {
+                Ok(stats) => Answer::ok(json!({
+                    "workspace": workspace,
+                    "updated": stats.updated,
+                    "skipped": stats.skipped,
+                    "missing": stats.missing,
+                })),
+                Err(err) => Answer::err(500, err),
+            }
+        }
+        (Method::Post, "/v1/embed/backfill") => {
+            let workspace = body
+                .get("workspace")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|w| !w.is_empty());
+            let batch_size = body
+                .get("batch_size")
+                .and_then(Value::as_u64)
+                .and_then(|n| usize::try_from(n).ok())
+                .unwrap_or(DEFAULT_BACKFILL_BATCH);
+            let limit = body
+                .get("limit")
+                .and_then(Value::as_u64)
+                .and_then(|n| usize::try_from(n).ok())
+                .filter(|n| *n > 0);
+            match service.backfill_embeddings_once(workspace, batch_size, limit) {
+                Ok(report) => Answer::ok(json!({
+                    "workspaces_scanned": report.workspaces_scanned,
+                    "updated": report.updated,
+                    "skipped": report.skipped,
+                    "remaining_possible": report.remaining_possible,
+                    "paused_pressure": report.paused_pressure,
+                    "encoder_available": report.encoder_available,
+                })),
+                Err(err) => Answer::err(500, err),
+            }
+        }
         (Method::Post, "/v1/atoms/delete") => {
             let (Some(workspace), Some(id)) = (
                 body.get("workspace").and_then(Value::as_str),
@@ -934,6 +1097,82 @@ fn route(
             }
         },
         _ => Answer::err(404, "not found"),
+    }
+}
+
+fn parse_embedding_vec(value: &Value) -> Result<Vec<f32>, String> {
+    let items = value
+        .as_array()
+        .ok_or_else(|| "embedding must be a non-empty array of finite numbers".to_string())?;
+    if items.is_empty() {
+        return Err("embedding must be a non-empty array of finite numbers".to_string());
+    }
+    let mut out = Vec::with_capacity(items.len());
+    for item in items {
+        let Some(f) = item.as_f64() else {
+            return Err("embedding must contain only finite numbers".to_string());
+        };
+        let v = f as f32;
+        if !f.is_finite() || !v.is_finite() {
+            return Err("embedding must contain only finite numbers".to_string());
+        }
+        out.push(v);
+    }
+    Ok(out)
+}
+
+fn parse_embedding_patches(
+    body: &Map<String, Value>,
+) -> Result<Vec<crate::store::EmbeddingPatch>, String> {
+    let Some(raw) = body.get("embeddings") else {
+        return Err("embeddings required".to_string());
+    };
+    match raw {
+        Value::Array(entries) => {
+            let mut patches = Vec::with_capacity(entries.len());
+            for entry in entries {
+                let obj = entry
+                    .as_object()
+                    .ok_or_else(|| "each embeddings entry must be an object".to_string())?;
+                let id = obj
+                    .get("id")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .ok_or_else(|| "each embeddings entry requires a non-empty id".to_string())?;
+                let vec_val = obj
+                    .get("embedding")
+                    .ok_or_else(|| format!("embeddings entry {id} missing embedding"))?;
+                let embedding = parse_embedding_vec(vec_val)?;
+                let expected_text = obj
+                    .get("expected_text")
+                    .and_then(Value::as_str)
+                    .map(str::to_string);
+                patches.push(crate::store::EmbeddingPatch {
+                    id: id.to_string(),
+                    embedding,
+                    expected_text,
+                });
+            }
+            Ok(patches)
+        }
+        Value::Object(map) => {
+            let mut patches = Vec::with_capacity(map.len());
+            for (id, vec_val) in map {
+                let id = id.trim();
+                if id.is_empty() {
+                    return Err("embeddings map keys must be non-empty ids".to_string());
+                }
+                let embedding = parse_embedding_vec(vec_val)?;
+                patches.push(crate::store::EmbeddingPatch {
+                    id: id.to_string(),
+                    embedding,
+                    expected_text: None,
+                });
+            }
+            Ok(patches)
+        }
+        _ => Err("embeddings must be an array or object map".to_string()),
     }
 }
 
@@ -2986,5 +3225,125 @@ for line in sys.stdin:
             json!({"workspace": "demo", "set": "", "instructions": ""})
         );
         assert_eq!(svc.pin("demo"), "");
+    }
+
+    #[test]
+    fn bulk_embeddings_endpoint_validates_and_patches_array_and_map_forms() {
+        struct RestoreInsideEmbed(Option<std::ffi::OsString>);
+        impl Drop for RestoreInsideEmbed {
+            fn drop(&mut self) {
+                unsafe {
+                    match self.0.take() {
+                        Some(v) => std::env::set_var("INSIDE_EMBED", v),
+                        None => std::env::remove_var("INSIDE_EMBED"),
+                    }
+                }
+            }
+        }
+        let _embed = crate::embed::EMBED
+            .lock()
+            .unwrap_or_else(|err| err.into_inner());
+        let _restore = RestoreInsideEmbed(std::env::var_os("INSIDE_EMBED"));
+        unsafe { std::env::set_var("INSIDE_EMBED", "off") };
+        let dir = tempfile::tempdir().unwrap();
+        let svc = Service::open(crate::home::Home::new(dir.path())).unwrap();
+        let panel = packset_core::Panel::default();
+        let post = |path: &str, body: Value| {
+            route(
+                &svc,
+                &panel,
+                &Method::Post,
+                path,
+                &HashMap::new(),
+                body.as_object().unwrap(),
+            )
+        };
+        let a = post(
+            "/v1/atoms",
+            json!({
+                "workspace": "bulk",
+                "kind": "lesson",
+                "text": "quartzite basalt feldspar",
+                "origin": "user-declared",
+                "source": {"basis": "person"}
+            }),
+        );
+        assert_eq!(a.code, 200, "{:?}", a.body);
+        let id_a = a.body["id"].as_str().unwrap().to_string();
+        let b = post(
+            "/v1/atoms",
+            json!({
+                "workspace": "bulk",
+                "kind": "lesson",
+                "text": "cumulus stratus cirrus",
+                "origin": "user-declared",
+                "source": {"basis": "person"}
+            }),
+        );
+        assert_eq!(b.code, 200, "{:?}", b.body);
+        let id_b = b.body["id"].as_str().unwrap().to_string();
+
+        // Validation errors return 400.
+        let bad_empty = post(
+            "/v1/atoms/embeddings",
+            json!({"workspace": "bulk", "embeddings": [{"id": id_a, "embedding": []}]}),
+        );
+        assert_eq!(bad_empty.code, 400, "{:?}", bad_empty.body);
+        let bad_type = post(
+            "/v1/atoms/embeddings",
+            json!({"workspace": "bulk", "embeddings": [{"id": id_a, "embedding": ["x"]}]}),
+        );
+        assert_eq!(bad_type.code, 400, "{:?}", bad_type.body);
+
+        // Array form updates id_a and reports missing id.
+        let arr = post(
+            "/v1/atoms/embeddings",
+            json!({
+                "workspace": "bulk",
+                "embeddings": [
+                    {"id": id_a, "embedding": [0.25, 0.75], "expected_text": "quartzite basalt feldspar"},
+                    {"id": "nonexistent-id", "embedding": [1.0, 0.0]}
+                ]
+            }),
+        );
+        assert_eq!(arr.code, 200, "{:?}", arr.body);
+        assert_eq!(arr.body["updated"], json!(1), "{:?}", arr.body);
+        assert_eq!(arr.body["missing"], json!(1), "{:?}", arr.body);
+        assert_eq!(
+            svc.store().stored_vector("bulk", &id_a).as_deref(),
+            Some(&[0.25, 0.75][..])
+        );
+
+        // Object map form with only_missing skips id_a and fills id_b.
+        let mut by_id = Map::new();
+        by_id.insert(id_a.clone(), json!([0.9, 0.1]));
+        by_id.insert(id_b.clone(), json!([0.5, 0.5]));
+        let map = post(
+            "/v1/atoms/embeddings",
+            json!({
+                "workspace": "bulk",
+                "only_missing": true,
+                "embeddings": Value::Object(by_id)
+            }),
+        );
+        assert_eq!(map.code, 200, "{:?}", map.body);
+        assert_eq!(map.body["updated"], json!(1), "{:?}", map.body);
+        assert_eq!(map.body["skipped"], json!(1), "{:?}", map.body);
+        assert_eq!(
+            svc.store().stored_vector("bulk", &id_a).as_deref(),
+            Some(&[0.25, 0.75][..])
+        );
+        assert_eq!(
+            svc.store().stored_vector("bulk", &id_b).as_deref(),
+            Some(&[0.5, 0.5][..])
+        );
+
+        // Manual backfill route responds cleanly with 200.
+        let bf = post(
+            "/v1/embed/backfill",
+            json!({"workspace": "bulk", "batch_size": 8}),
+        );
+        assert_eq!(bf.code, 200, "{:?}", bf.body);
+        assert_eq!(bf.body["updated"], json!(0), "{:?}", bf.body);
     }
 }

@@ -9,15 +9,14 @@ use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 
 use heed::types::Bytes;
-use heed::{Database, Env, EnvFlags, EnvOpenOptions};
+use heed::{CommitOrAbort, Database, Env, EnvFlags, EnvOpenOptions};
 use packset_core::bm25::Index;
 use packset_core::record::{self, AtomError};
 use serde_json::{Map, Value};
 
-/// The map writers before this one opened every pack with. A pack can
-/// still be opened with it beside the writer: the writer takes the
-/// environment this process opened first, and grows its map when a write
-/// needs room.
+/// The map writers before this one opened every pack with. Another
+/// process can still open a pack with it beside the writer, which grows
+/// its own map when a write needs room.
 pub const MAP_SIZE: usize = 1024 * 1024 * 1024;
 
 /// The map a pack with nothing on disk opens with: LMDB's own default,
@@ -213,6 +212,25 @@ fn searchable_bytes(set: &Searchable) -> usize {
 
 /// One atom record.
 pub type Record = Map<String, Value>;
+
+/// One embedding vector update for [`Store::patch_embeddings`].
+#[derive(Debug, Clone)]
+pub struct EmbeddingPatch {
+    pub id: String,
+    pub embedding: Vec<f32>,
+    /// When present, the patch applies only if the stored atom's `text`
+    /// still matches verbatim, preventing stale background encodings from
+    /// overwriting an embedding after a concurrent edit.
+    pub expected_text: Option<String>,
+}
+
+/// Counts reported by [`Store::patch_embeddings`].
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct EmbeddingPatchStats {
+    pub updated: usize,
+    pub skipped: usize,
+    pub missing: usize,
+}
 
 /// Records kept from one scan, and the floats lifted out of them.
 type Kept = (Vec<Arc<Record>>, HashMap<String, Arc<[f32]>>);
@@ -628,7 +646,7 @@ pub struct Store {
     /// Declared before `_lock`: fields drop in order, and the environment
     /// has to be closed before another opener can take the lock.
     env: Env,
-    db: Database<Bytes, Bytes>,
+    db: Database<'static, Bytes, Bytes>,
     /// Shared by every transaction, and held alone to grow the map. LMDB
     /// remaps on a resize, and asks that no transaction in the process be
     /// open across it: a reader would be left in the old mapping.
@@ -686,16 +704,6 @@ pub struct Store {
     tombstones_read: AtomicU64,
 }
 
-impl Drop for Store {
-    /// heed keeps every environment it opens in a table of its own and
-    /// closes one only after `prepare_for_closing`. Without it a dropped
-    /// store keeps three descriptors, its map and an LMDB thread key until
-    /// the process ends, and glibc has 1024 keys.
-    fn drop(&mut self) {
-        let _closing = self.env.clone().prepare_for_closing();
-    }
-}
-
 /// What `status` reports over one workspace: live, tombstoned and expired
 /// claims by kind, forgotten claims by reason, and the latest stamp.
 #[derive(Debug, Clone, Default)]
@@ -730,26 +738,24 @@ impl Store {
         // grows with the pages written. `NO_READ_AHEAD` asks the kernel not
         // to fault the rest of the file when a scan reads one page: a start
         // and a search then keep the pages they touch, not the pack.
-        let env = match unsafe {
+        let env = unsafe {
             EnvOpenOptions::new()
                 .map_size(map_for(&db_path))
                 .max_dbs(1)
                 .flags(EnvFlags::NO_READ_AHEAD)
                 .open(&db_path)
-        } {
-            Ok(env) => env,
+        }
+        .map_err(|err| match err {
             // A store closes its environment on drop, so this is another
-            // opener in this process that has not closed its own. heed hands
-            // that environment back with the map it was opened with, and a
-            // write that needs room grows it. That opener's transactions are
-            // outside the map gate, so it must hold none while this store
-            // writes.
-            Err(heed::Error::BadOpenOptions { env, .. }) => env,
-            Err(err) => return Err(err.into()),
-        };
-        let mut wtxn = env.write_txn()?;
-        let db: Database<Bytes, Bytes> = env.create_database(&mut wtxn, None)?;
-        wtxn.commit()?;
+            // opener in this process that still holds its own. heed 0.23
+            // refuses a second open of a path rather than share it.
+            heed::Error::EnvAlreadyOpened => anyhow::anyhow!(
+                "{} is already open in this process; close that environment before opening the store",
+                db_path.display()
+            ),
+            err => err.into(),
+        })?;
+        let db = unnamed_database(&env)?;
         // A store created while the file was extended to the map still has
         // that tail. The pages at and below the last used page are the
         // database; the rest can go back to the filesystem. A later write
@@ -1198,6 +1204,177 @@ impl Store {
         let generation = self.generation.fetch_add(1, Ordering::AcqRel) + 1;
         self.patch_live(&written, generation);
         Ok(written)
+    }
+
+    /// Up to `limit` live records in `workspace` that carry non-empty text
+    /// and no stored embedding vector, returned as `(id, text)` pairs.
+    ///
+    /// Uses the cached snapshot when fresh so quiet-time sweeps over a
+    /// clean workspace do not touch LMDB; falls back to a bounded prefix
+    /// scan without populating the workspace cache.
+    ///
+    /// # Errors
+    ///
+    /// Fails when the LMDB read transaction fails.
+    pub fn missing_embeddings(
+        &self,
+        workspace: &str,
+        limit: usize,
+    ) -> anyhow::Result<Vec<(String, String)>> {
+        if workspace.is_empty() || limit == 0 {
+            return Ok(Vec::new());
+        }
+        let now = packset_core::clock::utcnow();
+        let gen = self.generation();
+        if let Ok(cache) = self.live.read() {
+            if let Some(snap) = cache.get(workspace) {
+                if snap.generation == gen {
+                    let mut out = Vec::new();
+                    for atom in &snap.stored {
+                        let Some(id) = atom.get("id").and_then(Value::as_str) else {
+                            continue;
+                        };
+                        if snap.vectors.contains_key(id) {
+                            continue;
+                        }
+                        if !record::is_live(atom, &now) {
+                            continue;
+                        }
+                        let text = atom.get("text").and_then(Value::as_str).unwrap_or("");
+                        if text.trim().is_empty() {
+                            continue;
+                        }
+                        out.push((id.to_string(), text.to_string()));
+                        if out.len() >= limit {
+                            break;
+                        }
+                    }
+                    return Ok(out);
+                }
+            }
+        }
+        let _gate = self.gate();
+        let rtxn = self.env.read_txn()?;
+        let prefix = workspace_prefix(workspace);
+        let mut out = Vec::new();
+        for item in self.db.prefix_iter(&rtxn, &prefix)? {
+            let (_, raw) = item?;
+            let Some((record, vector)) = lean_record(raw) else {
+                continue;
+            };
+            if vector.is_some() || !record::is_live(&record, &now) {
+                continue;
+            }
+            let Some(id) = record.get("id").and_then(Value::as_str) else {
+                continue;
+            };
+            let text = record.get("text").and_then(Value::as_str).unwrap_or("");
+            if text.trim().is_empty() {
+                continue;
+            }
+            out.push((id.to_string(), text.to_string()));
+            if out.len() >= limit {
+                break;
+            }
+        }
+        Ok(out)
+    }
+
+    /// Update only the `embedding` field on existing live atoms in
+    /// `workspace` in one LMDB write transaction and fold the vectors into
+    /// any cached live snapshot.
+    ///
+    /// Tombstoned or expired records, already-embedded records when
+    /// `only_missing` is true, and records whose stored text diverged from
+    /// `expected_text` are counted as skipped rather than overwritten.
+    ///
+    /// # Errors
+    ///
+    /// Fails when the LMDB write transaction or JSON serialisation fails.
+    pub fn patch_embeddings(
+        &self,
+        workspace: &str,
+        patches: &[EmbeddingPatch],
+        only_missing: bool,
+    ) -> anyhow::Result<EmbeddingPatchStats> {
+        if workspace.is_empty() || patches.is_empty() {
+            return Ok(EmbeddingPatchStats::default());
+        }
+        let _writing = self.mark_writing();
+        let _publish = self.publish.write().unwrap_or_else(|e| e.into_inner());
+        let now = packset_core::clock::utcnow();
+        let (written, stats) = self.write(|wtxn| {
+            let mut written = Vec::new();
+            let mut stats = EmbeddingPatchStats::default();
+            for patch in patches {
+                if patch.id.is_empty()
+                    || patch.embedding.is_empty()
+                    || !patch.embedding.iter().all(|f| f.is_finite())
+                {
+                    stats.skipped += 1;
+                    continue;
+                }
+                let key = atom_key(workspace, &patch.id);
+                let Some(raw) = self.db.get(wtxn, &key)? else {
+                    stats.missing += 1;
+                    continue;
+                };
+                let Some(stored) =
+                    serde_json::from_slice::<Value>(raw)
+                        .ok()
+                        .and_then(|v| match v {
+                            Value::Object(map) => Some(map),
+                            _ => None,
+                        })
+                else {
+                    stats.missing += 1;
+                    continue;
+                };
+                if !record::is_live(&stored, &now) {
+                    stats.skipped += 1;
+                    continue;
+                }
+                if only_missing
+                    && stored
+                        .get("embedding")
+                        .and_then(Value::as_array)
+                        .is_some_and(|items| !items.is_empty())
+                {
+                    stats.skipped += 1;
+                    continue;
+                }
+                if let Some(expected) = patch.expected_text.as_deref() {
+                    let stored_text = stored.get("text").and_then(Value::as_str).unwrap_or("");
+                    if stored_text != expected {
+                        stats.skipped += 1;
+                        continue;
+                    }
+                }
+                let mut payload = stored.clone();
+                stamp_write(&mut payload, Some(&stored), &now);
+                payload.insert(
+                    "embedding".into(),
+                    Value::Array(
+                        patch
+                            .embedding
+                            .iter()
+                            .copied()
+                            .map(|f| Value::from(f64::from(f)))
+                            .collect(),
+                    ),
+                );
+                let blob = serde_json::to_vec(&payload)?;
+                self.db.put(wtxn, &key, &blob)?;
+                written.push(payload);
+                stats.updated += 1;
+            }
+            Ok((written, stats))
+        })?;
+        if !written.is_empty() {
+            let generation = self.generation.fetch_add(1, Ordering::AcqRel) + 1;
+            self.patch_live(&written, generation);
+        }
+        Ok(stats)
     }
 
     /// Current store generation.
@@ -2693,6 +2870,17 @@ fn push_record(out: &mut Vec<Record>, raw: &[u8]) {
     }
 }
 
+/// The unnamed database, created in a file that has none.
+fn unnamed_database(env: &Env) -> heed::Result<Database<'static, Bytes, Bytes>> {
+    let wtxn = env.write_txn()?;
+    env.create_databases_and_commit(wtxn, |opener, wtxn| {
+        opener
+            .create_database(wtxn, None)
+            .map(CommitOrAbort::<_, ()>::Commit)
+    })
+    .map(CommitOrAbort::unwrap_commit)
+}
+
 /// Cut `data.mdb` back to the last page in use.
 ///
 /// Pages at and below the last used page hold the database, free pages
@@ -2705,7 +2893,11 @@ fn push_record(out: &mut Vec<Record>, raw: &[u8]) {
 /// shrinking it then faults that process. A slot left by a process that
 /// has exited is not a reader: the table keeps it until a later check,
 /// and that process is not mapping the file.
-fn trim_to_used_pages(env: &Env, db: Database<Bytes, Bytes>, dir: &Path) -> anyhow::Result<()> {
+fn trim_to_used_pages(
+    env: &Env,
+    db: Database<'static, Bytes, Bytes>,
+    dir: &Path,
+) -> anyhow::Result<()> {
     if another_process_is_reading(dir) {
         return Ok(());
     }
@@ -3628,11 +3820,17 @@ mod tests {
                 .open(home.join("memory.lmdb"))
                 .expect("reader env")
         };
-        let rtxn = env.read_txn().expect("reader txn");
-        let db = env
-            .open_database::<Bytes, Bytes>(&rtxn, None)
+        let opening = env.read_txn().expect("reader txn");
+        let db: Database<'static, Bytes, Bytes> = env
+            .open_databases_and_commit(opening, |opener, rtxn| {
+                opener
+                    .open_database(rtxn, None)
+                    .map(CommitOrAbort::<_, ()>::Commit)
+            })
             .expect("reader db")
+            .unwrap_commit()
             .expect("unnamed db");
+        let rtxn = env.read_txn().expect("reader txn");
         let _ = db.stat(&rtxn).expect("reader stat");
         fs::write(home.join("reader-ready"), b"1").unwrap();
         let mut buf = [0u8; 1];
@@ -4909,8 +5107,8 @@ mod tests {
                 .open(&dir)
                 .unwrap()
         };
+        let db = unnamed_database(&env).unwrap();
         let mut wtxn = env.write_txn().unwrap();
-        let db: Database<Bytes, Bytes> = env.create_database(&mut wtxn, None).unwrap();
         let written = db.len(&wtxn).unwrap() as usize;
         for n in written..atoms {
             let (key, blob) = unstamped(n, workspaces);
@@ -5947,5 +6145,133 @@ mod snapshot_tests {
         }
         let _ = release_tx.send(());
         holder.join().unwrap();
+    }
+
+    #[test]
+    fn patch_embeddings_updates_live_cache_and_respects_guards() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(dir.path()).unwrap();
+        let mut a1 = Record::new();
+        a1.insert("workspace".into(), json!("w"));
+        a1.insert("id".into(), json!("a1"));
+        a1.insert("kind".into(), json!("fact"));
+        a1.insert("text".into(), json!("first claim"));
+        let mut a2 = Record::new();
+        a2.insert("workspace".into(), json!("w"));
+        a2.insert("id".into(), json!("a2"));
+        a2.insert("kind".into(), json!("fact"));
+        a2.insert("text".into(), json!("second claim"));
+        a2.insert("embedding".into(), json!([1.0, 0.0]));
+        let mut a3 = Record::new();
+        a3.insert("workspace".into(), json!("w"));
+        a3.insert("id".into(), json!("a3"));
+        a3.insert("kind".into(), json!("fact"));
+        a3.insert("text".into(), json!("tombstoned claim"));
+        a3.insert("tombstone".into(), json!(true));
+        store.upsert_many(&[a1, a2, a3]).unwrap();
+
+        // Cold LMDB scan finds only live unembedded a1.
+        assert_eq!(
+            store.missing_embeddings("w", 10).unwrap(),
+            vec![("a1".to_string(), "first claim".to_string())]
+        );
+
+        // Warm live snapshot cache, then verify fast path agrees.
+        let before = store.live_versioned("w").unwrap();
+        assert!(!before.vectors.contains_key("a1"));
+        assert!(before.vectors.contains_key("a2"));
+        assert_eq!(
+            store.missing_embeddings("w", 10).unwrap(),
+            vec![("a1".to_string(), "first claim".to_string())]
+        );
+
+        // expected_text mismatch skips a1 without writing.
+        let stale = store
+            .patch_embeddings(
+                "w",
+                &[EmbeddingPatch {
+                    id: "a1".into(),
+                    embedding: vec![0.25, 0.75],
+                    expected_text: Some("changed text".into()),
+                }],
+                true,
+            )
+            .unwrap();
+        assert_eq!(
+            stale,
+            EmbeddingPatchStats {
+                updated: 0,
+                skipped: 1,
+                missing: 0,
+            }
+        );
+
+        // Batch patch: a1 updated, a2 skipped (only_missing), a3 skipped (tombstone), a4 missing.
+        let stats = store
+            .patch_embeddings(
+                "w",
+                &[
+                    EmbeddingPatch {
+                        id: "a1".into(),
+                        embedding: vec![0.5, 0.5],
+                        expected_text: Some("first claim".into()),
+                    },
+                    EmbeddingPatch {
+                        id: "a2".into(),
+                        embedding: vec![0.0, 1.0],
+                        expected_text: None,
+                    },
+                    EmbeddingPatch {
+                        id: "a3".into(),
+                        embedding: vec![0.1, 0.2],
+                        expected_text: None,
+                    },
+                    EmbeddingPatch {
+                        id: "a4".into(),
+                        embedding: vec![0.1, 0.2],
+                        expected_text: None,
+                    },
+                ],
+                true,
+            )
+            .unwrap();
+        assert_eq!(
+            stats,
+            EmbeddingPatchStats {
+                updated: 1,
+                skipped: 2,
+                missing: 1,
+            }
+        );
+
+        // Cached snapshot reflects new vector immediately and missing list is now empty.
+        let after = store.live_versioned("w").unwrap();
+        assert_eq!(
+            after.vectors.get("a1").map(|v| v.as_ref()),
+            Some(&[0.5, 0.5][..])
+        );
+        assert_eq!(
+            after.vectors.get("a2").map(|v| v.as_ref()),
+            Some(&[1.0, 0.0][..])
+        );
+        assert!(store.missing_embeddings("w", 10).unwrap().is_empty());
+
+        // With only_missing = false, a2 can be explicitly overwritten.
+        let overwrite = store
+            .patch_embeddings(
+                "w",
+                &[EmbeddingPatch {
+                    id: "a2".into(),
+                    embedding: vec![0.0, 1.0],
+                    expected_text: None,
+                }],
+                false,
+            )
+            .unwrap();
+        assert_eq!(overwrite.updated, 1);
+        assert_eq!(
+            store.stored_vector("w", "a2").as_deref(),
+            Some(&[0.0, 1.0][..])
+        );
     }
 }

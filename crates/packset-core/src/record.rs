@@ -2026,13 +2026,14 @@ pub fn schedule_review(
                 clock::elapsed_days(last, now)
             };
             let retr = if stability > 0.0 {
-                0.9f64.powf(elapsed / stability)
+                rgsafemath_core::pow_certified(0.9_f64, elapsed / stability)
             } else {
                 0.0
             }
             .clamp(0.01, 0.99);
             difficulty = (difficulty - 0.15).clamp(1.0, 10.0);
-            stability *= 1.0 + (1.0 - difficulty / 10.0).exp() * (1.0 - retr);
+            stability *=
+                1.0 + rgsafemath_core::exp_certified(1.0 - difficulty / 10.0) * (1.0 - retr);
             span = (stability.max(1.0) * 86_400.0) as i64;
             review.insert("reps".into(), reps.into());
             review.insert("recalls".into(), recalls.saturating_add(1).into());

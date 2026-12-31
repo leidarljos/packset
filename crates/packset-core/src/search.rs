@@ -431,7 +431,7 @@ fn recency_ms(ts: Option<&str>, now_ms: Option<i64>) -> f64 {
     if days == 0.0 {
         return 1.0;
     }
-    0.5f64.powf(days / RECENCY_HALF_LIFE_DAYS)
+    rgsafemath_core::pow_certified(2.0, -days / RECENCY_HALF_LIFE_DAYS)
 }
 
 /// Half-life decay on a timestamp. A missing one counts as current.

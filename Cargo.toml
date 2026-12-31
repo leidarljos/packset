@@ -12,9 +12,9 @@ members = [
 [workspace.package]
 edition = "2021"
 license = "MIT"
-version = "0.20.1"
+version = "0.21.0"
 publish = true
-rust-version = "1.88"
+rust-version = "1.89"
 repository = "https://github.com/leidarljos/packset"
 homepage = "https://leidarljos.github.io/packset/"
 
@@ -29,6 +29,7 @@ serde = { version = "1", features = ["derive"] }
 # fields in the order that writer put them.
 serde_json = { version = "1", features = ["preserve_order"] }
 thiserror = "2"
+rgsafemath-core = "0.25"
 # Crates in this workspace. cog writes the version from [workspace.package],
 # which is the one line where the version is written by hand.
 # [[[cog
@@ -38,6 +39,6 @@ thiserror = "2"
 # from workspace_version import workspace_dependency_lines
 # cog.out(workspace_dependency_lines())
 # ]]]
-packset-client = { path = "crates/packset-client", version = "0.20.1" }
-packset-core = { path = "crates/packset-core", version = "0.20.1" }
+packset-client = { path = "crates/packset-client", version = "0.21.0" }
+packset-core = { path = "crates/packset-core", version = "0.21.0" }
 # [[[end]]]

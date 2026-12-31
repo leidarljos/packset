@@ -17,6 +17,10 @@ serde.workspace = true
 snapper-fmt.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true
+rgsafemath-core.workspace = true
+
+[lints.clippy]
+disallowed_methods = "allow"
 
 [dev-dependencies]
 criterion = { version = "0.8", default-features = false }

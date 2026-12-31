@@ -317,6 +317,7 @@ fn leave(service: Arc<Service>, once: &AtomicBool, reason: &str) -> ! {
             std::thread::park();
         }
     }
+    service.stop_backfill();
     if let Err(err) = service.store().sync() {
         eprintln!("packsetd: flush: {err}");
     }

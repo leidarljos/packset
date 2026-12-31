@@ -1062,6 +1062,13 @@ pub fn last_dense() -> Option<bool> {
     }
 }
 
+/// Whether the dense encoder circuit breaker is currently open after a
+/// recent outage. Returns `false` once the retry cooldown elapses.
+#[must_use]
+pub fn circuit_open() -> bool {
+    dense_circuit_open()
+}
+
 /// What packsetd says when the encoder does not answer. Empty stderr keeps
 /// the hint to run the binary by hand. A loader that wrote why (a missing
 /// symbol, a missing library) is quoted instead.
@@ -1777,6 +1784,25 @@ fn dense_child_alive() -> bool {
 #[must_use]
 pub fn encode_document(text: &str) -> Option<Vec<f32>> {
     encode(text, false)
+}
+
+/// Encode a batch of document texts in one pass, spreading across free pool
+/// slots while reserving a slot for waiting queries. Returns `None` when
+/// the encoder is disabled, unavailable, or fails on any chunk.
+#[must_use]
+pub fn encode_documents(texts: &[String]) -> Option<Vec<Vec<f32>>> {
+    if texts.is_empty() {
+        return Some(Vec::new());
+    }
+    if !enabled() || dense_circuit_open() {
+        return None;
+    }
+    #[cfg(test)]
+    if slot_gate::passing() || slot_gate::entered() {
+        return encode_now(texts, false);
+    }
+    binary()?;
+    encode_spread(texts, false)
 }
 
 /// The kept encoder for the per-token form, which is a third child.

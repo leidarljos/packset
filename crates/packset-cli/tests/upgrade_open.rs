@@ -13,7 +13,7 @@ use std::process::{Command, Output};
 use std::time::{Duration, Instant};
 
 use heed::types::Bytes;
-use heed::{Database, EnvOpenOptions};
+use heed::{CommitOrAbort, Database, EnvOpenOptions};
 
 /// `packset ensure`'s own startup budget, `STARTUP` in its main.
 const ENSURE_BUDGET: Duration = Duration::from_secs(5);
@@ -113,8 +113,16 @@ fn old_pack(home: &Path, count: usize, dims: usize) {
             .open(&dir)
             .unwrap()
     };
+    let wtxn = env.write_txn().unwrap();
+    let db: Database<Bytes, Bytes> = env
+        .create_databases_and_commit(wtxn, |opener, wtxn| {
+            opener
+                .create_database(wtxn, None)
+                .map(CommitOrAbort::<_, ()>::Commit)
+        })
+        .unwrap()
+        .unwrap_commit();
     let mut wtxn = env.write_txn().unwrap();
-    let db: Database<Bytes, Bytes> = env.create_database(&mut wtxn, None).unwrap();
     let vector = if dims == 0 {
         "null".to_string()
     } else {

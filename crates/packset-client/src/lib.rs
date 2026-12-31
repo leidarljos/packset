@@ -312,6 +312,25 @@ fn dispatch_with_accept(
     }
 }
 
+/// Send `req` once, inside `budget`. Every status, a 429 or a 503 too, is
+/// the answer, and so is a refused connection: nothing is asked again and
+/// no writer is started.
+fn probe(req: ureq::Request, budget: Duration) -> Result<ureq::Response, Attempt> {
+    let budget = budget.max(Duration::from_millis(1));
+    let deadline_ms = (std::time::SystemTime::now() + budget)
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|elapsed| elapsed.as_millis().to_string())
+        .unwrap_or_default();
+    let mut ask = req.clone().timeout(budget);
+    if !deadline_ms.is_empty() {
+        ask = ask.set("X-Packset-Deadline", &deadline_ms);
+    }
+    match ask.call() {
+        Err(err) if connect_refused(&err) => Err(Attempt::Plain(not_running(req.url()))),
+        other => other.map_err(|err| Attempt::Ureq(Box::new(err))),
+    }
+}
+
 /// Decode a Cap'n Proto or JSON HTTP response into a JSON value.
 fn decode_response_value(resp: ureq::Response) -> Result<serde_json::Value, Error> {
     if is_capnp_media(resp.header("Content-Type")) {
@@ -1089,6 +1108,23 @@ impl PacksetClient {
         )
         .map_err(|e| into_error(&url, e))?
         .into_string()?;
+        Ok(body)
+    }
+
+    /// One `/health` request inside `budget`. Unlike [`Self::health_once`],
+    /// a 429 or a 503 is the answer too: this sends one request and does not
+    /// start a writer. `packset health` uses it.
+    ///
+    /// # Errors
+    ///
+    /// The request's, including a writer that is not listening, one that
+    /// answers with an error status, and one that does not answer inside
+    /// `budget`.
+    pub fn health_probe(&self, budget: Duration) -> Result<String, Error> {
+        let url = format!("{}/health", self.base);
+        let body = probe(authorize(http_agent().get(&url)), budget)
+            .map_err(|e| into_error(&url, e))?
+            .into_string()?;
         Ok(body)
     }
 
