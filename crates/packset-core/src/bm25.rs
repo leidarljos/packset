@@ -1,6 +1,8 @@
 //! BM25, BM25+ and Dirichlet query likelihood over the pack, with postings.
 //! A document carrying no query term scores nothing, so the index answers
 //! from the postings rather than a scan.
+//! The idf and the saturation term are also free functions, for a caller
+//! that keeps its own frequencies and lengths.
 
 use std::collections::HashMap;
 
@@ -17,6 +19,163 @@ const DELTA: f64 = 1.0;
 /// Dirichlet prior for query likelihood, in pseudo-tokens. Zhai and Lafferty,
 /// doi:10.1145/984321.984322; the paper's value, not fitted here.
 const MU: f64 = 2000.0;
+
+/// Okapi parameters for [`saturation`].
+///
+/// [`Default`] is `k1 = 1.2` and `b = 0.75`, the pair [`Index`] scores with.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Params {
+    k1: f64,
+    b: f64,
+}
+
+impl Params {
+    /// Term-frequency saturation `k1` and length weight `b`.
+    ///
+    /// The values are not clamped.
+    #[must_use]
+    pub fn new(k1: f64, b: f64) -> Self {
+        Self { k1, b }
+    }
+
+    /// Term-frequency saturation.
+    #[must_use]
+    pub fn k1(self) -> f64 {
+        self.k1
+    }
+
+    /// How much length normalisation applies. 0 is none, 1 is full.
+    #[must_use]
+    pub fn b(self) -> f64 {
+        self.b
+    }
+
+    /// [`length_norm`] at this `b`, tied to this `k1`.
+    #[inline]
+    pub fn length_norm(self, dl: f64, avgdl: f64) -> LengthNorm {
+        LengthNorm {
+            k1: self.k1,
+            norm: length_factor(self.b, dl, avgdl),
+        }
+    }
+
+    /// [`saturation`] at this `k1` and `b`.
+    #[must_use]
+    #[inline]
+    pub fn saturation(self, tf: f64, dl: f64, avgdl: f64) -> f64 {
+        self.length_norm(dl, avgdl).saturation(tf)
+    }
+}
+
+impl Default for Params {
+    fn default() -> Self {
+        Self { k1: K1, b: B }
+    }
+}
+
+/// `ln(1 + (n - df + 0.5) / (df + 0.5))`.
+///
+/// The intended arguments are finite, with `0 <= df <= n`. `n` is how
+/// many documents the caller has. `df` is how many of them contain the
+/// term. `df == 0` stays on this formula, which is what [`Index::idf`]
+/// returns for a term it has not seen. A caller that wants that term to
+/// add nothing checks `df` first. Input outside that domain, including
+/// a `df` above `n`, is evaluated by the same formula and does not panic.
+///
+/// ```
+/// use packset_core::bm25::idf;
+///
+/// let rare = idf(3.0, 1.0);
+/// let common = idf(3.0, 3.0);
+/// assert!(rare > common);
+/// assert!(common > 0.0);
+/// assert_eq!(idf(2.0, 1.0).to_bits(), std::f64::consts::LN_2.to_bits());
+/// ```
+#[must_use]
+#[inline(always)]
+pub fn idf(n: f64, df: f64) -> f64 {
+    rgsafemath_core::ln1p_certified((n - df + 0.5) / (df + 0.5))
+}
+
+/// Length factor `1 - b + b * dl / avgdl` at the default `b`, tied to
+/// the default `k1`.
+///
+/// Hoist this once per field, then call [`LengthNorm::saturation`] for
+/// each term. `dl` is the length the caller charges. It need not be the
+/// token count of a bag.
+///
+/// The intended mean is finite and strictly positive. A mean that is not
+/// strictly positive yields the factor 1. Otherwise the factor is
+/// evaluated by the same formula, and the function does not panic.
+#[inline]
+pub fn length_norm(dl: f64, avgdl: f64) -> LengthNorm {
+    Params::default().length_norm(dl, avgdl)
+}
+
+/// `1 - b + b * dl / avgdl`, or 1 when `avgdl` is not strictly positive.
+#[inline]
+fn length_factor(b: f64, dl: f64, avgdl: f64) -> f64 {
+    if avgdl > 0.0 {
+        1.0 - b + b * dl / avgdl
+    } else {
+        1.0
+    }
+}
+
+/// Length factor from [`length_norm`], tied to the `k1` of that call.
+#[derive(Clone, Copy, Debug, PartialEq)]
+#[must_use]
+pub struct LengthNorm {
+    k1: f64,
+    norm: f64,
+}
+
+impl LengthNorm {
+    /// `tf * (k1 + 1) / (tf + k1 * norm)`.
+    ///
+    /// A zero `tf` with a finite positive denominator is 0. Input is
+    /// evaluated by the same formula, and the function does not panic.
+    #[must_use]
+    #[inline]
+    pub fn saturation(self, tf: f64) -> f64 {
+        term_quotient(self.k1 + 1.0, tf, self.k1 * self.norm)
+    }
+}
+
+/// Term-frequency saturation with `k1 = 1.2` and `b = 0.75`.
+///
+/// `tf * (k1 + 1) / (tf + k1 * (1 - b + b * dl / avgdl))`.
+/// [`length_norm`] hoists the factor when several terms share a length.
+/// [`Params::saturation`] takes another pair. See [`length_norm`] for a
+/// mean that is not strictly positive.
+///
+/// A plain BM25 index score can differ from `idf` times this term by a
+/// few ulps. The posting loops add the length with a multiply-add.
+/// Plain BM25 folds the weight in before dividing.
+///
+/// ```
+/// use packset_core::bm25::saturation;
+///
+/// let short = saturation(2.0, 4.0, 8.0);
+/// let long = saturation(2.0, 40.0, 8.0);
+/// assert!(short > long);
+/// assert_eq!(saturation(0.0, 4.0, 8.0), 0.0);
+/// ```
+#[must_use]
+#[inline]
+pub fn saturation(tf: f64, dl: f64, avgdl: f64) -> f64 {
+    length_norm(dl, avgdl).saturation(tf)
+}
+
+/// `(numer * tf) / (length_term + tf)`.
+///
+/// [`LengthNorm::saturation`] passes `k1 + 1` and `k1 * norm`.
+/// A BM25 posting passes `weight * idf * (k1 + 1)` and the multiply-add
+/// length term. A BM25+ posting passes `k1 + 1` and that length term.
+#[inline]
+fn term_quotient(numer: f64, tf: f64, length_term: f64) -> f64 {
+    (numer * tf) / (length_term + tf)
+}
 
 /// Which scoring family answers a query.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -325,13 +484,14 @@ impl Index {
         }
     }
 
-    /// Inverse document frequency; the `+ 1` keeps a term in every document
-    /// at zero rather than negative.
+    /// Inverse document frequency of `term` in this index.
+    ///
+    /// A missing term uses `df == 0` on [`idf`].
     #[must_use]
     pub fn idf(&self, term: &str) -> f64 {
         let n = self.lengths.len() as f64;
         let df = self.terms.get(term).map_or(0, |e| e.postings.len()) as f64;
-        rgsafemath_core::ln1p_certified((n - df + 0.5) / (df + 0.5))
+        idf(n, df)
     }
 
     /// How likely the corpus was to say a term, over all its occurrences.
@@ -345,6 +505,7 @@ impl Index {
     /// Precomputed per-query constants for length normalization: `K1 * norm(d) = c1 * len(d) + c0`.
     #[inline]
     fn k1_norm_coeffs(&self) -> (f64, f64) {
+        // Callers fuse with `c1.mul_add(dl, c0)`, not the textbook product.
         let avg = self.average_length();
         if avg > 0.0 {
             (K1 * (1.0 - B), K1 * B / avg)
@@ -409,7 +570,7 @@ impl Index {
             let param = match scorer {
                 Scorer::Bm25 | Scorer::Bm25Plus => {
                     let df = entry.postings.len() as f64;
-                    rgsafemath_core::ln1p_certified((n - df + 0.5) / (df + 0.5))
+                    idf(n, df)
                 }
                 Scorer::Dirichlet => {
                     if total_len <= 0.0 || entry.occurrences == 0 {
@@ -439,7 +600,7 @@ impl Index {
                         };
                         let c = f64::from(tf);
                         let len = f64::from(doc_len);
-                        let score = (scale * c) / (c1.mul_add(len, c0) + c);
+                        let score = term_quotient(scale, c, c1.mul_add(len, c0));
                         if score.is_finite() {
                             visit(ord as usize, score);
                         }
@@ -453,7 +614,8 @@ impl Index {
                         };
                         let c = f64::from(tf);
                         let len = f64::from(doc_len);
-                        let score = w_idf * ((c * (K1 + 1.0)) / (c1.mul_add(len, c0) + c) + DELTA);
+                        let score =
+                            w_idf * (term_quotient(K1 + 1.0, c, c1.mul_add(len, c0)) + DELTA);
                         if score.is_finite() {
                             visit(ord as usize, score);
                         }
@@ -515,7 +677,7 @@ impl Index {
                             let local = ord as usize - base;
                             let c = f64::from(tf);
                             let len = f64::from(lengths[ord as usize]);
-                            acc[local] += (scale * c) / (c1.mul_add(len, c0) + c);
+                            acc[local] += term_quotient(scale, c, c1.mul_add(len, c0));
                             mask[local >> 6] |= 1_u64 << (local & 63);
                             pos += 1;
                         }
@@ -536,7 +698,7 @@ impl Index {
                             let c = f64::from(tf);
                             let len = f64::from(lengths[ord as usize]);
                             acc[local] +=
-                                w_idf * ((c * (K1 + 1.0)) / (c1.mul_add(len, c0) + c) + DELTA);
+                                w_idf * (term_quotient(K1 + 1.0, c, c1.mul_add(len, c0)) + DELTA);
                             mask[local >> 6] |= 1_u64 << (local & 63);
                             pos += 1;
                         }
@@ -625,9 +787,9 @@ impl Index {
             let c = f64::from(tf);
             let len = f64::from(doc_len);
             match scorer {
-                Scorer::Bm25 => (weight * param * (K1 + 1.0) * c) / (c1.mul_add(len, c0) + c),
+                Scorer::Bm25 => term_quotient(weight * param * (K1 + 1.0), c, c1.mul_add(len, c0)),
                 Scorer::Bm25Plus => {
-                    weight * param * ((c * (K1 + 1.0)) / (c1.mul_add(len, c0) + c) + DELTA)
+                    weight * param * (term_quotient(K1 + 1.0, c, c1.mul_add(len, c0)) + DELTA)
                 }
                 Scorer::Dirichlet => {
                     weight
@@ -733,7 +895,7 @@ impl Index {
             let param = match scorer {
                 Scorer::Bm25 | Scorer::Bm25Plus => {
                     let df = entry.postings.len() as f64;
-                    rgsafemath_core::ln1p_certified((n - df + 0.5) / (df + 0.5))
+                    idf(n, df)
                 }
                 Scorer::Dirichlet => {
                     if total_len <= 0.0 || entry.occurrences == 0 {
@@ -915,9 +1077,10 @@ impl Index {
         let len = f64::from(self.lengths.get(ordinal).copied().unwrap_or(0));
         let (c0, c1) = self.k1_norm_coeffs();
         let raw = match scorer {
+            // `idf` multiplies before the division, a different association.
             Scorer::Bm25 => self.idf(term) * (c * (K1 + 1.0)) / (c1.mul_add(len, c0) + c),
             Scorer::Bm25Plus => {
-                self.idf(term) * ((c * (K1 + 1.0)) / (c1.mul_add(len, c0) + c) + DELTA)
+                self.idf(term) * (term_quotient(K1 + 1.0, c, c1.mul_add(len, c0)) + DELTA)
             }
             Scorer::Dirichlet => {
                 let background = self.background(term);
@@ -1010,6 +1173,7 @@ impl Index {
         }
         let average = self.average_length();
         let norm = if average > 0.0 {
+            // Mul_add length, a different association from the textbook product.
             B.mul_add(document.len() as f64 / average, 1.0 - B)
         } else {
             1.0
@@ -1062,6 +1226,7 @@ impl Index {
         let average = self.average_length();
         let length = document.len() as f64;
         let norm = if average > 0.0 {
+            // Same mul_add length as `score_foreign`.
             B.mul_add(length / average, 1.0 - B)
         } else {
             1.0
@@ -1550,5 +1715,228 @@ mod tests {
         let weights: Vec<f64> = expanded.iter().map(|(_, w)| *w).collect();
         assert!(weights.windows(2).all(|pair| pair[0] >= pair[1]));
         assert!(weights.iter().all(|w| w.is_finite() && *w > 0.0));
+    }
+}
+
+#[cfg(test)]
+mod free_term {
+    use super::*;
+
+    fn words(text: &str) -> Vec<String> {
+        text.split_whitespace().map(str::to_string).collect()
+    }
+
+    fn ulps(left: f64, right: f64) -> u64 {
+        if left.to_bits() == right.to_bits() {
+            return 0;
+        }
+        left.to_bits().abs_diff(right.to_bits())
+    }
+
+    /// The free idf matches the index bit for bit. A reconstructed score
+    /// uses the written length product, and the index uses a multiply-add,
+    /// so the two agree within a few ulps.
+    #[test]
+    fn a_free_saturation_agrees_with_the_index() {
+        let docs = [
+            words("lease token holder"),
+            words("lease lease token"),
+            words("holder reclaim fence graph deed"),
+            words("quiet node"),
+            words("lease"),
+        ];
+        let index = Index::build(docs.iter().map(Vec::as_slice));
+        let n = index.len() as f64;
+        let avg = index.average_length();
+        for term in ["lease", "token", "holder", "absent"] {
+            let df = docs
+                .iter()
+                .filter(|doc| doc.iter().any(|word| word == term))
+                .count() as f64;
+            assert_eq!(index.idf(term).to_bits(), idf(n, df).to_bits(), "{term}");
+        }
+
+        let query = vec![("lease".to_string(), 1.0), ("token".to_string(), 0.5)];
+        let scored = index.score_weighted_by(Scorer::Bm25Plus, &query);
+        for (ord, score) in scored {
+            let mut expect = 0.0;
+            for (term, weight) in &query {
+                let tf = docs[ord].iter().filter(|word| *word == term).count() as f64;
+                if tf == 0.0 {
+                    continue;
+                }
+                let df = docs
+                    .iter()
+                    .filter(|doc| doc.iter().any(|word| word == term))
+                    .count() as f64;
+                let term_score = saturation(tf, docs[ord].len() as f64, avg);
+                expect += weight * idf(n, df) * (term_score + DELTA);
+            }
+            assert!(
+                ulps(score, expect) <= 8,
+                "ord {ord}: {score} vs {expect} ({} ulps)",
+                ulps(score, expect)
+            );
+        }
+
+        let plain = index.score_weighted_by(Scorer::Bm25, &query);
+        for (ord, score) in plain {
+            let mut expect = 0.0;
+            for (term, weight) in &query {
+                let tf = docs[ord].iter().filter(|word| *word == term).count() as f64;
+                if tf == 0.0 {
+                    continue;
+                }
+                let df = docs
+                    .iter()
+                    .filter(|doc| doc.iter().any(|word| word == term))
+                    .count() as f64;
+                expect += weight * idf(n, df) * saturation(tf, docs[ord].len() as f64, avg);
+            }
+            assert!(
+                ulps(score, expect) <= 4,
+                "ord {ord}: {score} vs {expect} ({} ulps)",
+                ulps(score, expect)
+            );
+        }
+    }
+
+    #[test]
+    fn known_idf_and_saturation_values() {
+        assert_eq!(Params::default().k1(), 1.2);
+        assert_eq!(Params::default().b(), 0.75);
+        assert_eq!(idf(10.0, 0.0).to_bits(), 22.0_f64.ln().to_bits());
+        assert!(idf(3.0, 3.0) > 0.0);
+        assert!(idf(10.0, 40.0).is_finite() && idf(10.0, 40.0) < 0.0);
+        assert_eq!(saturation(2.0, 4.0, 4.0).to_bits(), 1.375_f64.to_bits());
+        assert_eq!(saturation(0.0, 10.0, 8.0), 0.0);
+        assert_eq!(
+            saturation(2.0, 5.0, 0.0).to_bits(),
+            saturation(2.0, 9.0, 9.0).to_bits()
+        );
+        let custom = Params::new(2.0, 0.0);
+        let custom_term = custom.saturation(2.0, 10.0, 8.0);
+        assert_eq!(custom_term.to_bits(), 1.5_f64.to_bits());
+        assert_ne!(custom_term.to_bits(), saturation(2.0, 10.0, 8.0).to_bits());
+        assert_eq!(
+            saturation(2.0, 9.0, 5.0).to_bits(),
+            Params::default().saturation(2.0, 9.0, 5.0).to_bits()
+        );
+        assert_eq!(
+            length_norm(9.0, 5.0).saturation(2.0).to_bits(),
+            saturation(2.0, 9.0, 5.0).to_bits()
+        );
+    }
+
+    #[test]
+    fn a_hoisted_offset_matches_the_full_term() {
+        let params = Params::new(1.6, 0.4);
+        let fields = [
+            (0.0, 1.0),
+            (2.0, 4.0),
+            (3.5, 8.0),
+            (40.0, 12.25),
+            (1.0, 0.0),
+        ];
+        for (dl, avg) in fields {
+            for tf in [0.0, 0.5, 1.0, 2.0, 7.0] {
+                let k1 = Params::default().k1();
+                let b = Params::default().b();
+                let norm = if avg > 0.0 {
+                    1.0 - b + b * dl / avg
+                } else {
+                    1.0
+                };
+                let written = tf * (k1 + 1.0) / (tf + k1 * norm);
+                assert_eq!(
+                    saturation(tf, dl, avg).to_bits(),
+                    written.to_bits(),
+                    "written {tf} {dl} {avg}"
+                );
+                assert_eq!(
+                    length_norm(dl, avg).saturation(tf).to_bits(),
+                    written.to_bits(),
+                    "hoisted {tf} {dl} {avg}"
+                );
+                let custom_norm = if avg > 0.0 {
+                    1.0 - params.b() + params.b() * dl / avg
+                } else {
+                    1.0
+                };
+                let custom_written = tf * (params.k1() + 1.0) / (tf + params.k1() * custom_norm);
+                assert_eq!(
+                    params.saturation(tf, dl, avg).to_bits(),
+                    custom_written.to_bits(),
+                    "custom {tf} {dl} {avg}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn edges_do_not_panic() {
+        assert!(idf(f64::NAN, 1.0).is_nan());
+        assert!(idf(1.0, f64::NAN).is_nan());
+        assert!(idf(1.0, f64::INFINITY).is_nan());
+        assert!(idf(0.0, 0.0).is_finite());
+        let k1 = Params::default().k1();
+        let b = Params::default().b();
+        for mean in [0.0, -3.0, f64::NAN, f64::NEG_INFINITY] {
+            assert_eq!(
+                saturation(3.0, 4.0, mean).to_bits(),
+                saturation(3.0, 9.0, 9.0).to_bits(),
+                "{mean}"
+            );
+        }
+        let inf_norm = 1.0 - b + b * 4.0 / f64::INFINITY;
+        let inf_expect = 3.0 * (k1 + 1.0) / (3.0 + k1 * inf_norm);
+        assert_eq!(
+            saturation(3.0, 4.0, f64::INFINITY).to_bits(),
+            inf_expect.to_bits()
+        );
+        assert!(saturation(1.0, f64::NAN, 4.0).is_nan());
+        assert_eq!(saturation(0.0, 4.0, 8.0), 0.0);
+        assert!(Params::new(0.0, 0.0).saturation(0.0, 4.0, 8.0).is_nan());
+        assert!(saturation(f64::INFINITY, 4.0, 8.0).is_nan());
+        assert!(saturation(f64::NAN, 4.0, 8.0).is_nan());
+        assert!(Params::new(f64::NAN, 0.75)
+            .saturation(1.0, 1.0, 1.0)
+            .is_nan());
+        let empty = Index::build(std::iter::empty());
+        assert_eq!(empty.idf("x").to_bits(), idf(0.0, 0.0).to_bits());
+    }
+
+    /// A card outside the index uses the same idf. Its length term is a
+    /// different association, so the scores agree within a few ulps.
+    #[test]
+    fn a_foreign_score_agrees_with_the_free_term() {
+        let docs = [
+            words("the parser reads a header"),
+            words("the parser reads a manifest"),
+            words("the overlay writes a record"),
+        ];
+        let index = Index::build(docs.iter().map(Vec::as_slice));
+        let query = vec![("parser".to_string(), 1.0), ("header".to_string(), 2.0)];
+        let card = words("the parser reads a header");
+        let got = index.score_foreign_weighted_by(Scorer::Bm25, &query, &card);
+        let n = index.len() as f64;
+        let avg = index.average_length();
+        let mut expect = 0.0;
+        for (term, weight) in &query {
+            let tf = card.iter().filter(|word| *word == term).count() as f64;
+            if tf == 0.0 {
+                continue;
+            }
+            let df = docs
+                .iter()
+                .filter(|doc| doc.iter().any(|word| word == term))
+                .count() as f64;
+            expect += weight * idf(n, df) * saturation(tf, card.len() as f64, avg);
+        }
+        assert!(
+            ulps(got, expect) <= 8,
+            "{got} vs {expect} ({} ulps)",
+            ulps(got, expect)
+        );
     }
 }
