@@ -97,8 +97,8 @@ Follow the citations
 ====================
 
 A claim cites a deed when its ``entities`` name the accession: ``deed-...`` or
-``sha256:...``. The two stores are joined by that id and nothing else, so an
-accession that stands only in the text is not a citation. The HTTP API takes
+``sha256:...``. The two stores are joined solely by that id, so an
+accession appearing only in the text is not a citation. The HTTP API takes
 the field, and its token is the file ``token`` in the pack home:
 
 .. code:: console
@@ -178,7 +178,7 @@ With three more claims in the pack:
    0.012        6f0ac7c9f12e904489d601252d6c0acc  Sphinx warns on each grid table the Org exporter wraps.
 
 ``islands`` prints the size and the first claim of each cluster. The first
-column of ``island`` is activation relative to the strongest; ``seed`` marks a
+column of ``island`` is activation relative to the strongest; ``seed`` tags a
 claim search found itself, the rest were reached along links. When the cue
 activates nothing, the command prints one line that says so and why.
 
@@ -290,8 +290,8 @@ directory is the Hugging Face fetch for a model the runtime knows.
 ``HF_HUB_OFFLINE=1`` refuses that fetch. ``e5-large-v2`` has no fetch; it is
 files only, under ``user/e5-large-v2/``.
 
-Rank by the words, not the age
-==============================
+Rank by lexical and dense relevance
+===================================
 
 The default search adds a fourteen-day half-life on the lexical ballots
 and scales the fuse by retrievability. A lesson from January that shares
@@ -344,8 +344,8 @@ Export for a handover, import from one
    7 atoms to bag/data/atoms/seat.jsonl
    deed-file-fuse-table
 
-The count is on stderr. Stdout is the cited accessions, one a line, and
-nothing else, so the same command feeds the deed store:
+The count is on stderr. Stdout prints only the cited accessions, one per line,
+so the same command feeds the deed store:
 
 .. code:: console
 

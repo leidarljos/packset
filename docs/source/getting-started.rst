@@ -46,14 +46,14 @@ shell exports. On a new home it names that directory; the path it prints is
 absolute, and the sample shortens the home directory to ``~``. Do not capture
 the output with ``$(...)``.
 
-If something else holds port 8761, the error names that process. Set a free
+If another process binds port 8761, the error names that process. Set a free
 port and start again: ``PACKSET_PORT=8762 packset ensure``.
 
 ``packset status`` writes its first line on stderr and a JSON object on stdout,
 so a pipe reads the object. A writer whose version or commit is not this
 client's names ``packset stop && packset ensure``.
 
-One process owns the store. A second ``packsetd`` on the same file refuses
+One process locks the store. A second ``packsetd`` on the same file refuses
 to start and names the process with the lock.
 
 2. Remember two claims
@@ -141,8 +141,8 @@ retrievability falls.
    The lexical default is BM25+. It scored 0.635 hit@1 against 0.615 for BM25.
    CombMNZ over RRF for fusing two ballots.
 
-That count is on stderr. Stdout is the cited accessions, one a line, and
-nothing else, so a pipe stays a list a deed store can read. These two claims
+That count is on stderr. Stdout prints only the cited accessions, one per line,
+so a pipe stays a list a deed store can read. These two claims
 cite none. The file is one JSON object a line, the same shape as the store's
 records. It is the handover this install can make on its own.
 

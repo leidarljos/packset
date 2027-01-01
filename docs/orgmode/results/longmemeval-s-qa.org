@@ -2,7 +2,7 @@
 #+options: toc:nil num:nil
 
 Interned row for the published answer-accuracy measurement.
-Not a new run. The script is =scripts/longmemeval_qa.py=.
+Recorded from an earlier run. The script is =scripts/longmemeval_qa.py=.
 
 * Protocol
 

@@ -29,7 +29,7 @@ Either installs `packset`, the writer `packsetd` and the read-only MCP
 surface `packset-mcp`. `cargo binstall --locked packset` downloads the
 [release archive](https://github.com/leidarljos/packset/releases) instead,
 for Linux (glibc 2.35 or newer) and macOS on x86-64 and ARM64. The archive
-also holds `packset-embed`, the optional dense encoder. The pack answers
+also bundles `packset-embed`, the optional dense encoder. The pack answers
 without it, and search then ranks by words.
 
 In a checkout, `cargo build --release -p packset` builds the same programs
@@ -66,7 +66,7 @@ Each write prints the claim's id, its kind and its first review. The score is
 the panel's, and it moves as the review clock runs. `island` prints the claims
 a task activates.
 
-## What holds
+## Guarantees
 
 - Writes are `remember` and `prefer`, stored as given. Nothing is extracted from a transcript.
 - Every claim has a validity window and a review clock. A later claim closes the earlier one it rewrites, and the closed one still answers for its dates (`--as-of TS`).
