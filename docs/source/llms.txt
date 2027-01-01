@@ -1,6 +1,6 @@
 # packset
 
-> What does this seat know, standing? packset keeps written claims with a review clock: one claim per atom, written on purpose. A measured panel of scorers ranks them, and one daemon owns the database file.
+> What does this seat know, standing? packset keeps written claims with a review clock: one claim per atom, written on purpose. A measured panel of scorers ranks them, and one daemon serves the database file.
 
 Repository: https://github.com/leidarljos/packset
 Documentation: https://leidarljos.github.io/packset/
