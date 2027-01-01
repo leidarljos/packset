@@ -1,0 +1,12 @@
+{
+  "$schema": "https://schemas.agentskills.io/discovery/0.2.0/schema.json",
+  "skills": [
+    {
+      "name": "packset-docs",
+      "type": "skill-md",
+      "description": "Look up packset standing memory atom CLI, review clock, and scorer daemon documentation.",
+      "url": "https://leidarljos.github.io/packset/.well-known/agent-skills/packset-docs/SKILL.md",
+      "digest": "sha256:371da6f7496adec6d00aca97757639b8e4cea8c6d34fa6e452ca7ee317018bbb"
+    }
+  ]
+}
