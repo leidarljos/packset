@@ -5,11 +5,11 @@
 1. Branch from `develop` (`feat/<slug>`, `fix/<slug>`, `docs/<slug>`).
 2. Write Conventional Commits (`feat:`, `fix:`, `perf:`, `refactor:`, `docs:`, `test:`, `build:`, `ci:`, `chore:`, `style:`).
 3. Merge `develop` into `main` with `--no-ff`.
-4. Record user-visible changes as Towncrier fragments in `changelog.d/`. The type is the filename suffix: `.feature.md`, `.bugfix.md`, `.doc.md`, `.removal.md`, or `.misc.md`. A leading `+` marks a fragment with no pull request number.
+4. Record user-visible changes as Towncrier fragments in `changelog.d/`. The type is the filename suffix: `.feature.md`, `.bugfix.md`, `.doc.md`, `.removal.md`, or `.misc.md`. A leading `+` denotes a fragment with no pull request number.
 
 ## Verification
 
-`packset-milli` and `packset-embed` stay out of the default checks. Each pulls a native dependency the writer does not need in order to answer.
+`packset-milli` and `packset-embed` stay out of the default checks. Each pulls a native dependency the writer does not need to answer.
 
 ```bash
 cargo fmt

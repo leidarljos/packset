@@ -13,10 +13,10 @@ packset is a local memory pack. One daemon owns one LMDB file. Clients on the sa
 
 ## Trust boundaries
 
-- The HTTP and Cap'n Proto memory daemon binds to 127.0.0.1. It is a local writer for the host that started it, not a service for other machines.
+- The HTTP and Cap'n Proto memory daemon binds to 127.0.0.1. It serves only the local host that started it.
 - Atoms are untrusted text. LMDB and milli store the bytes a client wrote. The pack does not treat that text as instructions to itself.
 - The MCP server speaks over stdio and is read-only. The embedding encoder is a separate child process, so a fault in the encoder stays outside the writer.
-- Credential-shaped text is stored as an atom and labeled. The pack is not a secret store. A live token written into a claim is data, not a hidden credential.
+- Credential-shaped text is stored as an atom and labeled. The pack is not a secret store. A live token written into a claim stays plain stored data.
 
 ## Reporting a vulnerability
 

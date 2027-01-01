@@ -4,12 +4,12 @@
 Measured on the published LongMemEval_S json (500 questions, abstention
 types skipped) and MemoryAgentBench Accurate_Retrieval plus
 Conflict_Resolution jsonl. Each session or fact is offered raw (a
-refusal) and as =Remember: …= (an admit). Retrieval is lexical over
+refusal) and as =Remember: ...= (an admit). Retrieval is lexical over
 admitted claims only. Hit@1 is answer-span overlap in the top five
 claims.
 
-This is a retrieval number. It is not a reader-model SOTA score and
-not the in-repo fixture table.
+This measures retrieval recall on the live benchmark rather than
+reader-model accuracy or the in-repo fixture table.
 
 | bench | admitted | refused | asked | hit | hit@1 |
 |---+---:|---:|---:|---:|---:|
